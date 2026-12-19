@@ -13,7 +13,6 @@ pub mod scenes;
 pub mod text;
 
 use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
 use design_tokens::{Color, GlassSurface, Shadow};
@@ -1161,6 +1160,27 @@ impl Canvas {
             .any(|p| p[0] != r || p[1] != g || p[2] != b)
     }
 
+    /// Encode the canvas as 8-bit RGBA PNG bytes.
+    pub fn encode_png(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut png_writer = encoder
+                .write_header()
+                .map_err(|e| format!("cannot write PNG header: {e}"))?;
+            png_writer
+                .write_image_data(&self.data)
+                .map_err(|e| format!("cannot write PNG data: {e}"))?;
+            png_writer
+                .finish()
+                .map_err(|e| format!("cannot finish PNG: {e}"))?;
+        }
+        Ok(out)
+    }
+
     /// Write the canvas as an 8-bit RGBA PNG.
     pub fn write_png(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
@@ -1170,23 +1190,8 @@ impl Canvas {
                     .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
             }
         }
-        let file =
-            File::create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-        let writer = BufWriter::new(file);
-        let mut encoder = png::Encoder::new(writer, self.width, self.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut png_writer = encoder
-            .write_header()
-            .map_err(|e| format!("cannot write PNG header: {e}"))?;
-        png_writer
-            .write_image_data(&self.data)
-            .map_err(|e| format!("cannot write PNG data: {e}"))?;
-        png_writer
-            .finish()
-            .map_err(|e| format!("cannot finish PNG: {e}"))?;
-        Ok(())
+        let bytes = self.encode_png()?;
+        std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
     /// Read an 8-bit RGBA PNG into a canvas.

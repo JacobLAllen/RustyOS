@@ -29,9 +29,9 @@ The [architecture guide](docs/architecture.md) explains the boot, session, displ
 | **Input** | evdev keyboard and mouse/touchpad devices |
 | **Session model** | Root PID 1 supervisor, uid 1001 display/input broker, uid 1000 desktop and Terminal under Landlock + seccomp |
 | **Storage** | 64 MiB FAT16 `/home` disk, or ext4 install target; reset backups, restore command, optional off-disk backup |
-| **Built-in apps** | Files, Terminal, Notes, Calculator, Settings, Wallpaper Gallery, Trash |
+| **Built-in apps** | Files, Terminal, Notes, Calculator, Settings, Wallpaper Gallery, Calendar, Activity Monitor, Trash |
 | **Tested on** | QEMU 11.1.0 (TCG; UEFI and BIOS; virtio-gpu, standard VGA, Cirrus, QXL) and VirtualBox 7.2.24 (VMSVGA, VBoxSVGA; BIOS and UEFI) |
-| **Not included** | GPU shaders, backdrop refraction, Wayland, X11, separate app processes, mount namespaces, multi-user login, real-hardware GPU support |
+| **Not included** | GPU shaders, backdrop refraction, Wayland, X11, networking and a browser, audio, a package manager, separate app processes, mount namespaces, multi-user login, real-hardware GPU support |
 
 ## Screenshots
 
@@ -54,12 +54,24 @@ Real 1280×800 captures from RustyOS running in QEMU with UEFI firmware and virt
     <td width="50%">
       <img src="docs/screenshots/files.png" alt="Files app showing the Documents folder" width="100%">
       <br>
-      <sub><b>Files</b> — browse <code>/home/rusty</code>, make folders, and open text files in Notes.</sub>
+      <sub><b>Files</b> — browse <code>/home/rusty</code>, make folders and files, rename, move to Trash, and open text files in Notes.</sub>
     </td>
     <td width="50%">
       <img src="docs/screenshots/notes.png" alt="Notes app with a saved text file in dark theme" width="100%">
       <br>
-      <sub><b>Notes</b> — edit and save text files; the toolbar shows <code>Saved</code>.</sub>
+      <sub><b>Notes</b> — edit and save text files with clipboard shortcuts; the toolbar shows <code>Saved</code>.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/calendar.png" alt="Calendar app showing December 2026 with day 19 selected" width="100%">
+      <br>
+      <sub><b>Calendar</b> — month grid with Today, month arrows, and a selected-day panel.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/activity.png" alt="Activity Monitor showing CPU, memory, uptime, load average, and process list from /proc" width="100%">
+      <br>
+      <sub><b>Activity Monitor</b> — live CPU, memory, uptime, load average, and processes from <code>/proc</code>.</sub>
     </td>
   </tr>
   <tr>
@@ -83,7 +95,7 @@ Real 1280×800 captures from RustyOS running in QEMU with UEFI firmware and virt
     <td width="50%">
       <img src="docs/screenshots/control-center.png" alt="Control Center with theme, accent, and transparency controls" width="100%">
       <br>
-      <sub><b>Control Center</b> — switch theme, accent, and Reduce Transparency live.</sub>
+      <sub><b>Control Center</b> — switch theme, accent, and Reduce Transparency live, or take a PNG screenshot.</sub>
     </td>
   </tr>
   <tr>
@@ -142,6 +154,7 @@ The test scripts save fresh screenshots, serial logs, and VirtualBox captures un
 |:--|:--|
 | 🪟 **Window manager** | Open, focus, move, resize, zoom, tile left or right, minimize, and close windows. Rounded glass-style windows with shadows and sheen. |
 | 🎨 **Live appearance** | Dark Glass, Light Glass, and Classic themes; selectable accent colors; four procedural wallpapers; Reduce Transparency; Low/Medium/High brightness and Night Light. |
+| 🗓️ **Everyday tools** | Calendar month view, Activity Monitor with live CPU, memory, uptime, load, and process data from `/proc`, real PNG screenshots saved to `Pictures`, and Notes clipboard shortcuts. |
 | ♿ **Accessibility** | Reduce Motion, Increase Contrast, Larger Pointer, 24-hour clock, and show-date toggle. |
 | 🔒 **Lock screen** | Salted iterated SHA-256 login. The cover hides the desktop, wrong passwords are denied, and the password is never logged. |
 | 💾 **Persistence** | A data disk mounts at `/home`. Notes and settings survive reboot. Reset backs up first; restore can use local or off-disk backups. |
@@ -151,8 +164,8 @@ The test scripts save fresh screenshots, serial logs, and VirtualBox captures un
 ### Desktop tour
 
 - **Desktop icons**: Home, Documents, and Trash open in Files.
-- **Dock**: Files, Terminal, Notes, Calculator, Settings, Wallpaper Gallery, and Trash. Hover shows a label; click opens or focuses the app.
-- **Menu bar**: RustyOS menu (About This System, System Settings, Wallpaper Gallery, Lock Screen, Restart, Shut Down), active app menu with tile left/right, Launcher search, Control Center, and clock.
+- **Dock**: Files, Terminal, Notes, Calculator, Settings, Wallpaper Gallery, Calendar, Activity Monitor, and Trash. Hover shows a label; click opens or focuses the app.
+- **Menu bar**: RustyOS menu (About This System, System Settings, Wallpaper Gallery, Lock Screen, Restart, Shut Down), active app menu with tile left/right, Launcher search, Control Center (including **Take Screenshot** to `Pictures/Screenshot-<unix>.png`), and clock.
 - **Windows**: drag the title bar to move; drag the bottom-right grip to resize; traffic-light buttons close, minimize, and zoom.
 - **Lock again**: **RustyOS → Lock Screen** re-locks the desktop.
 
@@ -160,13 +173,15 @@ The test scripts save fresh screenshots, serial logs, and VirtualBox captures un
 
 | App | What you can do |
 |:--|:--|
-| 🗂️ **Files** | Browse `/home/rusty`, enter folders, create folders, and open text files in Notes. Listing, reads, and folder creation use the `files` helper profile. |
-| 💻 **Terminal** | Run real BusyBox `sh` as `rusty` with prompt `rusty@rustyos:<cwd> $`. Try `id`, `uname -r`, `ls /home/rusty`, or `echo hello`. It cannot write `/etc/passwd`, `/proc/self/comm`, or paths outside `/home/rusty` and `/tmp`; raw `/dev` nodes such as `/dev/zero` and `/dev/dri/card0` are denied while `/dev/null` is allowed. |
-| 📝 **Notes** | Type, then click Save or press Ctrl+S. Saves run through the `notes` helper profile (`Documents` and `Projects` only). The welcome note is `/home/rusty/Documents/Welcome.txt`. |
+| 🗂️ **Files** | Browse `/home/rusty`, enter folders, create folders and files, rename the selected entry, move it to Trash, and open text files in Notes. Listing, reads, writes, renames, and folder creation use the `files` helper profile. |
+| 💻 **Terminal** | Run real BusyBox `sh` as `rusty` with prompt `rusty@rustyos:<cwd> $`. Try `id`, `uname -r`, `ls /home/rusty`, or `echo hello`. Up/Down recalls command history. It cannot write `/etc/passwd`, `/proc/self/comm`, or paths outside `/home/rusty` and `/tmp`; raw `/dev` nodes such as `/dev/zero` and `/dev/dri/card0` are denied while `/dev/null` is allowed. |
+| 📝 **Notes** | Type, then click Save or press Ctrl+S. Ctrl+A selects all; Ctrl+C, Ctrl+X, and Ctrl+V copy, cut, and paste through the desktop clipboard. Saves run through the `notes` helper profile (`Documents` and `Projects` only). The welcome note is `/home/rusty/Documents/Welcome.txt`. |
 | 🧮 **Calculator** | Use the keyboard (`6*7`, Enter) or on-screen buttons. |
 | ⚙️ **Settings** | Six pages: Appearance, Desktop, Display, Accessibility, Date & Time, and System. Changes apply live and save through the `settings` helper profile. **Reset Appearance** restores only theme, accent, transparency, and wallpaper. **Restore Latest Backup** runs the real restore command (local first, then off-disk). |
 | 🖼️ **Wallpaper Gallery** | Four original procedural wallpapers: Aurora, Dune, Tide, and Orchid. |
-| 🗑️ **Trash** | Opens the Trash folder in Files from the Dock. |
+| 🗓️ **Calendar** | Month grid with previous/next month arrows, Today, and clickable days; opens on the session date. |
+| 📊 **Activity Monitor** | Reads live CPU busy percentage, memory use, load average, uptime, and process count and resident memory from `/proc`, with a Refresh button. |
+| 🗑️ **Trash** | Opens the Trash folder in Files from the Dock; Files moves deleted entries to `/home/rusty/.local/share/Trash/files`. |
 
 ## Architecture at a glance
 
@@ -290,19 +305,20 @@ flowchart LR
 Measured on the verification host on 2026-12-19. The VirtualBox columns compare the earlier ISO with the final audit-fixed ISO (BIOS, VMSVGA, 64 MB VRAM, 3D off). Host probe numbers use three open windows. Final QEMU smoke (TCG): first frame 247.92 ms render and 170.48 ms present; max render 259.65 ms, max present 170.48 ms. These are software-rendered results, not GPU or real-hardware claims.
 
 > [!NOTE]
-> The 5-second boot target is not met on the verification host. With pure TCG software emulation (no KVM or WHPX), desktop-ready took 13–21 s. The final smoke run took 20,608 ms. See [docs/blockers.md](docs/blockers.md), B-001.
+> The 5-second boot target is not met on the verification host. With pure TCG software emulation (no KVM or WHPX), desktop-ready took 13–21 s. The latest smoke run took 15,675 ms. See [docs/blockers.md](docs/blockers.md), B-001.
 
 ## Verification
 
 | Check | Result |
 |:--|:--|
-| QEMU desktop smoke test (`tests/qemu-smoke.mjs`) | ✅ **PASS** on the final `test.iso` with the clean kernel command line: lock screen, sandbox, broker + page flip, Terminal app sandbox, saves, real input, drag/resize, apps, theme/wallpaper, Files, Control Center, confirmation dialog, clean exit, and persistence reboot. |
+| QEMU desktop smoke test (`tests/qemu-smoke.mjs`) | ✅ **PASS** on the final `test.iso` with the clean kernel command line: lock screen, sandbox, broker + page flip, Terminal app sandbox, saves, real input, drag/resize, apps, theme/wallpaper, Files, Calendar, Activity Monitor, Control Center screenshot to `Pictures`, confirmation dialog, clean exit, and persistence reboot. |
+| Built-in self-tests in QEMU | ✅ `rustyos.test=1` passed **12/12** checks with `RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true` on DRM + FAT16 disk and on fbdev + RAM; checks include Files create/rename/Trash, Calendar month navigation, Activity Monitor refresh, and screenshot PNG save. |
 | QEMU legacy BIOS boot (`tests/qemu-bios-boot.mjs`) | ✅ **PASS** with SeaBIOS, default VGA, PS/2 input, and a data disk; no kernel panic; non-black lock-screen screenshot. |
 | VirtualBox 7.2.24 display check | ✅ **PASS** on the final `test.iso` (VMSVGA, BIOS, 64 MB VRAM, 3D off) and on earlier BIOS/UEFI × VMSVGA/VBoxSVGA runs; all unlocked with `rusty`. |
 | Actual `RustyOS` VM check | ✅ **PASS** (8,379 MB RAM, 5 vCPUs, VMSVGA, 128 MB VRAM, 3D off): headless boot of the final `test.iso`, lock screen, unlock with `rusty`, desktop at 1280×800; powered off after the check. |
 | Display fallbacks | ✅ QEMU UEFI standard VGA, Cirrus (800×600), and QXL (1024×768) reached desktop-ready with the DRM page-flip path. |
-| Format, lint, and unit tests | ✅ `cargo fmt --all --check`, host and musl clippy with `-D warnings`, and 163 workspace tests passed. 12/12 asset digests verified. Two Unix-only init tests compile under musl clippy but do not run on the Windows host. |
-| Boot-mode matrix (`tests/qemu-boot-modes.mjs`) | ✅ 21/21 modes PASS on earlier temporary ISOs. The final-ISO temp rerun was blocked by Windows Defender before boot; a host antivirus block, not a test failure. |
+| Format, lint, and unit tests | ✅ `cargo fmt --all --check`, host and musl clippy with `-D warnings`, and 177 workspace tests passed. 12/12 asset digests verified. Two Unix-only init tests compile under musl clippy but do not run on the Windows host. |
+| Boot-mode matrix (`tests/qemu-boot-modes.mjs`) | ⚠️ 21/21 modes passed earlier with the 8-check self-test. The matrix expectations now require 12/12 checks. A full rerun was blocked by Windows Defender on temporary ISOs; the 12-check self-test was verified directly in QEMU on DRM + disk and fbdev + RAM. This is a host antivirus block, not a test failure. |
 | 5-second boot target | ❌ **Not met** under pure TCG (blocker B-001); no KVM/WHPX host was available. |
 | Real hardware / remote CI | ⚠️ **Not tested** here. QEMU and VirtualBox only. The CI workflow is defined in `.github/workflows/ci.yml`. |
 

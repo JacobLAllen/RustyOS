@@ -5,10 +5,13 @@ use design_tokens::{Color, Theme};
 use glass_render::icons::{draw_glyph, Glyph};
 use glass_render::{Canvas, FontWeight, Fonts, RectF};
 
-use crate::apps::{AppState, FilesState, NotesState, SettingsState};
+use crate::apps::{
+    format_uptime, AppState, CalendarState, FilesState, MonitorState, NotesState, SettingsState,
+};
+use crate::clock;
 use crate::layout::{
-    calc_layout, files_layout, gallery_layout, notes_layout, settings_layout, terminal_rect,
-    CALC_KEYS,
+    calc_layout, calendar_layout, files_layout, gallery_layout, monitor_layout, notes_layout,
+    settings_layout, terminal_rect, CALC_KEYS,
 };
 use crate::settings::{
     accent_id, Brightness, SessionSettings, SettingsPage, ThemePreset, WallpaperStyle,
@@ -45,6 +48,10 @@ pub fn render_app(
             canvas, inner, state, settings, theme, fonts, viewport_w, viewport_h,
         ),
         AppState::Gallery => render_gallery(canvas, inner, settings, theme, fonts),
+        AppState::Calendar(calendar) => {
+            render_calendar(canvas, inner, calendar, settings, theme, fonts)
+        }
+        AppState::Activity(monitor) => render_activity(canvas, inner, monitor, theme, fonts),
     }
 }
 
@@ -153,16 +160,31 @@ fn render_files(
         );
     }
     let hidden_count = state.entries.len().saturating_sub(visible.len());
-    let status_text = if hidden_count > 0 {
-        format!("{} items ({} hidden)", visible.len(), hidden_count)
+    let mut status_text = if state.status.is_empty() {
+        format!("{} items", visible.len())
     } else {
         state.status.clone()
     };
+    if hidden_count > 0 {
+        status_text = format!("{status_text} ({hidden_count} hidden)");
+    }
     let capacity = il.row_capacity();
     for (index, entry_index) in visible.iter().skip(state.scroll).take(capacity).enumerate() {
         let entry = &state.entries[*entry_index];
         let row_y = il.list.y + index as f32 * il.row_height;
         let row_cy = row_y + il.row_height * 0.5;
+        if state.selected.as_deref() == Some(entry.name.as_str()) {
+            canvas.fill_round_rect(
+                RectF::new(
+                    il.list.x + 4.0,
+                    row_y + 1.0,
+                    il.list.w - 8.0,
+                    il.row_height - 2.0,
+                ),
+                6.0,
+                p.selection.with_alpha(p.selection.a.max(72)),
+            );
+        }
         let icon_color = if entry.is_dir {
             p.accent.lighten(0.25)
         } else {
@@ -222,24 +244,67 @@ fn render_files(
         );
     }
 
-    fonts.draw_middle(
-        canvas,
-        FontWeight::Regular,
-        &status_text,
-        inner.x + 16.0,
-        inner.bottom() - 14.0,
-        11.0,
-        p.text_tertiary,
-    );
-    fonts.draw_right(
-        canvas,
-        FontWeight::Regular,
-        "Click a text file to open it in Notes",
-        inner.right() - 16.0,
-        inner.bottom() - 10.0,
-        11.0,
-        p.text_tertiary,
-    );
+    if let Some(prompt) = &state.prompt {
+        draw_card(canvas, il.prompt, 8.0, theme);
+        let is_error = !state.status.is_empty() && !state.status.starts_with("Type ");
+        let line_max = if is_error {
+            (il.prompt.w - 190.0).max(100.0)
+        } else {
+            il.prompt.w - 24.0
+        };
+        let line = format!("{}: {}", prompt.title, prompt.input);
+        let shown = truncate_to_width(fonts, FontWeight::Medium, &line, 11.5, line_max);
+        let text_x = il.prompt.x + 10.0;
+        let text_w = fonts.draw_middle(
+            canvas,
+            FontWeight::Medium,
+            &shown,
+            text_x,
+            il.prompt.center_y(),
+            11.5,
+            p.text_primary,
+        );
+        canvas.fill_rect(
+            RectF::new(
+                (text_x + text_w + 2.0).min(il.prompt.right() - 8.0),
+                il.prompt.center_y() - 7.0,
+                1.5,
+                14.0,
+            ),
+            p.accent.lighten(0.2),
+        );
+        if is_error {
+            let error_max = (il.prompt.w * 0.45).max(60.0);
+            let error_shown =
+                truncate_to_width(fonts, FontWeight::Regular, &state.status, 10.5, error_max);
+            fonts.draw_right(
+                canvas,
+                FontWeight::Regular,
+                &error_shown,
+                il.prompt.right() - 10.0,
+                il.prompt.center_y() + 4.0,
+                10.5,
+                p.danger,
+            );
+        }
+    } else {
+        draw_button(canvas, il.new_file, "New File", false, theme, fonts, 10.5);
+        draw_button(canvas, il.rename, "Rename", false, theme, fonts, 10.5);
+        draw_button(canvas, il.trash, "Trash", false, theme, fonts, 10.5);
+        let status_x = il.trash.right() + 10.0;
+        let status_max = (inner.right() - 12.0 - status_x).max(20.0);
+        let shown_status =
+            truncate_to_width(fonts, FontWeight::Regular, &status_text, 11.0, status_max);
+        fonts.draw_middle(
+            canvas,
+            FontWeight::Regular,
+            &shown_status,
+            status_x,
+            inner.bottom() - 14.0,
+            11.0,
+            p.text_tertiary,
+        );
+    }
 }
 
 fn render_terminal(
@@ -429,6 +494,9 @@ fn render_notes(
 
     let area = nl.text_area;
     draw_card(canvas, area, 10.0, theme);
+    if state.select_all && !state.chars.is_empty() {
+        canvas.fill_round_rect(area.inset(1.0), 9.0, p.selection.with_alpha(130));
+    }
     let pad = 14.0;
     let text_x = area.x + pad;
     let text_top = area.y + pad;
@@ -1349,6 +1417,469 @@ fn render_settings(
             }
         }
     }
+}
+
+fn render_calendar(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &CalendarState,
+    settings: &SessionSettings,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    let cl = calendar_layout(inner);
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        &clock::month_label(state.view_year, state.view_month),
+        inner.x + 22.0,
+        inner.y + 38.0,
+        21.0,
+        p.text_primary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::Regular,
+        "UTC calendar and clock",
+        inner.x + 22.0,
+        inner.y + 56.0,
+        11.0,
+        p.text_tertiary,
+    );
+    draw_button(canvas, cl.today, "Today", false, theme, fonts, 11.5);
+    draw_button(canvas, cl.prev, "", false, theme, fonts, 11.0);
+    draw_button(canvas, cl.next, "", false, theme, fonts, 11.0);
+    draw_glyph(
+        canvas,
+        Glyph::ChevronLeft,
+        cl.prev.center_x(),
+        cl.prev.center_y(),
+        14.0,
+        p.text_primary,
+    );
+    draw_glyph(
+        canvas,
+        Glyph::ChevronRight,
+        cl.next.center_x(),
+        cl.next.center_y(),
+        14.0,
+        p.text_primary,
+    );
+
+    draw_card(canvas, cl.grid, 14.0, theme);
+    draw_card(canvas, cl.info, 14.0, theme);
+    for (col, weekday) in clock::WEEKDAYS.iter().enumerate() {
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Medium,
+            weekday,
+            cl.cells[0][col].center_x(),
+            cl.weekday_y,
+            10.5,
+            p.text_tertiary,
+        );
+    }
+    let grid_days = state.month_grid();
+    for (index, day) in grid_days.iter().enumerate() {
+        let Some(day) = day else {
+            continue;
+        };
+        let row = index / 7;
+        let col = index % 7;
+        let cell = cl.cells[row][col];
+        let selected = state.selected == Some((state.view_year, state.view_month, *day));
+        let today = state.is_today(state.view_year, state.view_month, *day);
+        let inner_cell = cell.inset(3.0);
+        if selected {
+            canvas.fill_round_rect_gradient(
+                inner_cell,
+                9.0,
+                p.accent.lighten(0.12),
+                p.accent.darken(0.06),
+            );
+        } else if today {
+            canvas.stroke_round_rect(inner_cell, 9.0, 1.5, p.accent_border);
+        }
+        fonts.draw_center_middle(
+            canvas,
+            if selected || today {
+                FontWeight::SemiBold
+            } else {
+                FontWeight::Regular
+            },
+            &day.to_string(),
+            cell.center_x(),
+            cell.center_y(),
+            12.5,
+            if selected {
+                p.text_on_accent
+            } else if today {
+                p.accent.lighten(0.25)
+            } else {
+                p.text_primary
+            },
+        );
+    }
+
+    let today = state.today();
+    let target = state
+        .selected
+        .unwrap_or((today.year, today.month, today.day));
+    let weekday = clock::WEEKDAY_NAMES[clock::weekday_for_date(target.0, target.1, target.2)];
+    let month_name = clock::MONTH_NAMES[(target.1.clamp(1, 12) - 1) as usize];
+    let info = cl.info;
+    fonts.draw(
+        canvas,
+        FontWeight::Medium,
+        if state.selected.is_some() {
+            "Selected day"
+        } else {
+            "Today"
+        },
+        info.x + 16.0,
+        info.y + 28.0,
+        11.0,
+        p.text_secondary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        weekday,
+        info.x + 16.0,
+        info.y + 56.0,
+        13.0,
+        p.text_primary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        &format!("{} {month_name}", target.2),
+        info.x + 16.0,
+        info.y + 82.0,
+        17.0,
+        p.text_primary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::Regular,
+        &target.0.to_string(),
+        info.x + 16.0,
+        info.y + 102.0,
+        12.0,
+        p.text_secondary,
+    );
+    canvas.fill_rect(
+        RectF::new(info.x + 16.0, info.y + 120.0, info.w - 32.0, 1.0),
+        p.separator,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::Medium,
+        "Time (UTC)",
+        info.x + 16.0,
+        info.y + 146.0,
+        11.0,
+        p.text_secondary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        &clock::format_time(state.today_unix, 0, settings.clock_24h),
+        info.x + 16.0,
+        info.y + 180.0,
+        26.0,
+        p.text_primary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::Regular,
+        &format!(
+            "Today: {}",
+            clock::long_date(today.year, today.month, today.day)
+        ),
+        info.x + 16.0,
+        info.y + 208.0,
+        10.5,
+        p.text_tertiary,
+    );
+}
+
+fn render_activity(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &MonitorState,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    let ml = monitor_layout(inner);
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        "Activity Monitor",
+        inner.x + 22.0,
+        inner.y + 42.0,
+        20.0,
+        p.text_primary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::Regular,
+        &state.status,
+        inner.x + 22.0,
+        inner.y + 59.0,
+        10.5,
+        p.text_tertiary,
+    );
+    draw_button(canvas, ml.refresh, "Refresh", false, theme, fonts, 11.5);
+
+    let sample = &state.sample;
+    for card in ml.cards {
+        draw_card(canvas, card, 12.0, theme);
+    }
+    let cpu_value = if !sample.available {
+        "--".to_string()
+    } else if let Some(percent) = sample.cpu_busy_percent {
+        format!("{percent:.0}%")
+    } else {
+        "Sampling".to_string()
+    };
+    let cpu_sub = if sample.available && sample.load_one > 0.0 {
+        format!(
+            "Load {:.2} {:.2} {:.2}",
+            sample.load_one, sample.load_five, sample.load_fifteen
+        )
+    } else {
+        "Load average".to_string()
+    };
+    draw_metric(
+        canvas,
+        ml.cards[0],
+        "CPU busy",
+        &cpu_value,
+        &cpu_sub,
+        theme,
+        fonts,
+    );
+
+    let memory_value = if sample.mem_total_kb > 0 {
+        format!(
+            "{} / {}",
+            format_size(sample.memory_used_kb() * 1024),
+            format_size(sample.mem_total_kb * 1024)
+        )
+    } else {
+        "--".to_string()
+    };
+    let memory_sub = if sample.mem_total_kb > 0 {
+        format!("{:.0}% used", sample.memory_percent())
+    } else {
+        "Memory".to_string()
+    };
+    draw_metric(
+        canvas,
+        ml.cards[1],
+        "Memory",
+        &memory_value,
+        &memory_sub,
+        theme,
+        fonts,
+    );
+    if sample.mem_total_kb > 0 {
+        let bar = RectF::new(
+            ml.cards[1].x + 12.0,
+            ml.cards[1].bottom() - 14.0,
+            ml.cards[1].w - 24.0,
+            4.0,
+        );
+        canvas.fill_round_rect(bar, 2.0, p.fill);
+        let fill_w = (bar.w * sample.memory_percent() / 100.0).max(1.0);
+        canvas.fill_round_rect(
+            RectF::new(bar.x, bar.y, fill_w.min(bar.w), bar.h),
+            2.0,
+            p.accent,
+        );
+    }
+
+    let uptime_value = if sample.available {
+        format_uptime(sample.uptime_secs)
+    } else {
+        "--".to_string()
+    };
+    draw_metric(
+        canvas,
+        ml.cards[2],
+        "Uptime",
+        &uptime_value,
+        "Since boot",
+        theme,
+        fonts,
+    );
+    let process_value = if sample.available {
+        sample.process_count.to_string()
+    } else {
+        "--".to_string()
+    };
+    draw_metric(
+        canvas,
+        ml.cards[3],
+        "Processes",
+        &process_value,
+        "Visible in /proc",
+        theme,
+        fonts,
+    );
+
+    let header_y = ml.list.y - 14.0;
+    fonts.draw(
+        canvas,
+        FontWeight::Medium,
+        "PID",
+        ml.list.x + 12.0,
+        header_y,
+        10.5,
+        p.text_tertiary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::Medium,
+        "Process",
+        ml.list.x + 78.0,
+        header_y,
+        10.5,
+        p.text_tertiary,
+    );
+    fonts.draw_right(
+        canvas,
+        FontWeight::Medium,
+        "State",
+        ml.list.right() - 128.0,
+        header_y,
+        10.5,
+        p.text_tertiary,
+    );
+    fonts.draw_right(
+        canvas,
+        FontWeight::Medium,
+        "Memory",
+        ml.list.right() - 16.0,
+        header_y,
+        10.5,
+        p.text_tertiary,
+    );
+    draw_card(canvas, ml.list, 12.0, theme);
+    if sample.processes.is_empty() {
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Regular,
+            if sample.available {
+                "No process data."
+            } else {
+                "System statistics are not available in this environment."
+            },
+            ml.list.center_x(),
+            ml.list.y + 36.0,
+            12.0,
+            p.text_tertiary,
+        );
+        return;
+    }
+    let capacity = ml.row_capacity();
+    for (row, process) in sample.processes.iter().take(capacity).enumerate() {
+        let row_y = ml.list.y + row as f32 * ml.row_height;
+        let row_cy = row_y + ml.row_height * 0.5;
+        fonts.draw_middle(
+            canvas,
+            FontWeight::Regular,
+            &process.pid.to_string(),
+            ml.list.x + 12.0,
+            row_cy,
+            11.5,
+            p.text_tertiary,
+        );
+        let name_max = (ml.list.w - 300.0).max(60.0);
+        let name = truncate_to_width(fonts, FontWeight::Medium, &process.name, 12.0, name_max);
+        fonts.draw_middle(
+            canvas,
+            FontWeight::Medium,
+            &name,
+            ml.list.x + 78.0,
+            row_cy,
+            12.0,
+            p.text_primary,
+        );
+        fonts.draw_right(
+            canvas,
+            FontWeight::Regular,
+            &process.state.to_ascii_uppercase().to_string(),
+            ml.list.right() - 128.0,
+            row_cy,
+            11.0,
+            p.text_secondary,
+        );
+        fonts.draw_right(
+            canvas,
+            FontWeight::Regular,
+            &format_size(process.rss_kb * 1024),
+            ml.list.right() - 16.0,
+            row_cy,
+            11.0,
+            p.text_secondary,
+        );
+        if row + 1 < capacity && row + 1 < sample.processes.len() {
+            canvas.fill_rect(
+                RectF::new(
+                    ml.list.x + 10.0,
+                    row_y + ml.row_height - 1.0,
+                    ml.list.w - 20.0,
+                    1.0,
+                ),
+                p.separator.with_alpha(16),
+            );
+        }
+    }
+}
+
+fn draw_metric(
+    canvas: &mut Canvas,
+    card: RectF,
+    label: &str,
+    value: &str,
+    sub: &str,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    fonts.draw(
+        canvas,
+        FontWeight::Medium,
+        label,
+        card.x + 12.0,
+        card.y + 22.0,
+        10.5,
+        p.text_secondary,
+    );
+    let shown_value = truncate_to_width(fonts, FontWeight::SemiBold, value, 17.0, card.w - 24.0);
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        &shown_value,
+        card.x + 12.0,
+        card.y + 48.0,
+        17.0,
+        p.text_primary,
+    );
+    let shown_sub = truncate_to_width(fonts, FontWeight::Regular, sub, 9.5, card.w - 24.0);
+    fonts.draw(
+        canvas,
+        FontWeight::Regular,
+        &shown_sub,
+        card.x + 12.0,
+        card.y + 68.0,
+        9.5,
+        p.text_tertiary,
+    );
 }
 
 fn render_gallery(

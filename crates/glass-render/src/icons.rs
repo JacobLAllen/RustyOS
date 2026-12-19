@@ -19,6 +19,8 @@ pub enum AppIcon {
     Music,
     Calculator,
     Gallery,
+    Activity,
+    Calendar,
     Trash,
 }
 
@@ -33,6 +35,8 @@ impl AppIcon {
             AppIcon::Music => theme.icons.music,
             AppIcon::Calculator => theme.icons.calculator,
             AppIcon::Gallery => theme.icons.photos,
+            AppIcon::Activity => theme.icons.activity,
+            AppIcon::Calendar => theme.icons.calendar,
             AppIcon::Trash => theme.icons.trash,
         }
     }
@@ -304,6 +308,74 @@ fn draw_app_glyph(
                 s * 0.045,
                 ink,
             );
+        }
+        AppIcon::Activity => {
+            // Heartbeat pulse across the tile.
+            let pulse = s * 0.05;
+            let mid = cy + s * 0.01;
+            canvas.draw_line(cx - s * 0.28, mid, cx - s * 0.14, mid, pulse, ink);
+            canvas.draw_line(
+                cx - s * 0.14,
+                mid,
+                cx - s * 0.07,
+                mid - s * 0.16,
+                pulse,
+                ink,
+            );
+            canvas.draw_line(
+                cx - s * 0.07,
+                mid - s * 0.16,
+                cx + s * 0.01,
+                mid + s * 0.17,
+                pulse,
+                ink,
+            );
+            canvas.draw_line(
+                cx + s * 0.01,
+                mid + s * 0.17,
+                cx + s * 0.09,
+                mid - s * 0.06,
+                pulse,
+                ink,
+            );
+            canvas.draw_line(
+                cx + s * 0.09,
+                mid - s * 0.06,
+                cx + s * 0.15,
+                mid,
+                pulse,
+                ink,
+            );
+            canvas.draw_line(cx + s * 0.15, mid, cx + s * 0.28, mid, pulse, ink);
+        }
+        AppIcon::Calendar => {
+            // Calendar page with two binding rings and a date grid.
+            let body = RectF::new(cx - s * 0.24, cy - s * 0.2, s * 0.48, s * 0.44);
+            canvas.stroke_round_rect(body, s * 0.07, s * 0.05, ink);
+            canvas.fill_rect(
+                RectF::new(cx - s * 0.22, cy - s * 0.2, s * 0.44, s * 0.095),
+                ink,
+            );
+            for dx in [-0.1f32, 0.1] {
+                canvas.draw_line(
+                    cx + s * dx,
+                    cy - s * 0.28,
+                    cx + s * dx,
+                    cy - s * 0.16,
+                    s * 0.045,
+                    ink,
+                );
+            }
+            for row in 0..2 {
+                for col in 0..3 {
+                    canvas.fill_circle(
+                        cx + s * (-0.12 + col as f32 * 0.12),
+                        cy + s * (-0.01 + row as f32 * 0.12),
+                        s * 0.032,
+                        ink,
+                    );
+                }
+            }
         }
         AppIcon::Trash => {
             let t = s * 0.048;
@@ -607,6 +679,8 @@ mod tests {
             AppIcon::Music,
             AppIcon::Calculator,
             AppIcon::Gallery,
+            AppIcon::Activity,
+            AppIcon::Calendar,
             AppIcon::Trash,
         ] {
             let mut c = Canvas::new(80, 80, theme.palette.desktop);

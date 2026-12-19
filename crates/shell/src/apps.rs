@@ -7,6 +7,7 @@ use std::process::Command;
 use glass_render::icons::AppIcon;
 
 use crate::calc;
+use crate::clock;
 use crate::settings::SettingsPage;
 
 /// Built-in applications available from the Dock, Launcher, and desktop.
@@ -18,16 +19,23 @@ pub enum AppKind {
     Calculator,
     Settings,
     Gallery,
+    Calendar,
+    Activity,
 }
 
+/// Number of built-in apps; Dock and Launcher sizes derive from this.
+pub const APP_COUNT: usize = AppKind::ALL.len();
+
 impl AppKind {
-    pub const ALL: [AppKind; 6] = [
+    pub const ALL: [AppKind; 8] = [
         AppKind::Files,
         AppKind::Terminal,
         AppKind::Notes,
         AppKind::Calculator,
         AppKind::Settings,
         AppKind::Gallery,
+        AppKind::Calendar,
+        AppKind::Activity,
     ];
 
     pub fn name(self) -> &'static str {
@@ -38,6 +46,8 @@ impl AppKind {
             AppKind::Calculator => "Calculator",
             AppKind::Settings => "System Settings",
             AppKind::Gallery => "Wallpaper Gallery",
+            AppKind::Calendar => "Calendar",
+            AppKind::Activity => "Activity Monitor",
         }
     }
 
@@ -49,6 +59,8 @@ impl AppKind {
             AppKind::Calculator => "Calculator",
             AppKind::Settings => "Settings",
             AppKind::Gallery => "Gallery",
+            AppKind::Calendar => "Calendar",
+            AppKind::Activity => "Activity",
         }
     }
 
@@ -60,6 +72,8 @@ impl AppKind {
             AppKind::Calculator => "calculator",
             AppKind::Settings => "settings",
             AppKind::Gallery => "gallery",
+            AppKind::Calendar => "calendar",
+            AppKind::Activity => "activity",
         }
     }
 
@@ -71,6 +85,8 @@ impl AppKind {
             AppKind::Calculator => AppIcon::Calculator,
             AppKind::Settings => AppIcon::Settings,
             AppKind::Gallery => AppIcon::Gallery,
+            AppKind::Calendar => AppIcon::Calendar,
+            AppKind::Activity => AppIcon::Activity,
         }
     }
 
@@ -100,12 +116,47 @@ pub struct FileEntryItem {
     pub size: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesPromptAction {
+    NewFile,
+    Rename,
+}
+
+/// Inline name prompt shown in the Files footer for New File and Rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilesPrompt {
+    pub action: FilesPromptAction,
+    pub title: String,
+    pub input: String,
+    pub replace_on_type: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FilesState {
     pub cwd: PathBuf,
     pub entries: Vec<FileEntryItem>,
     pub status: String,
     pub scroll: usize,
+    pub selected: Option<String>,
+    pub prompt: Option<FilesPrompt>,
+}
+
+/// Reject empty, dot-only, and path-separator names before a file helper runs.
+pub fn valid_entry_name(name: &str) -> Result<(), &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Name cannot be empty");
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("Name cannot be . or ..");
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err("Name cannot contain a path separator");
+    }
+    if name != trimmed {
+        return Err("Name cannot start or end with spaces");
+    }
+    Ok(())
 }
 
 impl FilesState {
@@ -115,6 +166,8 @@ impl FilesState {
             entries: Vec::new(),
             status: String::new(),
             scroll: 0,
+            selected: None,
+            prompt: None,
         };
         state.refresh();
         state
@@ -131,6 +184,11 @@ impl FilesState {
         };
         let count = entries.len();
         self.entries = entries;
+        if let Some(selected) = &self.selected {
+            if !self.entries.iter().any(|entry| &entry.name == selected) {
+                self.selected = None;
+            }
+        }
         self.scroll = self.scroll.min(count.saturating_sub(1));
         self.status = format!("{count} items");
     }
@@ -138,6 +196,8 @@ impl FilesState {
     pub fn open_path(&mut self, path: impl Into<PathBuf>) {
         self.cwd = path.into();
         self.scroll = 0;
+        self.selected = None;
+        self.prompt = None;
         self.refresh();
     }
 
@@ -163,7 +223,9 @@ impl FilesState {
             }
             match crate::app_sandbox::mkdir(&path) {
                 Ok(()) => {
+                    self.selected = Some(name.clone());
                     self.refresh();
+                    self.status = format!("Created {name}");
                     return Ok(name);
                 }
                 Err(error) => {
@@ -174,6 +236,209 @@ impl FilesState {
         }
         self.status = "Too many New Folder names".to_string();
         Err(self.status.clone())
+    }
+
+    pub fn begin_new_file(&mut self) {
+        self.prompt = Some(FilesPrompt {
+            action: FilesPromptAction::NewFile,
+            title: "New file name".to_string(),
+            input: "New File.txt".to_string(),
+            replace_on_type: true,
+        });
+        self.status = "Type a file name and press Enter".to_string();
+    }
+
+    pub fn begin_rename(&mut self) -> Result<(), String> {
+        let Some(name) = self.selected.clone() else {
+            self.status = "Select a file or folder to rename".to_string();
+            return Err(self.status.clone());
+        };
+        self.prompt = Some(FilesPrompt {
+            action: FilesPromptAction::Rename,
+            title: format!("Rename {name}"),
+            input: name,
+            replace_on_type: true,
+        });
+        self.status = "Type the new name and press Enter".to_string();
+        Ok(())
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        if self.prompt.take().is_some() {
+            self.status = format!("{} items", self.entries.len());
+        }
+    }
+
+    pub fn prompt_push_char(&mut self, ch: char) {
+        if let Some(prompt) = self.prompt.as_mut() {
+            if prompt.replace_on_type {
+                prompt.input.clear();
+                prompt.replace_on_type = false;
+            }
+            if prompt.input.chars().count() < 96 && !ch.is_control() {
+                prompt.input.push(ch);
+            }
+        }
+    }
+
+    pub fn prompt_backspace(&mut self) {
+        if let Some(prompt) = self.prompt.as_mut() {
+            prompt.replace_on_type = false;
+            prompt.input.pop();
+        }
+    }
+
+    /// Apply the active prompt. On error the prompt stays open so the user
+    /// can correct the name.
+    pub fn confirm_prompt(&mut self) -> Result<Option<String>, String> {
+        let Some(prompt) = self.prompt.clone() else {
+            return Ok(None);
+        };
+        let result = match prompt.action {
+            FilesPromptAction::NewFile => self.create_file(&prompt.input),
+            FilesPromptAction::Rename => {
+                let Some(old) = self.selected.clone() else {
+                    let error = "Nothing is selected".to_string();
+                    self.status = error.clone();
+                    return Err(error);
+                };
+                self.rename_entry(&old, &prompt.input)
+            }
+        };
+        match result {
+            Ok(name) => {
+                self.prompt = None;
+                Ok(Some(name))
+            }
+            Err(error) => {
+                self.status = error.clone();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn create_file(&mut self, name: &str) -> Result<String, String> {
+        valid_entry_name(name).map_err(|error| {
+            let message = error.to_string();
+            self.status = message.clone();
+            message
+        })?;
+        let path = self.cwd.join(name);
+        if path.exists() {
+            let message = format!("{name} already exists");
+            self.status = message.clone();
+            return Err(message);
+        }
+        if let Err(error) = crate::app_sandbox::write_text("files", &path, "") {
+            let message = format!("Cannot create file: {error}");
+            self.status = message.clone();
+            return Err(message);
+        }
+        self.refresh();
+        self.selected = Some(name.to_string());
+        self.status = format!("Created {name}");
+        Ok(name.to_string())
+    }
+
+    pub fn rename_entry(&mut self, old_name: &str, new_name: &str) -> Result<String, String> {
+        if old_name == new_name {
+            self.status = format!("Name unchanged: {new_name}");
+            return Ok(new_name.to_string());
+        }
+        valid_entry_name(new_name).map_err(|error| {
+            let message = error.to_string();
+            self.status = message.clone();
+            message
+        })?;
+        let source = self.cwd.join(old_name);
+        let target = self.cwd.join(new_name);
+        if !source.exists() {
+            let message = format!("{old_name} no longer exists");
+            self.status = message.clone();
+            return Err(message);
+        }
+        if target.exists() {
+            let message = format!("{new_name} already exists");
+            self.status = message.clone();
+            return Err(message);
+        }
+        if let Err(error) = crate::app_sandbox::rename_path(&source, &target) {
+            let message = format!("Cannot rename: {error}");
+            self.status = message.clone();
+            return Err(message);
+        }
+        self.refresh();
+        self.selected = Some(new_name.to_string());
+        self.status = format!("Renamed to {new_name}");
+        Ok(new_name.to_string())
+    }
+
+    fn unique_trash_path(trash_root: &Path, name: &str) -> PathBuf {
+        let direct = trash_root.join(name);
+        if !direct.exists() {
+            return direct;
+        }
+        let path = Path::new(name);
+        let stem = path
+            .file_stem()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.to_string());
+        let extension = path
+            .extension()
+            .map(|value| value.to_string_lossy().to_string());
+        for index in 2..=999 {
+            let candidate_name = match &extension {
+                Some(ext) => format!("{stem} {index}.{ext}"),
+                None => format!("{stem} {index}"),
+            };
+            let candidate = trash_root.join(candidate_name);
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+        trash_root.join(format!("{stem}-{}", std::process::id()))
+    }
+
+    /// Move the selected entry to the Trash folder under `home`.
+    pub fn trash_selected(&mut self, home: &Path) -> Result<String, String> {
+        let Some(name) = self.selected.clone() else {
+            let message = "Select a file or folder to move to Trash".to_string();
+            self.status = message.clone();
+            return Err(message);
+        };
+        let trash_dir = home.join(".local/share/Trash");
+        let trash_root = trash_dir.join("files");
+        if self.cwd.starts_with(&trash_root) {
+            let message = "This item is already in Trash".to_string();
+            self.status = message.clone();
+            return Err(message);
+        }
+        let source = self.cwd.join(&name);
+        if self.cwd.starts_with(&trash_dir) || source.starts_with(&trash_dir) {
+            let message = "This item is part of Trash".to_string();
+            self.status = message.clone();
+            return Err(message);
+        }
+        if !source.exists() {
+            let message = format!("{name} no longer exists");
+            self.status = message.clone();
+            return Err(message);
+        }
+        if let Err(error) = crate::app_sandbox::mkdir(&trash_root) {
+            let message = format!("Cannot open Trash: {error}");
+            self.status = message.clone();
+            return Err(message);
+        }
+        let destination = Self::unique_trash_path(&trash_root, &name);
+        if let Err(error) = crate::app_sandbox::rename_path(&source, &destination) {
+            let message = format!("Cannot move to Trash: {error}");
+            self.status = message.clone();
+            return Err(message);
+        }
+        self.selected = None;
+        self.refresh();
+        self.status = format!("Moved {name} to Trash");
+        Ok(name)
     }
 
     /// Indices of entries that the Files list should show. Hidden names start
@@ -225,6 +490,8 @@ pub struct TerminalState {
     pub input: String,
     pub lines: Vec<String>,
     pub history: Vec<String>,
+    history_pos: Option<usize>,
+    draft_input: String,
 }
 
 impl Default for TerminalState {
@@ -245,6 +512,8 @@ impl TerminalState {
                 String::new(),
             ],
             history: Vec::new(),
+            history_pos: None,
+            draft_input: String::new(),
         }
     }
 
@@ -261,6 +530,40 @@ impl TerminalState {
 
     pub fn prompt(&self) -> String {
         format!("rusty@rustyos:{} $ ", Self::prompt_short(&self.cwd))
+    }
+
+    /// Recall the previous command from history, saving the current draft.
+    pub fn history_prev(&mut self) -> bool {
+        if self.history.is_empty() {
+            return false;
+        }
+        let next = match self.history_pos {
+            None => {
+                self.draft_input = self.input.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(index) => index - 1,
+        };
+        self.history_pos = Some(next);
+        self.input = self.history[next].clone();
+        true
+    }
+
+    /// Move forward in history, restoring the unsent draft after the newest entry.
+    pub fn history_next(&mut self) -> bool {
+        let Some(index) = self.history_pos else {
+            return false;
+        };
+        if index + 1 < self.history.len() {
+            let next = index + 1;
+            self.history_pos = Some(next);
+            self.input = self.history[next].clone();
+        } else {
+            self.history_pos = None;
+            self.input = self.draft_input.clone();
+        }
+        true
     }
 
     fn push_line(&mut self, line: String) {
@@ -282,6 +585,8 @@ impl TerminalState {
             return None;
         }
         self.history.push(command.clone());
+        self.history_pos = None;
+        self.draft_input.clear();
         self.push_line(format!("{}{}", self.prompt(), command));
 
         if command == "clear" {
@@ -400,6 +705,7 @@ pub struct NotesState {
     pub path: Option<PathBuf>,
     pub chars: Vec<char>,
     pub cursor: usize,
+    pub select_all: bool,
     pub status: String,
     default_path: PathBuf,
 }
@@ -420,6 +726,7 @@ impl NotesState {
             path: None,
             chars: Vec::new(),
             cursor: 0,
+            select_all: false,
             status: "New note".to_string(),
             default_path,
         }
@@ -433,6 +740,7 @@ impl NotesState {
             path: Some(path),
             chars,
             cursor,
+            select_all: false,
             status: "Opened".to_string(),
         }
     }
@@ -450,6 +758,11 @@ impl NotesState {
     }
 
     pub fn insert_char(&mut self, ch: char) {
+        if self.select_all {
+            self.chars.clear();
+            self.cursor = 0;
+            self.select_all = false;
+        }
         let at = self.cursor.min(self.chars.len());
         self.chars.insert(at, ch);
         self.cursor = at + 1;
@@ -461,7 +774,59 @@ impl NotesState {
         self.insert_char(' ');
     }
 
+    pub fn select_all_text(&mut self) {
+        self.select_all = true;
+        self.cursor = self.chars.len();
+    }
+
+    /// Copy the selected text. Notes currently supports Select All.
+    pub fn copy_selection(&self) -> Option<String> {
+        if self.select_all {
+            Some(self.text())
+        } else {
+            None
+        }
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        if !self.select_all {
+            return None;
+        }
+        let text = self.text();
+        self.chars.clear();
+        self.cursor = 0;
+        self.select_all = false;
+        self.status = "Edited".to_string();
+        Some(text)
+    }
+
+    pub fn paste_text(&mut self, text: &str) {
+        if self.select_all {
+            self.chars.clear();
+            self.cursor = 0;
+            self.select_all = false;
+        }
+        let insert: Vec<char> = text.chars().collect();
+        let at = self.cursor.min(self.chars.len());
+        self.chars.splice(at..at, insert.iter().copied());
+        self.cursor = at + insert.len();
+        if !insert.is_empty() {
+            self.status = "Edited".to_string();
+        }
+    }
+
     pub fn backspace(&mut self) -> bool {
+        if self.select_all {
+            if self.chars.is_empty() {
+                self.select_all = false;
+                return false;
+            }
+            self.chars.clear();
+            self.cursor = 0;
+            self.select_all = false;
+            self.status = "Edited".to_string();
+            return true;
+        }
         if self.cursor == 0 || self.chars.is_empty() {
             return false;
         }
@@ -473,6 +838,9 @@ impl NotesState {
     }
 
     pub fn delete(&mut self) -> bool {
+        if self.select_all {
+            return self.backspace();
+        }
         if self.cursor >= self.chars.len() {
             return false;
         }
@@ -482,14 +850,17 @@ impl NotesState {
     }
 
     pub fn move_left(&mut self) {
+        self.select_all = false;
         self.cursor = self.cursor.saturating_sub(1);
     }
 
     pub fn move_right(&mut self) {
+        self.select_all = false;
         self.cursor = (self.cursor + 1).min(self.chars.len());
     }
 
     pub fn move_home(&mut self) {
+        self.select_all = false;
         let mut index = self.cursor.min(self.chars.len());
         while index > 0 && self.chars[index - 1] != '\n' {
             index -= 1;
@@ -498,6 +869,7 @@ impl NotesState {
     }
 
     pub fn move_end(&mut self) {
+        self.select_all = false;
         let mut index = self.cursor.min(self.chars.len());
         while index < self.chars.len() && self.chars[index] != '\n' {
             index += 1;
@@ -666,6 +1038,321 @@ impl CalculatorState {
     }
 }
 
+/// State of the Calendar app: current month view and selected day.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalendarState {
+    pub today_unix: u64,
+    pub view_year: i64,
+    pub view_month: u32,
+    pub selected: Option<(i64, u32, u32)>,
+}
+
+impl CalendarState {
+    pub fn new(today_unix: u64) -> Self {
+        let today = clock::date_from_unix(today_unix);
+        Self {
+            today_unix,
+            view_year: today.year,
+            view_month: today.month,
+            selected: Some((today.year, today.month, today.day)),
+        }
+    }
+
+    pub fn today(&self) -> clock::DateParts {
+        clock::date_from_unix(self.today_unix)
+    }
+
+    pub fn set_today_unix(&mut self, unix_secs: u64, follow_today: bool) {
+        self.today_unix = unix_secs;
+        if follow_today {
+            let today = self.today();
+            self.view_year = today.year;
+            self.view_month = today.month;
+        }
+    }
+
+    pub fn go_month(&mut self, delta: i32) {
+        let (year, month) = clock::shift_month(self.view_year, self.view_month, delta);
+        self.view_year = year;
+        self.view_month = month;
+        self.selected = None;
+    }
+
+    pub fn go_today(&mut self) {
+        let today = self.today();
+        self.view_year = today.year;
+        self.view_month = today.month;
+        self.selected = Some((today.year, today.month, today.day));
+    }
+
+    pub fn select_day(&mut self, day: u32) {
+        if day >= 1 && day <= clock::days_in_month(self.view_year, self.view_month) {
+            self.selected = Some((self.view_year, self.view_month, day));
+        }
+    }
+
+    /// 42 calendar cells (six weeks), Sunday first, with `None` for padding.
+    pub fn month_grid(&self) -> Vec<Option<u32>> {
+        let leading = clock::weekday_for_date(self.view_year, self.view_month, 1);
+        let days = clock::days_in_month(self.view_year, self.view_month);
+        let mut cells = Vec::with_capacity(42);
+        for index in 0..42u32 {
+            if index < leading as u32 || index >= leading as u32 + days {
+                cells.push(None);
+            } else {
+                cells.push(Some(index - leading as u32 + 1));
+            }
+        }
+        cells
+    }
+
+    pub fn is_today(&self, year: i64, month: u32, day: u32) -> bool {
+        let today = self.today();
+        today.year == year && today.month == month && today.day == day
+    }
+
+    pub fn summary(&self) -> String {
+        match self.selected {
+            Some((year, month, day)) => clock::long_date(year, month, day),
+            None => {
+                let today = self.today();
+                format!(
+                    "Today is {}",
+                    clock::long_date(today.year, today.month, today.day)
+                )
+            }
+        }
+    }
+}
+
+/// One process row shown by Activity Monitor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub state: char,
+    pub rss_kb: u64,
+}
+
+/// Snapshot of Linux `/proc` statistics shown by Activity Monitor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SystemSample {
+    pub available: bool,
+    pub cpu_busy_percent: Option<f32>,
+    pub load_one: f32,
+    pub load_five: f32,
+    pub load_fifteen: f32,
+    pub mem_total_kb: u64,
+    pub mem_available_kb: u64,
+    pub uptime_secs: u64,
+    pub process_count: usize,
+    pub processes: Vec<ProcessInfo>,
+}
+
+impl SystemSample {
+    pub fn memory_used_kb(&self) -> u64 {
+        self.mem_total_kb.saturating_sub(self.mem_available_kb)
+    }
+
+    pub fn memory_percent(&self) -> f32 {
+        if self.mem_total_kb == 0 {
+            0.0
+        } else {
+            (self.memory_used_kb() as f32 / self.mem_total_kb as f32 * 100.0).clamp(0.0, 100.0)
+        }
+    }
+}
+
+/// State of the Activity Monitor app. Reads `/proc` directly; the session
+/// Landlock policy already grants read-only access to `/proc`.
+#[derive(Clone, Debug)]
+pub struct MonitorState {
+    pub sample: SystemSample,
+    pub previous_cpu: Option<(u64, u64)>,
+    pub status: String,
+    pub refresh_count: u64,
+}
+
+impl Default for MonitorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MonitorState {
+    pub fn new() -> Self {
+        let mut state = Self {
+            sample: SystemSample::default(),
+            previous_cpu: None,
+            status: "Starting sample".to_string(),
+            refresh_count: 0,
+        };
+        state.refresh();
+        state
+    }
+
+    pub fn refresh(&mut self) {
+        self.refresh_from(Path::new("/proc"));
+    }
+
+    /// Read one sample from a procfs root (also used by host unit tests).
+    pub fn refresh_from(&mut self, proc_root: &Path) {
+        self.refresh_count = self.refresh_count.saturating_add(1);
+        match sample_system(proc_root, self.previous_cpu) {
+            Ok((sample, cpu)) => {
+                self.sample = sample;
+                self.previous_cpu = Some(cpu);
+                self.status = format!("Updated - sample {}", self.refresh_count);
+            }
+            Err(error) => {
+                self.sample.available = false;
+                self.sample.processes.clear();
+                self.status = format!("System statistics unavailable: {error}");
+            }
+        }
+    }
+}
+
+/// CPU totals `(total_jiffies, idle_jiffies)` from `/proc/stat`.
+pub fn parse_cpu_times(text: &str) -> Option<(u64, u64)> {
+    let line = text.lines().find(|line| line.starts_with("cpu "))?;
+    let values: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    if values.len() < 4 {
+        return None;
+    }
+    let total: u64 = values.iter().take(8).sum();
+    let idle = values[3] + values.get(4).copied().unwrap_or(0);
+    Some((total, idle))
+}
+
+pub fn parse_meminfo_kb(text: &str, key: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            let rest = rest.trim_start_matches(':').trim_start();
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+pub fn parse_loadavg(text: &str) -> (f32, f32, f32) {
+    let mut values = text.split_whitespace();
+    let one = values.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let five = values.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let fifteen = values.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    (one, five, fifteen)
+}
+
+pub fn parse_uptime_secs(text: &str) -> u64 {
+    text.split_whitespace()
+        .next()
+        .and_then(|value| value.parse::<f64>().ok())
+        .map(|secs| secs.max(0.0) as u64)
+        .unwrap_or(0)
+}
+
+/// Parse one `/proc/<pid>/stat` line. Returns `None` for malformed rows.
+pub fn parse_process_stat(pid: u32, text: &str) -> Option<ProcessInfo> {
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let name = text[open + 1..close].to_string();
+    let rest = text[close + 1..].trim_start();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Field 24 of proc(5) stat is RSS in pages; after `state` it is offset 20.
+    let rss_pages: u64 = fields.nth(20)?.parse().ok()?;
+    Some(ProcessInfo {
+        pid,
+        name,
+        state,
+        rss_kb: rss_pages.saturating_mul(4),
+    })
+}
+
+fn read_processes(proc_root: &Path) -> Vec<ProcessInfo> {
+    let mut processes = Vec::new();
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return processes;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some(process) = parse_process_stat(pid, &text) {
+            processes.push(process);
+        }
+    }
+    processes.sort_by(|a, b| b.rss_kb.cmp(&a.rss_kb).then_with(|| a.pid.cmp(&b.pid)));
+    processes
+}
+
+fn sample_system(
+    proc_root: &Path,
+    previous_cpu: Option<(u64, u64)>,
+) -> Result<(SystemSample, (u64, u64)), String> {
+    let stat = fs::read_to_string(proc_root.join("stat"))
+        .map_err(|error| format!("read {}: {error}", proc_root.join("stat").display()))?;
+    let cpu = parse_cpu_times(&stat).ok_or_else(|| "malformed /proc/stat".to_string())?;
+    let meminfo = fs::read_to_string(proc_root.join("meminfo")).unwrap_or_default();
+    let loadavg = fs::read_to_string(proc_root.join("loadavg")).unwrap_or_default();
+    let uptime = fs::read_to_string(proc_root.join("uptime")).unwrap_or_default();
+    let (load_one, load_five, load_fifteen) = parse_loadavg(&loadavg);
+    let processes = read_processes(proc_root);
+    let cpu_busy_percent = previous_cpu.and_then(|(prev_total, prev_idle)| {
+        let delta_total = cpu.0.saturating_sub(prev_total);
+        if delta_total == 0 {
+            return None;
+        }
+        let delta_idle = cpu.1.saturating_sub(prev_idle).min(delta_total);
+        Some(
+            ((delta_total.saturating_sub(delta_idle)) as f32 / delta_total as f32 * 100.0)
+                .clamp(0.0, 100.0),
+        )
+    });
+    let sample = SystemSample {
+        available: true,
+        cpu_busy_percent,
+        load_one,
+        load_five,
+        load_fifteen,
+        mem_total_kb: parse_meminfo_kb(&meminfo, "MemTotal").unwrap_or(0),
+        mem_available_kb: parse_meminfo_kb(&meminfo, "MemAvailable")
+            .or_else(|| parse_meminfo_kb(&meminfo, "MemFree"))
+            .unwrap_or(0),
+        uptime_secs: parse_uptime_secs(&uptime),
+        process_count: processes.len(),
+        processes,
+    };
+    Ok((sample, cpu))
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let minutes = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h {minutes}m")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m {}s", secs % 60)
+    }
+}
+
 /// Transient state of the System Settings app (the selected page).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettingsState {
@@ -689,6 +1376,8 @@ pub enum AppState {
     Calculator(CalculatorState),
     Settings(SettingsState),
     Gallery,
+    Calendar(CalendarState),
+    Activity(MonitorState),
 }
 
 impl AppState {
@@ -700,6 +1389,8 @@ impl AppState {
             AppState::Calculator(_) => AppKind::Calculator,
             AppState::Settings(_) => AppKind::Settings,
             AppState::Gallery => AppKind::Gallery,
+            AppState::Calendar(_) => AppKind::Calendar,
+            AppState::Activity(_) => AppKind::Activity,
         }
     }
 }
@@ -759,6 +1450,190 @@ mod tests {
         c.press("=");
         assert_eq!(c.display(), "Error");
         assert_eq!(c.secondary(), "Cannot divide by zero");
+    }
+
+    #[test]
+    fn calendar_state_tracks_today_and_month_navigation() {
+        let mut calendar = CalendarState::new(1_797_638_400); // Sat 19 Dec 2026
+        assert_eq!((calendar.view_year, calendar.view_month), (2026, 12));
+        assert_eq!(calendar.selected, Some((2026, 12, 19)));
+        let grid = calendar.month_grid();
+        assert_eq!(grid.len(), 42);
+        assert_eq!(grid[0], None);
+        assert_eq!(grid[1], None);
+        assert_eq!(grid[2], Some(1));
+        assert_eq!(grid[32], Some(31));
+        assert!(calendar.summary().contains("19 December 2026"));
+        calendar.go_month(1);
+        assert_eq!((calendar.view_year, calendar.view_month), (2027, 1));
+        assert_eq!(calendar.selected, None);
+        calendar.select_day(15);
+        assert_eq!(calendar.selected, Some((2027, 1, 15)));
+        calendar.select_day(32);
+        assert_eq!(calendar.selected, Some((2027, 1, 15)));
+        calendar.go_today();
+        assert_eq!(calendar.selected, Some((2026, 12, 19)));
+    }
+
+    #[test]
+    fn files_prompt_creates_renames_and_trashes_entries() {
+        let root = std::env::temp_dir().join(format!("rustyos-files-ops-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(home.join("Documents")).unwrap();
+        let mut files = FilesState::new(&home);
+        files.begin_new_file();
+        for ch in "note.txt".chars() {
+            files.prompt_push_char(ch);
+        }
+        assert_eq!(files.confirm_prompt().unwrap().as_deref(), Some("note.txt"));
+        assert!(home.join("note.txt").exists());
+        assert_eq!(files.selected.as_deref(), Some("note.txt"));
+
+        files.begin_rename().unwrap();
+        for ch in "renamed.txt".chars() {
+            files.prompt_push_char(ch);
+        }
+        assert_eq!(
+            files.confirm_prompt().unwrap().as_deref(),
+            Some("renamed.txt")
+        );
+        assert!(!home.join("note.txt").exists());
+        assert!(home.join("renamed.txt").exists());
+        assert_eq!(files.selected.as_deref(), Some("renamed.txt"));
+
+        assert_eq!(files.trash_selected(&home).unwrap(), "renamed.txt");
+        assert!(!home.join("renamed.txt").exists());
+        assert!(home.join(".local/share/Trash/files/renamed.txt").exists());
+        assert!(files.selected.is_none());
+
+        // A second file with the same name gets a numbered Trash copy.
+        assert_eq!(files.create_file("renamed.txt").unwrap(), "renamed.txt");
+        files.trash_selected(&home).unwrap();
+        assert!(home.join(".local/share/Trash/files/renamed 2.txt").exists());
+        assert!(files.create_file("renamed.txt").is_ok());
+
+        // Invalid names and duplicate names are refused without changing data.
+        assert!(files.create_file("../escape.txt").is_err());
+        assert!(files.create_file("renamed.txt").is_err());
+        assert!(files.rename_entry("renamed.txt", "bad/name").is_err());
+
+        // Trash itself is protected from being moved into Trash.
+        files.open_path(home.join(".local/share"));
+        files.selected = Some("Trash".to_string());
+        assert!(files.trash_selected(&home).is_err());
+        assert!(home.join(".local/share/Trash").exists());
+        assert!(valid_entry_name("..").is_err());
+        assert!(valid_entry_name(" padded ").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_count_matches_builtin_list() {
+        assert_eq!(APP_COUNT, 8);
+        assert_eq!(AppKind::ALL.len(), APP_COUNT);
+        assert_eq!(AppKind::ALL[6], AppKind::Calendar);
+        assert_eq!(AppKind::ALL[7], AppKind::Activity);
+    }
+
+    #[test]
+    fn terminal_history_recalls_commands_and_restores_draft() {
+        let mut terminal = TerminalState::new();
+        terminal.input = "echo one".to_string();
+        terminal.submit_input().unwrap();
+        terminal.input = "echo two".to_string();
+        terminal.submit_input().unwrap();
+        terminal.input = "draft".to_string();
+        assert!(terminal.history_prev());
+        assert_eq!(terminal.input, "echo two");
+        assert!(terminal.history_prev());
+        assert_eq!(terminal.input, "echo one");
+        assert!(terminal.history_prev());
+        assert_eq!(terminal.input, "echo one");
+        assert!(terminal.history_next());
+        assert_eq!(terminal.input, "echo two");
+        assert!(terminal.history_next());
+        assert_eq!(terminal.input, "draft");
+        assert!(!terminal.history_next());
+    }
+
+    #[test]
+    fn notes_support_select_all_copy_cut_and_paste() {
+        let mut notes = NotesState::new_empty();
+        for ch in "hello".chars() {
+            notes.insert_char(ch);
+        }
+        notes.select_all_text();
+        assert!(notes.select_all);
+        assert_eq!(notes.copy_selection().as_deref(), Some("hello"));
+        notes.paste_text("hi");
+        assert_eq!(notes.text(), "hi");
+        assert!(!notes.select_all);
+        notes.select_all_text();
+        assert_eq!(notes.cut_selection().as_deref(), Some("hi"));
+        assert_eq!(notes.text(), "");
+        notes.paste_text("world");
+        assert_eq!(notes.text(), "world");
+        assert_eq!(notes.cursor, 5);
+        assert!(notes.backspace());
+        assert_eq!(notes.text(), "worl");
+    }
+
+    #[test]
+    fn activity_monitor_parses_proc_samples_and_cpu_delta() {
+        let root = std::env::temp_dir().join(format!("rustyos-proc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("42")).unwrap();
+        fs::write(
+            root.join("stat"),
+            "cpu  100 0 50 850 0 0 0 0 0 0\ncpu0 100 0 50 850 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("meminfo"),
+            "MemTotal:       1024000 kB\nMemFree:        100000 kB\nMemAvailable:   512000 kB\n",
+        )
+        .unwrap();
+        fs::write(root.join("loadavg"), "0.50 0.25 0.10 1/10 42\n").unwrap();
+        fs::write(root.join("uptime"), "123.45 0.00\n").unwrap();
+        fs::write(
+            root.join("42/stat"),
+            "42 (rustyos-init) S 1 1 1 0 -1 4194560 1 0 0 0 5 2 0 0 20 0 1 0 10 1000 100 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        let mut monitor = MonitorState {
+            sample: SystemSample::default(),
+            previous_cpu: None,
+            status: String::new(),
+            refresh_count: 0,
+        };
+        monitor.refresh_from(&root);
+        assert_eq!(monitor.refresh_count, 1);
+        assert!(monitor.sample.available);
+        assert_eq!(monitor.sample.cpu_busy_percent, None);
+        assert_eq!(monitor.sample.mem_total_kb, 1_024_000);
+        assert_eq!(monitor.sample.mem_available_kb, 512_000);
+        assert_eq!(monitor.sample.memory_used_kb(), 512_000);
+        assert!((monitor.sample.load_one - 0.5).abs() < 0.001);
+        assert_eq!(monitor.sample.uptime_secs, 123);
+        assert_eq!(monitor.sample.process_count, 1);
+        assert_eq!(monitor.sample.processes[0].pid, 42);
+        assert_eq!(monitor.sample.processes[0].name, "rustyos-init");
+        assert_eq!(monitor.sample.processes[0].state, 'S');
+        assert_eq!(monitor.sample.processes[0].rss_kb, 400);
+        assert_eq!(format_uptime(123), "2m 3s");
+
+        // Next sample: 100 more jiffies total, 50 more idle -> 50% busy.
+        fs::write(root.join("stat"), "cpu  150 0 50 900 0 0 0 0 0 0\n").unwrap();
+        monitor.refresh_from(&root);
+        assert_eq!(monitor.refresh_count, 2);
+        assert!((monitor.sample.cpu_busy_percent.unwrap() - 50.0).abs() < 0.01);
+
+        // A missing proc root falls back without panicking.
+        monitor.refresh_from(&root.join("missing"));
+        assert!(!monitor.sample.available);
+        assert!(monitor.sample.processes.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

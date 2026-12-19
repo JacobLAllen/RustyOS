@@ -195,10 +195,11 @@ function workspace() {
 }
 
 function dockCenter(index) {
-  const dockW = DOCK_PADDING_X * 2 + DOCK_ICON * 7 + DOCK_GAP * 5 + 16;
+  // Eight apps plus Trash: 9 icons, 7 gaps between app icons, divider zone.
+  const dockW = DOCK_PADDING_X * 2 + DOCK_ICON * 9 + DOCK_GAP * 7 + 16;
   const dockX = (WIDTH - dockW) / 2;
   const dockY = HEIGHT - DOCK_BOTTOM_MARGIN - DOCK_HEIGHT;
-  if (index >= 6) return { x: dockX + dockW - DOCK_PADDING_X - DOCK_ICON / 2, y: dockY + 31 };
+  if (index >= 8) return { x: dockX + dockW - DOCK_PADDING_X - DOCK_ICON / 2, y: dockY + 31 };
   return { x: dockX + DOCK_PADDING_X + DOCK_ICON / 2 + index * (DOCK_ICON + DOCK_GAP), y: dockY + 31 };
 }
 
@@ -211,6 +212,8 @@ function nextWindowRect(kind, cascade) {
     calculator: [340, 500],
     settings: [760, 620],
     gallery: [760, 580],
+    calendar: [760, 600],
+    activity: [760, 560],
   };
   const [w, h] = sizes[kind];
   const ws = workspace();
@@ -621,6 +624,8 @@ async function main() {
     const dockCalculator = dock(3);
     const dockSettings = dock(4);
     const dockGallery = dock(5);
+    const dockCalendar = dock(6);
+    const dockActivity = dock(7);
 
     // The guest renders in software under TCG, so a full redraw with several
     // open windows can take a couple of seconds. Wait for each state to reach
@@ -779,7 +784,9 @@ async function main() {
       }
     }
     if (!launcherOpen) fail('Launcher overlay did not open');
-    await waitPixel(900, 500, (r, g, b) => r + g + b > 600, 'Launcher overlay panel');
+    // In the light theme the search field is bright; sample it away from text
+    // so the check does not depend on how many tiles fill the panel.
+    await waitPixel(900, 190, (r, g, b) => r + g + b > 600, 'Launcher overlay panel');
     await typeText('fil');
     await settle(FRAME_SETTLE_MS);
     // The launcher search field is white over the dark Gallery window.
@@ -818,6 +825,17 @@ async function main() {
     await settle(FRAME_SETTLE_MS);
     await screendump('vm-files-open-note');
 
+    // ---------- Calendar and Activity Monitor: open from the Dock ----------
+    await click(dockCalendar.x, dockCalendar.y);
+    await waitMarker('RUSTYOS_APP_OPEN app=calendar', 15000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-calendar');
+    await click(dockActivity.x, dockActivity.y);
+    await waitMarker('RUSTYOS_APP_OPEN app=activity', 15000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-activity');
+    console.log('new apps: Calendar and Activity Monitor opened from the Dock');
+
     // ---------- Control Center: toggle Reduce Transparency ----------
     // Use the menu-bar control center reported by the shell; toggle center is
     // (1236, 207).
@@ -837,6 +855,12 @@ async function main() {
       'Control Center toggle ON',
     );
     saveShot('vm-control-center-toggled', ccOn);
+
+    // Screenshot button center: (1120, 295) from control_center_layout().
+    await click(1120, 295, 350);
+    await waitMarker('RUSTYOS_SCREENSHOT_SAVED path=/home/rusty/Pictures/Screenshot-', 20000);
+    await settle(FRAME_SETTLE_MS);
+    console.log('control center: screenshot saved to /home/rusty/Pictures');
 
     // ---------- System menu -> Shut Down -> confirmation -> poweroff ----------
     // Clicking outside an open Control Center only closes it, so dismiss the
@@ -965,7 +989,7 @@ async function main() {
       const maxPresent = Math.max(...framesSeen.map((f) => f.present));
       console.log(`frames presented: ${framesSeen.length} (max render ${maxRender} ms, max present ${maxPresent} ms)`);
     }
-    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, control center toggle, shutdown confirm');
+    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, control center toggle, screenshot saved, shutdown confirm');
     console.log('PASS: QEMU desktop smoke test');
   } catch (error) {
     markersDone = true;

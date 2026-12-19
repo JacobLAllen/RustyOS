@@ -51,15 +51,20 @@ are later roadmap work, not requirements to boot or test the current VM.
 - Built-in apps: Files, Terminal (real BusyBox `sh`), Notes, Calculator,
   six-page System Settings (Appearance, Desktop, Display, Accessibility,
   Date & Time, System), Wallpaper Gallery (four original procedural
-  wallpapers).
+  wallpapers), Calendar, and Activity Monitor. Files adds New File, Rename,
+  row selection, and Move to Trash; Notes adds Ctrl+A/C/X/V clipboard edits;
+  Terminal adds Up/Down history; Control Center adds **Take Screenshot**
+  (clean desktop PNG in `Pictures/`).
 - Real evdev input: virtio keyboard, virtio tablet, PS/2 mouse, USB HID
   modules; US keymap and modifier handling; event-driven idle loop.
 - Live theme, desktop, display, accessibility, and clock settings with
   settings saved to `/home/rusty/.config/rustyos/settings.toml`; Reset
   Appearance resets appearance options, Reset All Settings restores all
   defaults, and Restore Latest Backup reloads settings and the clock.
-- `rustyos.test=1` desktop self-test verified in QEMU (8/8 checks, including
-  Reset Appearance), automated in `tests/qemu-boot-modes.mjs`.
+- `rustyos.test=1` desktop self-test verified in QEMU (12/12 checks, including
+  Reset Appearance, Files create/rename/Trash, Calendar month navigation,
+  Activity Monitor refresh, and screenshot PNG save), automated in
+  `tests/qemu-boot-modes.mjs`.
 - Direct DRM/KMS dumb-buffer presentation on `/dev/dri/card0`
   (`SETCRTC`, XRGB8888, `DIRTYFB`) with `/dev/fb0` fallback (ADR 0007; ADR
   0012 replaced this with double-buffered page flips and a broker).
@@ -70,7 +75,7 @@ are later roadmap work, not requirements to boot or test the current VM.
   notes/settings verified across a reboot.
 - `rustyos.reset=1` boot option backs up `/home/rusty` to
   `/home/.rustyos-backups/reset-<ms>`, syncs, then removes contents before
-  seeding defaults; verified on a shared disk (`removed=6`, then 8/8
+  seeding defaults; verified on a shared disk (`removed=6`, then 12/12
   self-test).
 - Session Landlock + seccomp-bpf sandbox (ADR 0009): `PR_SET_NO_NEW_PRIVS`,
   read-only root, `/home/rusty`, `/tmp`, seccomp denylist with `clone3` fallback
@@ -105,9 +110,9 @@ are later roadmap work, not requirements to boot or test the current VM.
 - Direct `mount(2)`, `sethostname(2)`, `finit_module(2)`, and `sync(2)` calls
   through the marked `rustyos-sys` FFI crate, ordered module loading with a
   BusyBox fallback, and splash/desktop startup overlap.
-- Automated `tests/qemu-boot-modes.mjs` coverage: DRM/disk self-test 8/8,
-  fbdev/RAM fallback 8/8, reset-on-disk 8/8, restore-command self-test under
-  the session sandbox, legacy FAT16 superfloppy on `/dev/vda` 8/8, interactive
+- Automated `tests/qemu-boot-modes.mjs` coverage: DRM/disk self-test 12/12,
+  fbdev/RAM fallback 12/12, reset-on-disk 12/12, restore-command self-test under
+  the session sandbox, legacy FAT16 superfloppy on `/dev/vda` 12/12, interactive
   `desktop=off` shell; Launcher open state marked
   with   `RUSTYOS_LAUNCHER_OPEN` to avoid flaky pixel-only retries. Full-range
   FAT16 geometry tests cover 8..=1024 MiB.
@@ -121,7 +126,7 @@ are later roadmap work, not requirements to boot or test the current VM.
   `rustyos.test=timeout` verifies the 30 s handoff timeout, kill, and shell
   fallback. `rustyos.test=1 rustyos.splash_ms=2500` verifies the splash hold
   is at least 2500 ms.
-- Stress coverage: window lifecycle loop test (open all six apps, minimize,
+- Stress coverage: window lifecycle loop test (open all eight apps, minimize,
   restore, close all, repeat 8 rounds) and a 150-file Files listing test.
 - Menu-bar clock width is fixed to the widest date/time text so the search
   and Control Center icons do not move when the clock changes; the shell logs
@@ -164,11 +169,19 @@ are later roadmap work, not requirements to boot or test the current VM.
 - Advanced shell features: Dock magnification, pinned apps, stacks, widgets,
   Mission Control, Launchpad, Stage Manager, Quick Look, notifications,
   hot corners, Dynamic Island, multi-user login, window fullscreen, keyboard
-  navigation/focus ring, screenshots. (A single-user lock screen exists.)
-- More built-in apps and settings: Text Editor, Preview, Activity Monitor,
-  Clock, Calendar, Reminders, Weather, Music, Photos, Archive Utility, Disk
-  Utility, Installer, Software Update, Help; localization catalog; sound;
-  screen reader and contrast settings.
+  navigation/focus ring, desktop/context menus, Alt+Tab app switcher,
+  drag-and-drop files. (A single-user lock screen, Control Center screenshots,
+  Terminal history, and Notes clipboard shortcuts exist.)
+- More built-in apps and settings: Text Editor, Preview, Clock, Reminders,
+  Weather, Music, Photos, Archive Utility, Disk Utility, Installer, Software
+  Update, Help, web browser, mail client, terminal tabs; localization catalog;
+  sound; screen reader and contrast settings. (Calendar and Activity Monitor
+  now exist.)
+- Networking and connectivity: TCP/IP stack setup, Wi-Fi/Ethernet manager,
+  DHCP, DNS, firewall, remote access, and browser engine. The preview boots
+  with no network configuration.
+- Printing, audio playback/recording, power management, user accounts and
+  permissions UI, file associations, and desktop search.
 
 ## Persistence and system
 

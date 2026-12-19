@@ -3,7 +3,7 @@
 use design_tokens::tokens::layout as tokens;
 use glass_render::{FontWeight, Fonts, RectF};
 
-use crate::apps::AppKind;
+use crate::apps::{AppKind, APP_COUNT};
 
 pub const MENU_BAR_H: f32 = tokens::MENU_BAR_HEIGHT as f32;
 pub const WINDOW_TOOLBAR_H: f32 = tokens::TOOLBAR_HEIGHT as f32;
@@ -110,14 +110,16 @@ pub fn menu_bar_layout(width: u32, fonts: &Fonts, active_app: &str, clock: &str)
 
 // ---------- Dock ----------
 
+pub const DOCK_APP_COUNT: usize = APP_COUNT;
+
 pub struct DockLayout {
     pub dock: RectF,
-    pub app_rects: [RectF; 6],
+    pub app_rects: [RectF; DOCK_APP_COUNT],
     pub trash_rect: RectF,
 }
 
 impl DockLayout {
-    /// Returns 0..=5 for apps and 6 for Trash.
+    /// Returns 0..=7 for apps and 8 for Trash.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         for (index, rect) in self.app_rects.iter().enumerate() {
             if rect.contains(x, y) {
@@ -125,7 +127,7 @@ impl DockLayout {
             }
         }
         if self.trash_rect.contains(x, y) {
-            return Some(6);
+            return Some(DOCK_APP_COUNT);
         }
         None
     }
@@ -138,17 +140,20 @@ pub fn dock_layout(width: u32, height: u32) -> DockLayout {
     let padding_x = tokens::DOCK_PADDING_X as f32;
     let gap = tokens::DOCK_GAP as f32;
     let divider_zone = 16.0;
-    let dock_w = padding_x * 2.0 + icon * 7.0 + gap * 5.0 + divider_zone;
+    let dock_w = padding_x * 2.0
+        + icon * (DOCK_APP_COUNT as f32 + 1.0)
+        + gap * (DOCK_APP_COUNT as f32 - 1.0)
+        + divider_zone;
     let dock_x = ((w - dock_w) * 0.5).max(4.0);
     let dock_y = h - tokens::DOCK_BOTTOM_MARGIN as f32 - DOCK_HEIGHT;
     let dock = RectF::new(dock_x, dock_y, dock_w, DOCK_HEIGHT);
-    let mut app_rects = [RectF::new(0.0, 0.0, 0.0, 0.0); 6];
+    let mut app_rects = [RectF::new(0.0, 0.0, 0.0, 0.0); DOCK_APP_COUNT];
     for (index, rect) in app_rects.iter_mut().enumerate() {
         let cx = dock_x + padding_x + icon * 0.5 + index as f32 * (icon + gap);
-        *rect = RectF::new(cx - 26.0, dock_y + 4.0, 52.0, DOCK_HEIGHT - 8.0);
+        *rect = RectF::new(cx - 24.0, dock_y + 4.0, 48.0, DOCK_HEIGHT - 8.0);
     }
     let trash_cx = dock_x + dock_w - padding_x - icon * 0.5;
-    let trash_rect = RectF::new(trash_cx - 26.0, dock_y + 4.0, 52.0, DOCK_HEIGHT - 8.0);
+    let trash_rect = RectF::new(trash_cx - 24.0, dock_y + 4.0, 48.0, DOCK_HEIGHT - 8.0);
     DockLayout {
         dock,
         app_rects,
@@ -156,9 +161,9 @@ pub fn dock_layout(width: u32, height: u32) -> DockLayout {
     }
 }
 
-/// Screen center of a Dock icon (0..=5 apps, 6 Trash).
+/// Screen center of a Dock icon (0..=7 apps, 8 Trash).
 pub fn dock_icon_center(layout: &DockLayout, index: usize) -> (f32, f32) {
-    if index >= 6 {
+    if index >= DOCK_APP_COUNT {
         (layout.trash_rect.center_x(), layout.dock.y + 31.0)
     } else {
         let rect = layout.app_rects[index];
@@ -239,6 +244,10 @@ pub struct FilesLayout {
     pub new_folder: RectF,
     pub list: RectF,
     pub row_height: f32,
+    pub new_file: RectF,
+    pub rename: RectF,
+    pub trash: RectF,
+    pub prompt: RectF,
 }
 
 pub fn files_layout(inner: RectF) -> FilesLayout {
@@ -260,6 +269,16 @@ pub fn files_layout(inner: RectF) -> FilesLayout {
         (inner.w - 20.0).max(20.0),
         (inner.h - 48.0 - 26.0).max(40.0),
     );
+    let action_y = inner.bottom() - 25.0;
+    let new_file = RectF::new(inner.x + 10.0, action_y, 70.0, 22.0);
+    let rename = RectF::new(new_file.right() + 6.0, action_y, 64.0, 22.0);
+    let trash = RectF::new(rename.right() + 6.0, action_y, 58.0, 22.0);
+    let prompt = RectF::new(
+        inner.x + 10.0,
+        inner.bottom() - 36.0,
+        (inner.w - 20.0).max(20.0),
+        30.0,
+    );
     FilesLayout {
         up,
         path,
@@ -269,6 +288,10 @@ pub fn files_layout(inner: RectF) -> FilesLayout {
         new_folder,
         list,
         row_height: 30.0,
+        new_file,
+        rename,
+        trash,
+        prompt,
     }
 }
 
@@ -491,6 +514,101 @@ pub fn settings_layout(inner: RectF) -> SettingsLayout {
     }
 }
 
+// ---------- Calendar ----------
+
+pub struct CalendarLayout {
+    pub prev: RectF,
+    pub next: RectF,
+    pub today: RectF,
+    pub grid: RectF,
+    pub info: RectF,
+    pub weekday_y: f32,
+    pub cells: [[RectF; 7]; 6],
+}
+
+pub fn calendar_layout(inner: RectF) -> CalendarLayout {
+    let zero = RectF::new(0.0, 0.0, 0.0, 0.0);
+    let next = RectF::new(inner.right() - 20.0 - 32.0, inner.y + 20.0, 32.0, 32.0);
+    let prev = RectF::new(next.x - 6.0 - 32.0, inner.y + 20.0, 32.0, 32.0);
+    let today = RectF::new(prev.x - 10.0 - 72.0, inner.y + 21.0, 72.0, 30.0);
+    let top = inner.y + 68.0;
+    let bottom = inner.bottom() - 18.0;
+    let side_gap = 16.0;
+    let info_w = (inner.w * 0.3).clamp(150.0, 230.0);
+    let grid_w = (inner.w - 40.0 - side_gap - info_w).max(260.0);
+    let grid = RectF::new(inner.x + 20.0, top, grid_w, (bottom - top).max(160.0));
+    let info = RectF::new(grid.right() + side_gap, top, info_w, grid.h);
+    let weekday_y = grid.y + 22.0;
+    let pad = 10.0;
+    let header = 36.0;
+    let cell_w = ((grid.w - pad * 2.0) / 7.0).max(20.0);
+    let cell_h = ((grid.h - header - pad) / 6.0).max(20.0);
+    let mut cells = [[zero; 7]; 6];
+    for (row, week) in cells.iter_mut().enumerate() {
+        for (col, cell) in week.iter_mut().enumerate() {
+            *cell = RectF::new(
+                grid.x + pad + col as f32 * cell_w,
+                grid.y + header + row as f32 * cell_h,
+                cell_w,
+                cell_h,
+            );
+        }
+    }
+    CalendarLayout {
+        prev,
+        next,
+        today,
+        grid,
+        info,
+        weekday_y,
+        cells,
+    }
+}
+
+// ---------- Activity Monitor ----------
+
+pub struct MonitorLayout {
+    pub refresh: RectF,
+    pub cards: [RectF; 4],
+    pub list: RectF,
+    pub row_height: f32,
+}
+
+impl MonitorLayout {
+    pub fn row_capacity(&self) -> usize {
+        ((self.list.h / self.row_height).floor() as usize).max(1)
+    }
+}
+
+pub fn monitor_layout(inner: RectF) -> MonitorLayout {
+    let refresh = RectF::new(inner.right() - 20.0 - 92.0, inner.y + 22.0, 92.0, 30.0);
+    let top = inner.y + 68.0;
+    let gap = 12.0;
+    let card_w = ((inner.w - 40.0 - gap * 3.0) / 4.0).max(70.0);
+    let mut cards = [RectF::new(0.0, 0.0, 0.0, 0.0); 4];
+    for (index, card) in cards.iter_mut().enumerate() {
+        *card = RectF::new(
+            inner.x + 20.0 + index as f32 * (card_w + gap),
+            top,
+            card_w,
+            88.0,
+        );
+    }
+    let list_top = top + 88.0 + 38.0;
+    let list = RectF::new(
+        inner.x + 20.0,
+        list_top,
+        (inner.w - 40.0).max(100.0),
+        (inner.bottom() - 22.0 - list_top).max(60.0),
+    );
+    MonitorLayout {
+        refresh,
+        cards,
+        list,
+        row_height: 28.0,
+    }
+}
+
 // ---------- Gallery ----------
 
 pub fn gallery_layout(inner: RectF) -> [RectF; 4] {
@@ -614,6 +732,7 @@ pub struct ControlCenterLayout {
     pub reduce_toggle: RectF,
     pub gallery_button: RectF,
     pub settings_button: RectF,
+    pub screenshot_button: RectF,
 }
 
 pub fn control_center_layout(width: u32) -> ControlCenterLayout {
@@ -623,7 +742,7 @@ pub fn control_center_layout(width: u32) -> ControlCenterLayout {
         (w - panel_w - 10.0).max(8.0),
         MENU_BAR_H + 8.0,
         panel_w,
-        250.0,
+        286.0,
     );
     let pad = 14.0;
     let button_w = (panel.w - 2.0 * pad - 16.0) / 3.0;
@@ -648,6 +767,7 @@ pub fn control_center_layout(width: u32) -> ControlCenterLayout {
     let half = (panel.w - 2.0 * pad - 8.0) / 2.0;
     let gallery_button = RectF::new(panel.x + pad, panel.y + 206.0, half, 30.0);
     let settings_button = RectF::new(panel.x + pad + half + 8.0, panel.y + 206.0, half, 30.0);
+    let screenshot_button = RectF::new(panel.x + pad, panel.y + 244.0, panel.w - 2.0 * pad, 30.0);
     ControlCenterLayout {
         panel,
         theme_buttons,
@@ -655,13 +775,14 @@ pub fn control_center_layout(width: u32) -> ControlCenterLayout {
         reduce_toggle,
         gallery_button,
         settings_button,
+        screenshot_button,
     }
 }
 
 pub struct LauncherLayout {
     pub panel: RectF,
     pub search: RectF,
-    pub tiles: [RectF; 6],
+    pub tiles: [RectF; APP_COUNT],
 }
 
 pub fn launcher_layout(width: u32, height: u32) -> LauncherLayout {
@@ -675,13 +796,13 @@ pub fn launcher_layout(width: u32, height: u32) -> LauncherLayout {
     let search = RectF::new(panel.x + 18.0, panel.y + 18.0, panel.w - 36.0, 42.0);
     let top = search.bottom() + 16.0;
     let gap = 12.0;
-    let tile_w = ((panel.w - 36.0 - gap * 2.0) / 3.0).max(80.0);
+    let tile_w = ((panel.w - 36.0 - gap * 3.0) / 4.0).max(72.0);
     let tile_h = ((panel.bottom() - 16.0 - top - gap) / 2.0).max(70.0);
     let zero = RectF::new(0.0, 0.0, 0.0, 0.0);
-    let mut tiles = [zero; 6];
+    let mut tiles = [zero; APP_COUNT];
     for (i, rect) in tiles.iter_mut().enumerate() {
-        let col = (i % 3) as f32;
-        let row = (i / 3) as f32;
+        let col = (i % 4) as f32;
+        let row = (i / 4) as f32;
         *rect = RectF::new(
             panel.x + 18.0 + col * (tile_w + gap),
             top + row * (tile_h + gap),
@@ -711,5 +832,27 @@ mod tests {
         assert_eq!(a.control.x, b.control.x);
         assert_eq!(a.clock.x, b.clock.x);
         assert_eq!(a.clock.w, b.clock.w);
+    }
+
+    #[test]
+    fn calendar_grid_has_42_ordered_cells() {
+        let inner = RectF::new(100.0, 100.0, 760.0, 548.0);
+        let layout = calendar_layout(inner);
+        assert_eq!(layout.cells.len(), 6);
+        assert!(layout.cells[0][0].y < layout.cells[5][0].y);
+        assert!(layout.cells[0][0].x < layout.cells[0][6].x);
+        assert!(layout
+            .grid
+            .contains(layout.cells[5][6].center_x(), layout.cells[5][6].center_y()));
+    }
+
+    #[test]
+    fn monitor_cards_fit_inside_the_content_area() {
+        let inner = RectF::new(100.0, 100.0, 700.0, 508.0);
+        let layout = monitor_layout(inner);
+        assert!(layout.refresh.right() <= inner.right());
+        assert!(layout.cards[3].right() <= inner.right());
+        assert!(layout.list.bottom() <= inner.bottom());
+        assert!(layout.row_capacity() >= 4);
     }
 }

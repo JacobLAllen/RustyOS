@@ -30,8 +30,8 @@ use design_tokens::Theme;
 use glass_render::{Canvas, Fonts, RectF};
 
 use crate::apps::{
-    filter_apps, AppKind, AppState, CalculatorState, FilesState, NotesState, SettingsState,
-    TerminalState,
+    filter_apps, AppKind, AppState, CalculatorState, CalendarState, FilesPromptAction, FilesState,
+    MonitorState, NotesState, SettingsState, TerminalState,
 };
 use crate::keys::{DesktopInput, Key, Modifiers, MouseButton};
 use crate::layout::*;
@@ -159,12 +159,13 @@ pub struct Desktop {
     pointer_pressed: bool,
     dock_hover: Option<usize>,
     drag: Option<DragState>,
+    clipboard: String,
 
     background: Canvas,
     menubar_layer: Canvas,
     dock_layer: Canvas,
     dock_origin_y: i32,
-    dock_cache: [Option<Canvas>; 8],
+    dock_cache: [Option<Canvas>; DOCK_APP_COUNT + 2],
     scene: Canvas,
     scene_base: Canvas,
     cursor_bounds: Option<(u32, u32, u32, u32)>,
@@ -186,7 +187,7 @@ impl Desktop {
         let background =
             render::render_desktop_background(width, height, &settings, &theme, &fonts);
         let menubar_layer = render::render_menubar_layer(width, &fonts, "Desktop", &clock, &theme);
-        let running = [false; 6];
+        let running = [false; DOCK_APP_COUNT];
         let (dock_layer, dock_origin_y) =
             render::render_dock_layer(width, height, &fonts, &running, None, &theme);
         let scene = Canvas::new(width, height, design_tokens::Color::hex(0x050B16));
@@ -224,6 +225,7 @@ impl Desktop {
             pointer_pressed: false,
             dock_hover: None,
             drag: None,
+            clipboard: String::new(),
             background,
             menubar_layer,
             dock_layer,
@@ -273,6 +275,10 @@ impl Desktop {
 
     pub fn clock(&self) -> &str {
         &self.clock
+    }
+
+    fn current_unix(&self) -> u64 {
+        self.clock_unix.unwrap_or_else(clock::current_unix)
     }
 
     pub fn window_count(&self) -> usize {
@@ -346,6 +352,7 @@ impl Desktop {
     /// Update the menu bar clock from a UTC Unix timestamp using the current
     /// Date & Time settings.
     pub fn set_clock_time(&mut self, unix_secs: u64) {
+        let time_changed = self.clock_unix != Some(unix_secs);
         self.clock_unix = Some(unix_secs);
         let text = clock::format_clock(
             unix_secs,
@@ -357,6 +364,32 @@ impl Desktop {
             self.clock = text;
             self.menubar_dirty = true;
             self.mark_dirty();
+        }
+        if time_changed {
+            let mut changed = false;
+            for window in &mut self.windows {
+                match &mut window.state {
+                    AppState::Calendar(calendar) => {
+                        let old_today = calendar.today();
+                        let following = calendar.view_year == old_today.year
+                            && calendar.view_month == old_today.month
+                            && calendar.selected
+                                == Some((old_today.year, old_today.month, old_today.day));
+                        calendar.set_today_unix(unix_secs, following);
+                        window.layer_dirty = true;
+                        changed = true;
+                    }
+                    AppState::Activity(monitor) => {
+                        monitor.refresh();
+                        window.layer_dirty = true;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if changed {
+                self.mark_dirty();
+            }
         }
     }
 
@@ -403,8 +436,8 @@ impl Desktop {
         }
     }
 
-    fn running_apps(&self) -> [bool; 6] {
-        let mut running = [false; 6];
+    fn running_apps(&self) -> [bool; DOCK_APP_COUNT] {
+        let mut running = [false; DOCK_APP_COUNT];
         for window in &self.windows {
             running[window.kind.dock_index()] = true;
         }
@@ -444,6 +477,8 @@ impl Desktop {
             AppKind::Calculator => (340.0, 500.0, 300.0, 430.0),
             AppKind::Settings => (760.0, 620.0, 600.0, 500.0),
             AppKind::Gallery => (760.0, 580.0, 560.0, 440.0),
+            AppKind::Calendar => (760.0, 600.0, 560.0, 460.0),
+            AppKind::Activity => (760.0, 560.0, 560.0, 420.0),
         }
     }
 
@@ -676,12 +711,24 @@ impl Desktop {
     pub fn open_app(&mut self, kind: AppKind) {
         if let Some(index) = self.window_index_by_kind(kind) {
             let id = self.windows[index].id;
+            let unix_secs = self.current_unix();
             let mut refreshed = false;
-            if let AppState::Files(files) = &mut self.windows[index].state {
-                if files.cwd != self.home {
-                    files.refresh();
+            match &mut self.windows[index].state {
+                AppState::Files(files) => {
+                    if files.cwd != self.home {
+                        files.refresh();
+                        refreshed = true;
+                    }
+                }
+                AppState::Activity(monitor) => {
+                    monitor.refresh();
                     refreshed = true;
                 }
+                AppState::Calendar(calendar) => {
+                    calendar.set_today_unix(unix_secs, false);
+                    refreshed = true;
+                }
+                _ => {}
             }
             if refreshed {
                 self.windows[index].layer_dirty = true;
@@ -699,6 +746,11 @@ impl Desktop {
             AppKind::Calculator => AppState::Calculator(CalculatorState::new()),
             AppKind::Settings => AppState::Settings(SettingsState::default()),
             AppKind::Gallery => AppState::Gallery,
+            AppKind::Calendar => {
+                let unix_secs = self.current_unix();
+                AppState::Calendar(CalendarState::new(unix_secs))
+            }
+            AppKind::Activity => AppState::Activity(MonitorState::new()),
         };
         self.push_window(kind, state);
     }
@@ -863,6 +915,56 @@ impl Desktop {
             self.control_center_open = false;
             self.open_app(AppKind::Settings);
             self.mark_dirty();
+            return;
+        }
+        if cl.screenshot_button.contains(x, y) {
+            self.control_center_open = false;
+            self.take_screenshot();
+            self.mark_dirty();
+        }
+    }
+
+    /// Save the clean composed desktop (no cursor or overlay) as a PNG in
+    /// `/home/rusty/Pictures` through the `files` helper profile.
+    fn take_screenshot(&mut self) -> Option<PathBuf> {
+        self.control_center_open = false;
+        self.system_menu_open = false;
+        self.app_menu_open = false;
+        self.launcher_open = false;
+        self.about_open = false;
+        self.base_dirty = true;
+        self.mark_dirty();
+        self.compose();
+        let dir = self.home.join("Pictures");
+        let secs = self.current_unix();
+        let mut path = dir.join(format!("Screenshot-{secs}.png"));
+        let mut suffix = 2;
+        while path.exists() && suffix <= 99 {
+            path = dir.join(format!("Screenshot-{secs}-{suffix}.png"));
+            suffix += 1;
+        }
+        let bytes = match self.scene_base.encode_png() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.log(&format!(
+                    "RUSTYOS_SCREENSHOT_FAILED error=\"{}\"",
+                    error.replace('"', "'")
+                ));
+                return None;
+            }
+        };
+        match crate::app_sandbox::write_bytes("files", &path, &bytes) {
+            Ok(()) => {
+                self.log(&format!("RUSTYOS_SCREENSHOT_SAVED path={}", path.display()));
+                Some(path)
+            }
+            Err(error) => {
+                self.log(&format!(
+                    "RUSTYOS_SCREENSHOT_FAILED error=\"{}\"",
+                    error.replace('"', "'")
+                ));
+                None
+            }
         }
     }
 
@@ -908,16 +1010,22 @@ impl Desktop {
         let current_settings = self.settings;
         let mut follow: Option<FollowUp> = None;
         let mut layer_dirty = false;
+        let mut file_marker: Option<String> = None;
         {
             let window = &mut self.windows[index];
             match &mut window.state {
                 AppState::Files(files) => {
                     let fl = files_layout(content);
-                    if fl.up.contains(x, y) {
+                    if files.prompt.is_some() {
+                        if !fl.prompt.contains(x, y) {
+                            files.cancel_prompt();
+                            layer_dirty = true;
+                        }
+                    } else if fl.up.contains(x, y) {
                         files.go_up();
                         layer_dirty = true;
                     } else if fl.home.contains(x, y) {
-                        files.open_path(home);
+                        files.open_path(home.clone());
                         layer_dirty = true;
                     } else if fl.documents.contains(x, y) {
                         files.open_path(home.join("Documents"));
@@ -928,6 +1036,17 @@ impl Desktop {
                     } else if fl.new_folder.contains(x, y) {
                         let _ = files.create_folder();
                         layer_dirty = true;
+                    } else if fl.new_file.contains(x, y) {
+                        files.begin_new_file();
+                        layer_dirty = true;
+                    } else if fl.rename.contains(x, y) {
+                        let _ = files.begin_rename();
+                        layer_dirty = true;
+                    } else if fl.trash.contains(x, y) {
+                        if let Ok(name) = files.trash_selected(&home) {
+                            file_marker = Some(format!("RUSTYOS_FILE_TRASHED name={name}"));
+                        }
+                        layer_dirty = true;
                     } else if fl.list.contains(x, y) {
                         let row = ((y - fl.list.y) / fl.row_height).floor() as usize;
                         let visible =
@@ -935,6 +1054,7 @@ impl Desktop {
                         let entry_index = visible.get(files.scroll + row).copied();
                         let entry = entry_index.and_then(|i| files.entries.get(i)).cloned();
                         if let Some(entry) = entry {
+                            files.selected = Some(entry.name.clone());
                             let path = files.cwd.join(&entry.name);
                             if entry.is_dir {
                                 files.open_path(path);
@@ -1107,6 +1227,39 @@ impl Desktop {
                         }
                     }
                 }
+                AppState::Calendar(calendar) => {
+                    let cl = calendar_layout(content);
+                    if cl.prev.contains(x, y) {
+                        calendar.go_month(-1);
+                        layer_dirty = true;
+                    } else if cl.next.contains(x, y) {
+                        calendar.go_month(1);
+                        layer_dirty = true;
+                    } else if cl.today.contains(x, y) {
+                        calendar.go_today();
+                        layer_dirty = true;
+                    } else {
+                        let grid = calendar.month_grid();
+                        'days: for (row, week) in cl.cells.iter().enumerate() {
+                            for (col, cell) in week.iter().enumerate() {
+                                if cell.contains(x, y) {
+                                    if let Some(Some(day)) = grid.get(row * 7 + col) {
+                                        calendar.select_day(*day);
+                                        layer_dirty = true;
+                                    }
+                                    break 'days;
+                                }
+                            }
+                        }
+                    }
+                }
+                AppState::Activity(monitor) => {
+                    let ml = monitor_layout(content);
+                    if ml.refresh.contains(x, y) {
+                        monitor.refresh();
+                        layer_dirty = true;
+                    }
+                }
                 AppState::Terminal(_) => {}
             }
         }
@@ -1115,6 +1268,9 @@ impl Desktop {
                 window.layer_dirty = true;
             }
             self.mark_dirty();
+        }
+        if let Some(marker) = file_marker {
+            self.log(&marker);
         }
         match follow {
             Some(FollowUp::OpenNotes(path, text)) => self.open_file_notes_window(path, text),
@@ -1396,7 +1552,7 @@ impl Desktop {
         if self.settings.show_dock {
             let dock = dock_layout(self.width, self.height);
             if let Some(index) = dock.hit(px, py) {
-                if index < 6 {
+                if index < DOCK_APP_COUNT {
                     self.open_app(AppKind::ALL[index]);
                 } else {
                     self.open_trash();
@@ -1569,6 +1725,9 @@ impl Desktop {
         let mut layer_dirty = false;
         let mut terminal_marker: Option<String> = None;
         let mut note_marker: Option<String> = None;
+        let mut file_marker: Option<String> = None;
+        let mut next_clipboard: Option<String> = None;
+        let clipboard = self.clipboard.clone();
         {
             let window = &mut self.windows[index];
             match &mut window.state {
@@ -1592,6 +1751,16 @@ impl Desktop {
                     }
                     Key::Backspace => {
                         if terminal.input.pop().is_some() {
+                            layer_dirty = true;
+                        }
+                    }
+                    Key::Up => {
+                        if terminal.history_prev() {
+                            layer_dirty = true;
+                        }
+                    }
+                    Key::Down => {
+                        if terminal.history_next() {
                             layer_dirty = true;
                         }
                     }
@@ -1622,6 +1791,36 @@ impl Desktop {
                                     notes.status = error;
                                     changed = true;
                                 }
+                            }
+                        }
+                        Key::Char(ch) if mods.ctrl && (ch == 'a' || ch == 'A') => {
+                            notes.select_all_text();
+                            changed = true;
+                        }
+                        Key::Char(ch) if mods.ctrl && (ch == 'c' || ch == 'C') => {
+                            if let Some(text) = notes.copy_selection() {
+                                next_clipboard = Some(text);
+                                notes.status = "Copied".to_string();
+                                changed = true;
+                            } else {
+                                changed = false;
+                            }
+                        }
+                        Key::Char(ch) if mods.ctrl && (ch == 'x' || ch == 'X') => {
+                            if let Some(text) = notes.cut_selection() {
+                                next_clipboard = Some(text);
+                                notes.status = "Cut".to_string();
+                                changed = true;
+                            } else {
+                                changed = false;
+                            }
+                        }
+                        Key::Char(ch) if mods.ctrl && (ch == 'v' || ch == 'V') => {
+                            if clipboard.is_empty() {
+                                changed = false;
+                            } else {
+                                notes.paste_text(&clipboard);
+                                changed = true;
                             }
                         }
                         Key::Char(ch) if !mods.ctrl && !mods.alt => {
@@ -1672,17 +1871,58 @@ impl Desktop {
                     }
                 }
                 AppState::Files(files) => {
-                    if key == Key::Backspace {
+                    if let Some(prompt) = &files.prompt {
+                        let action = prompt.action;
+                        match key {
+                            Key::Enter => match files.confirm_prompt() {
+                                Ok(Some(name)) => {
+                                    let op = match action {
+                                        FilesPromptAction::NewFile => "new-file",
+                                        FilesPromptAction::Rename => "rename",
+                                    };
+                                    file_marker =
+                                        Some(format!("RUSTYOS_FILE_NAME_OK op={op} name={name}"));
+                                    layer_dirty = true;
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    layer_dirty = true;
+                                }
+                            },
+                            Key::Escape => {
+                                files.cancel_prompt();
+                                layer_dirty = true;
+                            }
+                            Key::Backspace | Key::Delete => {
+                                files.prompt_backspace();
+                                layer_dirty = true;
+                            }
+                            Key::Char(ch) if !mods.ctrl && !mods.alt && !ch.is_control() => {
+                                files.prompt_push_char(ch);
+                                layer_dirty = true;
+                            }
+                            _ => {}
+                        }
+                    } else if key == Key::Backspace {
                         files.go_up();
                         layer_dirty = true;
                     }
                 }
-                AppState::Settings(_) | AppState::Gallery => {}
+                AppState::Settings(_)
+                | AppState::Gallery
+                | AppState::Calendar(_)
+                | AppState::Activity(_) => {}
             }
+        }
+        if let Some(text) = next_clipboard {
+            self.clipboard = text;
         }
         if layer_dirty {
             self.windows[index].layer_dirty = true;
             self.mark_dirty();
+        }
+        if let Some(marker) = file_marker {
+            self.log(&marker);
         }
         if let Some(marker) = terminal_marker {
             self.log(&marker);
@@ -2316,7 +2556,108 @@ impl Desktop {
             passed += 1;
         }
 
-        // 8. Compose a frame to prove layers render.
+        // 8. Files operations: create, rename, and move a file to Trash via UI.
+        total += 1;
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Files) {
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.new_file.center_x(), fl.new_file.center_y());
+            self.synthetic_type("selftest.txt");
+            let _ = self.synthetic_key(Key::Enter, Modifiers::default());
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.rename.center_x(), fl.rename.center_y());
+            self.synthetic_type("renamed.txt");
+            let _ = self.synthetic_key(Key::Enter, Modifiers::default());
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.trash.center_x(), fl.trash.center_y());
+        }
+        let trash_path = self.home.join(".local/share/Trash/files/renamed.txt");
+        let fileops_ok = trash_path.exists() && !self.home.join("renamed.txt").exists();
+        self.log(&format!("RUSTYOS_SELFTEST_FILEOPS ok={fileops_ok}"));
+        if fileops_ok {
+            passed += 1;
+        }
+
+        // 9. Calendar: open from Dock and advance one month with the arrow.
+        total += 1;
+        let (cal_x, cal_y) = dock_icon_center(&dock, AppKind::Calendar.dock_index());
+        self.synthetic_click(cal_x, cal_y);
+        let mut calendar_ok = false;
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Calendar) {
+            let before = self.windows.iter().find_map(|window| match &window.state {
+                AppState::Calendar(calendar) => Some((calendar.view_year, calendar.view_month)),
+                _ => None,
+            });
+            let cl = calendar_layout(window_content_rect(rect));
+            self.synthetic_click(cl.next.center_x(), cl.next.center_y());
+            let after = self.windows.iter().find_map(|window| match &window.state {
+                AppState::Calendar(calendar) => Some((calendar.view_year, calendar.view_month)),
+                _ => None,
+            });
+            if let (Some((year, month)), Some((new_year, new_month))) = (before, after) {
+                calendar_ok = (new_year, new_month) == clock::shift_month(year, month, 1);
+            }
+        }
+        self.log(&format!("RUSTYOS_SELFTEST_CALENDAR ok={calendar_ok}"));
+        if calendar_ok {
+            passed += 1;
+        }
+
+        // 10. Activity Monitor: open and refresh the /proc sample.
+        total += 1;
+        let (act_x, act_y) = dock_icon_center(&dock, AppKind::Activity.dock_index());
+        self.synthetic_click(act_x, act_y);
+        let mut activity_ok = false;
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Activity) {
+            let ml = monitor_layout(window_content_rect(rect));
+            self.synthetic_click(ml.refresh.center_x(), ml.refresh.center_y());
+            activity_ok = self.windows.iter().any(|window| match &window.state {
+                AppState::Activity(monitor) => {
+                    monitor.refresh_count >= 2
+                        && (!cfg!(target_os = "linux")
+                            || (monitor.sample.available && monitor.sample.mem_total_kb > 0))
+                }
+                _ => false,
+            });
+        }
+        self.log(&format!("RUSTYOS_SELFTEST_ACTIVITY ok={activity_ok}"));
+        if activity_ok {
+            passed += 1;
+        }
+
+        // 11. Screenshot: save the clean desktop from the Control Center.
+        total += 1;
+        let mb = self.menu_bar();
+        self.synthetic_click(mb.control.center_x(), mb.control.center_y());
+        let cc = control_center_layout(self.width);
+        self.synthetic_click(
+            cc.screenshot_button.center_x(),
+            cc.screenshot_button.center_y(),
+        );
+        let pictures = self.home.join("Pictures");
+        let screenshot_path = fs::read_dir(&pictures).ok().and_then(|entries| {
+            entries.flatten().map(|entry| entry.path()).find(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().starts_with("Screenshot-"))
+                    .unwrap_or(false)
+            })
+        });
+        let base_checksum = self.scene_base.checksum();
+        let screenshot_ok = screenshot_path
+            .and_then(|path| fs::read(&path).ok().map(|bytes| (path, bytes)))
+            .is_some_and(|(path, bytes)| {
+                bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+                    && glass_render::Canvas::load_png(&path).is_ok_and(|canvas| {
+                        canvas.width() == self.width
+                            && canvas.height() == self.height
+                            && canvas.checksum() == base_checksum
+                    })
+            });
+        self.log(&format!("RUSTYOS_SELFTEST_SCREENSHOT ok={screenshot_ok}"));
+        if screenshot_ok {
+            passed += 1;
+        }
+
+        // 12. Compose a frame to prove layers render.
         total += 1;
         let width = self.width;
         let height = self.height;
@@ -2618,7 +2959,7 @@ mod tests {
         let (action, ok) = desktop.run_self_test();
         assert_eq!(action, DesktopAction::PowerOff);
         assert!(ok);
-        assert!(desktop.window_count() >= 6);
+        assert!(desktop.window_count() >= 8);
         assert_eq!(desktop.settings().theme, ThemePreset::DarkGlass);
         assert_eq!(desktop.settings().wallpaper, WallpaperStyle::Tide);
         assert_eq!(
@@ -2990,6 +3331,125 @@ mod tests {
         let _ = desktop.frame_with_damage();
         assert_matches_full(&mut desktop, "launcher Enter existing Notes");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calendar_app_navigates_months_and_selects_days() {
+        let (mut desktop, dir) = test_desktop("calendar");
+        desktop.set_clock_time(1_797_638_400); // Sat 19 Dec 2026 00:00 UTC
+        desktop.open_app(AppKind::Calendar);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Calendar).unwrap());
+        let cl = calendar_layout(content);
+        click(&mut desktop, cl.next.center_x(), cl.next.center_y());
+        let (year, month) = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calendar(calendar) => Some((calendar.view_year, calendar.view_month)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((year, month), (2027, 1));
+        click(&mut desktop, cl.prev.center_x(), cl.prev.center_y());
+        // Select day 15 from the December 2026 grid.
+        let grid = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calendar(calendar) => Some(calendar.month_grid()),
+                _ => None,
+            })
+            .unwrap();
+        let index = grid.iter().position(|day| *day == Some(15)).unwrap();
+        let cell = cl.cells[index / 7][index % 7];
+        click(&mut desktop, cell.center_x(), cell.center_y());
+        let selected = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calendar(calendar) => calendar.selected,
+                _ => None,
+            });
+        assert_eq!(selected, Some((2026, 12, 15)));
+        let _ = desktop.frame();
+        // Today returns to 19 Dec 2026.
+        click(&mut desktop, cl.today.center_x(), cl.today.center_y());
+        let selected = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calendar(calendar) => calendar.selected,
+                _ => None,
+            });
+        assert_eq!(selected, Some((2026, 12, 19)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_ui_creates_renames_and_trashes_a_file() {
+        let (mut desktop, dir) = test_desktop("files-ops");
+        desktop.open_app(AppKind::Files);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Files).unwrap());
+        let fl = files_layout(content);
+        click(&mut desktop, fl.new_file.center_x(), fl.new_file.center_y());
+        desktop.type_text("ui-note.txt");
+        desktop.press_key(Key::Enter);
+        assert!(dir.join("ui-note.txt").exists());
+        let fl = files_layout(content);
+        click(&mut desktop, fl.rename.center_x(), fl.rename.center_y());
+        desktop.type_text("renamed-ui.txt");
+        desktop.press_key(Key::Enter);
+        assert!(!dir.join("ui-note.txt").exists());
+        assert!(dir.join("renamed-ui.txt").exists());
+        let fl = files_layout(content);
+        click(&mut desktop, fl.trash.center_x(), fl.trash.center_y());
+        assert!(!dir.join("renamed-ui.txt").exists());
+        assert!(dir.join(".local/share/Trash/files/renamed-ui.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activity_monitor_refreshes_and_control_center_saves_png() {
+        let (mut desktop, dir) = test_desktop("monitor-shot");
+        desktop.open_app(AppKind::Activity);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Activity).unwrap());
+        let ml = monitor_layout(content);
+        click(&mut desktop, ml.refresh.center_x(), ml.refresh.center_y());
+        let refreshes = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Activity(monitor) => Some(monitor.refresh_count),
+                _ => None,
+            });
+        assert!(refreshes.unwrap_or(0) >= 2);
+        let mb = desktop.menu_bar();
+        click(&mut desktop, mb.control.center_x(), mb.control.center_y());
+        let cc = control_center_layout(desktop.width());
+        click(
+            &mut desktop,
+            cc.screenshot_button.center_x(),
+            cc.screenshot_button.center_y(),
+        );
+        let picture = fs::read_dir(dir.join("Pictures"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("Screenshot-")
+            })
+            .expect("screenshot file");
+        let png = fs::read(&picture).unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let canvas = glass_render::Canvas::load_png(&picture).unwrap();
+        assert_eq!((canvas.width(), canvas.height()), (1280, 800));
+        // The saved image is the clean desktop, without overlays or pointer.
+        assert_eq!(canvas.checksum(), desktop.scene_base.checksum());
+        assert!(!desktop.control_center_open);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -125,7 +125,7 @@ Boot options:
   (Terminal). `rustyos.poweroff_on_shell_exit=1` powers off when that shell
   exits.
 - `rustyos.test=1` runs the app-sandbox self-test for all six profiles plus
-  `Desktop::run_self_test()` (8 checks) inside the non-root session, prints
+  `Desktop::run_self_test()` (12 checks) inside the non-root session, prints
   `RUSTYOS_APP_SANDBOX_SELFTEST`, `RUSTYOS_SELFTEST_*`, and `RUSTYOS_TEST_DONE`,
   then exits for poweroff. On ext4 test sessions it also seeds the hidden 0600
   private restore fixture that a later reset boot backs up for the restore
@@ -251,14 +251,16 @@ operations:
   uid 1000, applies an additive Landlock layer over the session policy, keeps
   `/dev/null` usable, denies raw `/dev` nodes by probe (`/dev/zero` blocked),
   writes `/tmp/rustyos-app-sandbox.status`, and runs the command or native op
-  (`--list`, `--read`, `--mkdir`, `--write`). Terminal may write `/home/rusty`
-  and `/tmp` and read both backup roots; Files only `/home/rusty`; Notes only
-  `Documents`/`Projects`; Settings only `.config/rustyos`; Calculator and
-  Gallery are read-only. Parent/self-test logs use `RUSTYOS_APP_SANDBOX` and
-  `RUSTYOS_APP_SANDBOX_SELFTEST ... profiles=6`. Files listing/read/mkdir,
-  Notes save, Settings save, and trash-folder creation go through helpers;
-  Calculator/Gallery profiles are only exercised by the self-test because
-  those apps do no file I/O.
+  (`--list`, `--read`, `--mkdir`, `--write`, `--rename`, `--write-bytes`).
+  Terminal may write `/home/rusty` and `/tmp` and read both backup roots;
+  Files only `/home/rusty`; Notes only `Documents`/`Projects`; Settings only
+  `.config/rustyos`; Calculator and Gallery are read-only. `--write-bytes`
+  accepts at most 16 MiB of binary data and is used for PNG screenshots.
+  Parent/self-test logs use `RUSTYOS_APP_SANDBOX` and
+  `RUSTYOS_APP_SANDBOX_SELFTEST ... profiles=6`. Files listing, reads, folder
+  and file creation, renames, Trash moves, and screenshot writes, Notes save,
+  and Settings save go through helpers; Calculator/Gallery profiles are only
+  exercised by the self-test because those apps do no file I/O.
 - Still missing: mount namespaces, separate app processes, per-app seccomp
   profiles, multi-user session manager, and service supervision. The shell,
   app UI, and helpers share uid 1000, `/home/rusty`, and `/tmp`. The broker
@@ -363,9 +365,9 @@ supervisor:
   the `data` subcommand itself writes the requested output path. The smoke
   and boot-mode scripts always work on temporary copies.
 - **RAM fallback** (no disk or `rustyos.persistence=off`): init mounts tmpfs
-  on `/home` and logs `RUSTYOS_HOME mode=ram`. The smoke and DRM self-test
+  on `/home` and logs   `RUSTYOS_HOME mode=ram`. The smoke and DRM self-test
   runs used the data disk; the automated fallback self-test mode verified
-  `RUSTYOS_HOME mode=ram device=tmpfs fs=tmpfs` and 8/8 checks.
+  `RUSTYOS_HOME mode=ram device=tmpfs fs=tmpfs` and 12/12 checks.
 - **Reset**: `rustyos.reset=1` first copies `/home/rusty` to
   `/home/.rustyos-backups/reset-<uptime_ms>`, syncs the filesystem, and logs
   `RUSTYOS_HOME_BACKUP path=... files=<n> bytes=<n>`. If the copy fails
@@ -394,9 +396,9 @@ supervisor:
   `/etc/rustyos-release`). Because it reads the backups and writes only
   `/home/rusty` and `/tmp`, the non-root sandboxed session runs it without a
   policy change; the session cannot write the backup directory itself.
-- Init seeds `/home/rusty` with `Documents`, `Projects`, `Music`, welcome
-  notes, and default settings only when files are missing, so a populated data
-  disk keeps user changes. It recursively sets tmpfs ownership to `1000:1000`
+- Init seeds `/home/rusty` with `Documents`, `Projects`, `Music`, `Pictures`,
+  welcome notes, and default settings only when files are missing, so a
+  populated data disk keeps user changes. It recursively sets tmpfs ownership to `1000:1000`
   (disk ownership comes from the vfat mount options).
 - Settings and notes are written immediately to `/home/rusty`. The smoke test
   checks that `hello vm notes` and `light-glass` appear on the raw data disk,
@@ -436,14 +438,17 @@ the non-root session process:
   inside the workspace above the Dock.
 - **Chrome**: menu bar (RustyOS system menu, focused app menu, Launcher search,
   Control Center, clock), Dock (Files, Terminal, Notes, Calculator, Settings,
-  Gallery, Trash; hover labels, running indicators), desktop icons (Home,
-  Documents, Trash).
+  Gallery, Calendar, Activity Monitor, Trash; hover labels, running
+  indicators), desktop icons (Home, Documents, Trash).
 - **Overlays**: system menu (About, Settings, Gallery, Restart, Shut Down),
-  app menu, Launcher with substring app filter, Control Center (theme, accent,
-  Reduce Transparency, Gallery/Settings shortcuts), About dialog, and a
-  confirmation dialog for Restart/Shut Down.
+  app menu, Launcher with substring app filter and a 4×2 tile grid, Control
+  Center (theme, accent, Reduce Transparency, Gallery/Settings shortcuts,
+  **Take Screenshot**), About dialog, and a confirmation dialog for
+  Restart/Shut Down.
 - **Built-in apps**:
-  - **Files**: home/Documents/root navigation, folder creation, text-file
+  - **Files**: home/Documents/root navigation, folder creation, row selection,
+    **New File** and **Rename** with an inline name prompt, **Move to Trash**
+    (unique names under `/home/rusty/.local/share/Trash/files`), and text-file
     opening into Notes.
   - **Terminal**: checks its effective UID from `/proc/self/status`. In the
     default non-root session it runs commands through
@@ -455,10 +460,13 @@ the non-root session process:
     `RUSTYOS_TERMINAL_EXEC user=rusty mode=direct` (or `mode=su` for the
     privileged fallback), `RUSTYOS_APP_SANDBOX app=terminal ...`, and
     `RUSTYOS_TERMINAL_EXIT code=...`. Ctrl+C cancels the input line, Ctrl+L
-    clears. Terminal inherits the session Landlock + seccomp policy and adds
-    its stricter per-app Landlock layer.
-  - **Notes**: editable text buffer, Save button and Ctrl+S; new note saves to
-    `/home/rusty/Documents/Untitled.txt`; opened files save back to their path.
+    clears; Up/Down recall command history and restore the unsent draft.
+    Terminal inherits the session Landlock + seccomp policy and adds its
+    stricter per-app Landlock layer.
+  - **Notes**: editable text buffer, Save button and Ctrl+S; Ctrl+A selects
+    all; Ctrl+C/Ctrl+X/Ctrl+V copy, cut, and paste through the in-session
+    clipboard. New notes save to `/home/rusty/Documents/Untitled.txt`; opened
+    files save back to their path.
   - **Calculator**: keyboard and button input with a safe expression parser and
     formatted results.
   - **System Settings**: six tabbed pages: **Appearance** (Dark Glass, Light
@@ -474,6 +482,15 @@ the non-root session process:
     and reformats immediately when Date & Time options change.
   - **Wallpaper Gallery**: Aurora, Dune, Tide, Orchid — original procedural
     wallpapers shared by the desktop background and thumbnails.
+  - **Calendar**: month grid computed from the UTC session clock with
+    previous/next arrows, Today, clickable days, and a selected-day panel.
+  - **Activity Monitor**: reads `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`,
+    `/proc/uptime`, and `/proc/<pid>/stat` for CPU busy percentage, memory,
+    load average, uptime, and process count/resident memory, with Refresh.
+- **Screenshot**: Control Center closes overlays, composes the clean desktop,
+  encodes a PNG, and writes `Pictures/Screenshot-<unix>.png` through the files
+  helper (`RUSTYOS_SCREENSHOT_SAVED path=...`). The capture has no overlays or
+  pointer.
 - **Themes and accessibility**: `design-tokens` supplies palette, glass
   materials, radius/shadow/motion/type tokens, light/dark appearance, Classic
   flat fallback, and Reduce Transparency fallback (opaque surfaces, no blur).
@@ -481,10 +498,12 @@ the non-root session process:
   Reduce Motion disables pointer press scaling; Larger Pointer draws a larger
   cursor. Brightness and Night Light draw overlays over the composed frame,
   including the lock screen, without a GPU.
-- **Self-test**: `Desktop::run_self_test()` runs 8 checks inside the session:
+- **Self-test**: `Desktop::run_self_test()` runs 12 checks inside the session:
   Terminal command, Notes save, Calculator `6*7`, Settings light theme,
-  Reset Appearance defaults, Gallery wallpaper, Files listing, and
-  non-empty frame composition.
+  Reset Appearance defaults, Gallery wallpaper, Files listing, Files
+  create/rename/Trash flow, Calendar month navigation, Activity Monitor
+  refresh (live `/proc` sample on Linux), screenshot PNG save, and non-empty
+  frame composition.
 
 ### Rendering and caching
 
@@ -616,8 +635,10 @@ The builder refuses digest mismatches.
   unlocks), Terminal's `RUSTYOS_APP_SANDBOX` log and per-app denials
   (`/dev/zero`, `/dev/dri/card0`) with `/dev/null` allowed, non-root Terminal
   checks including `echo x > /proc/self/comm` exit 1, Notes/Settings saves and
-  Files listing through helpers, raw data-disk bytes, confirmed shutdown, and
-  a persistence reboot on the same disk.
+  Files listing through helpers, raw data-disk bytes, Calendar and Activity
+  Monitor opened from the Dock, the Control Center screenshot saved to
+  `/home/rusty/Pictures`, confirmed shutdown, and a persistence reboot on the
+  same disk.
 - **`tests/qemu-bios-boot.mjs`**: boots `test.iso` (or `ISO`) with QEMU's
   default SeaBIOS firmware (no pflash/OVMF drives), default standard VGA and
   PS/2 keyboard/mouse (no virtio-gpu), and a temporary copy of
@@ -660,7 +681,9 @@ The builder refuses digest mismatches.
   reset paths to match. Logs are written to `artifacts/qemu-*.log`.
 - **Unit tests** cover MBR/FAT16 generation, full-range geometry and check,
   boot-option parsing, session/device option helpers, test-completion exit
-  mapping, Terminal effective-UID/mode parsing, module closure, Landlock
+  mapping, Terminal effective-UID/mode parsing and history, Files prompt and
+  Trash helpers, Notes clipboard edits, Calendar month grid, `/proc` parsing,
+  screenshot PNG save, module closure, Landlock
   masks and seccomp filter shape, backup copy/empty/collision/failure-skip
   behavior, restore argument/name validation, list/latest, replace+cleanup,
   rejected targets, missing home, syscall stubs, shell state, and rendering

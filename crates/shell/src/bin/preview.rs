@@ -76,6 +76,7 @@ fn seed_home(home: &PathBuf) {
     let _ = fs::create_dir_all(home.join("Documents"));
     let _ = fs::create_dir_all(home.join("Projects"));
     let _ = fs::create_dir_all(home.join("Music"));
+    let _ = fs::create_dir_all(home.join("Pictures"));
     let _ = fs::create_dir_all(home.join(".config/rustyos"));
     let _ = fs::create_dir_all(home.join(".local/share/Trash/files"));
     let _ = fs::write(
@@ -118,6 +119,12 @@ fn render_scenario(desktop: &mut Desktop, scenario: &str) {
         }
         "gallery" => {
             click_dock(desktop, AppKind::Gallery.dock_index());
+        }
+        "calendar" => {
+            click_dock(desktop, AppKind::Calendar.dock_index());
+        }
+        "activity" => {
+            click_dock(desktop, AppKind::Activity.dock_index());
         }
         "launcher" => {
             let mb = desktop.menu_bar();
@@ -272,6 +279,8 @@ fn main() {
             "notes",
             "settings",
             "gallery",
+            "calendar",
+            "activity",
             "launcher",
             "control",
             "system-menu",

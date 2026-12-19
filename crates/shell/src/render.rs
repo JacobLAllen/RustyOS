@@ -212,7 +212,7 @@ pub fn render_dock_layer(
     width: u32,
     height: u32,
     fonts: &Fonts,
-    running: &[bool; 6],
+    running: &[bool; DOCK_APP_COUNT],
     hovered: Option<usize>,
     theme: &Theme,
 ) -> (Canvas, i32) {
@@ -253,8 +253,8 @@ pub fn render_dock_layer(
     // Divider between apps and Trash.
     let divider_x = dock.x
         + tokens::DOCK_PADDING_X as f32
-        + tokens::DOCK_ICON_DEFAULT as f32 * 6.0
-        + tokens::DOCK_GAP as f32 * 5.0
+        + tokens::DOCK_ICON_DEFAULT as f32 * DOCK_APP_COUNT as f32
+        + tokens::DOCK_GAP as f32 * (DOCK_APP_COUNT as f32 - 1.0)
         + 8.0;
     canvas.fill_rect(
         RectF::new(divider_x - 0.5, dock.y + 18.0, 1.0, dock.h - 36.0),
@@ -263,7 +263,7 @@ pub fn render_dock_layer(
 
     let base_y = dock.y + 31.0;
     let base_icon = tokens::DOCK_ICON_DEFAULT as f32;
-    for (index, &is_running) in running.iter().enumerate().take(7) {
+    for index in 0..=DOCK_APP_COUNT {
         let (cx, _) = dock_icon_center(&layout, index);
         let is_hovered = hovered == Some(index);
         let size = if is_hovered {
@@ -272,12 +272,12 @@ pub fn render_dock_layer(
             base_icon
         };
         let cy = base_y - if is_hovered { 3.0 } else { 0.0 };
-        if index == 6 {
+        if index == DOCK_APP_COUNT {
             draw_app_icon(&mut canvas, cx, cy, size, AppIcon::Trash, theme);
         } else {
             let kind = AppKind::ALL[index];
             draw_app_icon(&mut canvas, cx, cy, size, kind.icon(), theme);
-            if is_running {
+            if running.get(index).copied().unwrap_or(false) {
                 canvas.fill_circle(
                     cx,
                     dock.y + dock.h - 8.0,
@@ -287,7 +287,7 @@ pub fn render_dock_layer(
             }
         }
         if is_hovered {
-            let label = if index == 6 {
+            let label = if index == DOCK_APP_COUNT {
                 "Trash".to_string()
             } else {
                 AppKind::ALL[index].short_name().to_string()
@@ -532,6 +532,15 @@ pub fn draw_control_center(
         fonts,
         11.5,
     );
+    draw_button(
+        canvas,
+        cl.screenshot_button,
+        "Take Screenshot",
+        false,
+        theme,
+        fonts,
+        11.5,
+    );
 }
 
 // ---------- Launcher ----------
@@ -724,7 +733,8 @@ pub fn draw_about_dialog(
     let lines = [
         "Linux 7.3.9-0-virt kernel - Rust PID 1 - static musl".to_string(),
         "CPU renderer via DRM/KMS dumb buffer (not Wayland)".to_string(),
-        "Apps: Files, Terminal, Notes, Calculator, Settings, Gallery".to_string(),
+        "Apps: Files, Terminal, Notes, Calculator, Calendar, Activity, Settings, Gallery"
+            .to_string(),
         "Input: /dev/input evdev keyboard, tablet, and mouse".to_string(),
         "Theme, desktop, display, accessibility, and clock settings apply live.".to_string(),
         "Settings: /home/rusty/.config/rustyos/settings.toml".to_string(),

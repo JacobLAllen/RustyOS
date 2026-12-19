@@ -121,6 +121,8 @@ pub struct IconPalette {
     pub photos: Color,
     pub music: Color,
     pub calculator: Color,
+    pub activity: Color,
+    pub calendar: Color,
     pub trash: Color,
     pub folder: Color,
 }
@@ -534,6 +536,8 @@ fn dark_icons() -> IconPalette {
         photos: Color::hex(0xEC5FA0),
         music: Color::hex(0xEF5B5B),
         calculator: Color::hex(0x5E5CE6),
+        activity: Color::hex(0x1B9E77),
+        calendar: Color::hex(0xD9534F),
         trash: Color::hex(0x66758C),
         folder: Color::hex(0xF2B84B),
     }
@@ -548,6 +552,8 @@ fn light_icons() -> IconPalette {
         photos: Color::hex(0xE64E92),
         music: Color::hex(0xE5484D),
         calculator: Color::hex(0x5452D9),
+        activity: Color::hex(0x168F6C),
+        calendar: Color::hex(0xC94641),
         trash: Color::hex(0x6B7A90),
         folder: Color::hex(0xE8A92C),
     }

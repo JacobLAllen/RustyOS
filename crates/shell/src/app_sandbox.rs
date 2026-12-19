@@ -189,7 +189,8 @@ pub fn mkdir(path: &Path) -> Result<(), String> {
 }
 
 /// Write a text file through a profile that allows writes to that path
-/// (`notes` for Documents/Projects, `settings` for its config directory).
+/// (`files` for home, `notes` for Documents/Projects, `settings` for its
+/// config directory).
 pub fn write_text(profile: &str, path: &Path, text: &str) -> Result<(), String> {
     if !helper_available() {
         if let Some(parent) = path.parent() {
@@ -199,6 +200,29 @@ pub fn write_text(profile: &str, path: &Path, text: &str) -> Result<(), String> 
     }
     let path_text = path.to_string_lossy().to_string();
     run_helper(profile, &["--write", &path_text], Some(text.as_bytes()))
+}
+
+/// Write binary data (for example a screenshot PNG) through the `files`
+/// profile. The helper caps binary input at 16 MiB.
+pub fn write_bytes(profile: &str, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if !helper_available() {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        return fs::write(path, bytes).map_err(|error| error.to_string());
+    }
+    let path_text = path.to_string_lossy().to_string();
+    run_helper(profile, &["--write-bytes", &path_text], Some(bytes))
+}
+
+/// Rename or move a path inside the home tree through the `files` profile.
+pub fn rename_path(source: &Path, target: &Path) -> Result<(), String> {
+    if !helper_available() {
+        return fs::rename(source, target).map_err(|error| error.to_string());
+    }
+    let source_text = source.to_string_lossy().to_string();
+    let target_text = target.to_string_lossy().to_string();
+    run_helper("files", &["--rename", &source_text, &target_text], None)
 }
 
 #[cfg(test)]
@@ -215,6 +239,20 @@ mod tests {
                 .replace('\r', "\\r");
             assert_eq!(unescape_name(&escaped), name);
         }
+    }
+
+    #[test]
+    fn direct_write_bytes_and_rename_work_together() {
+        let root = std::env::temp_dir().join(format!("rustyos-app-bytes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let first = root.join("shot.png");
+        write_bytes("files", &first, &[0x89, b'P', b'N', b'G']).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), [0x89, b'P', b'N', b'G']);
+        let second = root.join("renamed.png");
+        rename_path(&first, &second).unwrap();
+        assert!(!first.exists());
+        assert_eq!(fs::read(&second).unwrap(), [0x89, b'P', b'N', b'G']);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

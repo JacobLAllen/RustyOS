@@ -90,10 +90,11 @@ security claim.
   `settings`, `calculator`, and `gallery` profiles: Files may write only
   `/home/rusty`, Notes only `Documents`/`Projects`, Settings only
   `.config/rustyos`, and Calculator/Gallery are read-only; all keep
-  `/dev/null` and deny raw `/dev`. Files listing/read/mkdir, Notes save,
-  Settings save, and trash-folder creation run through helper ops
-  (`--list/--read/--mkdir/--write`); Calculator/Gallery profiles are exercised
-  by the self-test only. Smoke tests verify `/dev/zero` and `/dev/dri/card0`
+  `/dev/null` and deny raw `/dev`.   Files listing, reading, folder/file creation,
+  renames, Trash moves, and screenshot PNG writes (16 MiB cap) run through
+  helper ops (`--list/--read/--mkdir/--write/--rename/--write-bytes`);
+  Notes save and Settings save use their own profiles; Calculator/Gallery
+  profiles are exercised by the self-test only. Smoke tests verify `/dev/zero` and `/dev/dri/card0`
   denial, `/dev/null` access, Notes/Settings saves, Files listing, and
   `rustyos-restore list` exit 0 through helpers; `echo x > /proc/self/comm`
   exits 1.
@@ -131,7 +132,11 @@ security claim.
   `rustyos-linux-input`) are marked FFI boundaries and allow `unsafe`; every
   unsafe block has a `// SAFETY:` comment. All other crates and binary targets
   use `#![forbid(unsafe_code)]`.
-- Notes and Files read/write UTF-8 text under `/home/rusty`. On the data disk
+- Notes and Files read/write UTF-8 text under `/home/rusty`; the Notes
+  clipboard and Terminal history are in-memory, in-session state. Control
+  Center screenshots are PNG captures of the clean desktop (no overlays or
+  pointer) written to `/home/rusty/Pictures/Screenshot-<unix>.png` through the
+  files helper. On the data disk
   the filesystem is plain MBR-partitioned FAT16 mounted with
   `uid=1000,gid=1000,umask=022,shortname=mixed,iocharset=utf8`; FAT16 still
   has no Unix permissions, journaling, encryption, or fsck repair. The ext4

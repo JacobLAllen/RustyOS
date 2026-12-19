@@ -1242,6 +1242,7 @@ mod platform {
             "Documents",
             "Projects",
             "Music",
+            "Pictures",
             ".config/rustyos",
             ".local/share/Trash/files",
         ] {
@@ -2824,12 +2825,31 @@ mod platform {
     }
 
     const APP_OP_MAX_BYTES: u64 = 4 * 1024 * 1024;
+    const APP_OP_MAX_BINARY_BYTES: u64 = 16 * 1024 * 1024;
+
+    /// Bounded stdin write shared by `--write` and `--write-bytes`.
+    fn app_op_write_stdin(path: &str, max_bytes: u64) -> Result<(), String> {
+        use std::io::Read;
+        let mut data = Vec::new();
+        std::io::stdin()
+            .take(max_bytes + 1)
+            .read_to_end(&mut data)
+            .map_err(|err| format!("read stdin: {err}"))?;
+        if data.len() as u64 > max_bytes {
+            return Err("input too large".to_string());
+        }
+        if let Some(parent) = Path::new(path).parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("mkdir {}: {err}", parent.display()))?;
+        }
+        fs::write(path, &data).map_err(|err| format!("write {path}: {err}"))
+    }
 
     /// Native file operation run inside one per-app Landlock profile. Used by
     /// the shell helpers so Files/Notes/Settings never need the session's
     /// broader writable paths.
     fn run_app_op(profile: &str, op_args: &[String]) -> i32 {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let error = |message: &str| -> i32 {
             eprintln!("rustyos-app-op: {message}");
             let _ = std::io::stdout().flush();
@@ -2891,27 +2911,28 @@ mod platform {
                 Ok(()) => 0,
                 Err(err) => error(&format!("mkdir {path}: {err}")),
             },
-            ("notes" | "settings", "--write") => {
-                let mut data = Vec::new();
-                if let Err(err) = std::io::stdin()
-                    .take(APP_OP_MAX_BYTES + 1)
-                    .read_to_end(&mut data)
-                {
-                    return error(&format!("read stdin: {err}"));
+            ("files", "--rename") => {
+                let Some(target) = op_args.get(2) else {
+                    return error("missing rename target");
+                };
+                if Path::new(target).exists() {
+                    return error(&format!("rename target exists: {target}"));
                 }
-                if data.len() as u64 > APP_OP_MAX_BYTES {
-                    return error("input too large");
-                }
-                if let Some(parent) = Path::new(path).parent() {
-                    if let Err(err) = fs::create_dir_all(parent) {
-                        return error(&format!("mkdir {}: {err}", parent.display()));
-                    }
-                }
-                match fs::write(path, &data) {
+                match fs::rename(path, target) {
                     Ok(()) => 0,
-                    Err(err) => error(&format!("write {path}: {err}")),
+                    Err(err) => error(&format!("rename {path} -> {target}: {err}")),
                 }
             }
+            ("files" | "notes" | "settings", "--write") => {
+                match app_op_write_stdin(path, APP_OP_MAX_BYTES) {
+                    Ok(()) => 0,
+                    Err(err) => error(&err),
+                }
+            }
+            ("files", "--write-bytes") => match app_op_write_stdin(path, APP_OP_MAX_BINARY_BYTES) {
+                Ok(()) => 0,
+                Err(err) => error(&err),
+            },
             _ => error(&format!("unsupported op profile={profile} op={op}")),
         }
     }
