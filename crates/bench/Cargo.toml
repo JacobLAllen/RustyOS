@@ -1,0 +1,16 @@
+[package]
+name = "rustyos-bench"
+description = "Benchmark harness for RustyOS compositor and boot timings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustyos-bench"
+path = "src/main.rs"
+
+[dependencies]
+design-tokens.workspace = true
+rustyos-compositor = { path = "../compositor" }

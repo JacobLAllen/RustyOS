@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustyOS Design Tokens</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 48px; background: #080d16; color: #f4f7fb;
+  font-family: "Inter", "Segoe UI", system-ui, sans-serif; font-size: 13px; line-height: 1.5; }
+h1 { font-size: 34px; line-height: 41px; letter-spacing: -0.02em; margin: 0 0 4px; }
+h2 { font-size: 20px; margin: 48px 0 16px; letter-spacing: -0.01em; }
+h3 { font-size: 13px; margin: 24px 0 8px; color: #94a1b5; text-transform: uppercase; letter-spacing: .08em; }
+p.lead { color: #b8c2d1; margin: 0 0 8px; max-width: 70ch; }
+section { margin-bottom: 8px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+.swatch { display: flex; flex-direction: column; gap: 4px; padding: 10px; border-radius: 12px; background: rgba(255,255,255,.045); border: 1px solid rgba(255,255,255,.08); }
+.swatch span { height: 44px; border-radius: 8px; border: 1px solid rgba(255,255,255,.16); }
+.swatch b { font-weight: 600; }
+.swatch code, td code { color: #94a1b5; font-family: ui-monospace, monospace; font-size: 11px; }
+table { border-collapse: collapse; width: 100%; max-width: 880px; }
+td, th { text-align: left; padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,.08); }
+th { color: #94a1b5; font-weight: 500; }
+.stage { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+.glass { position: relative; min-height: 150px; border-radius: 22px; padding: 18px; overflow: hidden;
+  display: flex; flex-direction: column; justify-content: flex-end; }
+.glass .bg { position: absolute; inset: 0; z-index: 0; }
+.glass .fg { position: relative; z-index: 1; }
+.glass b { font-size: 15px; }
+.orb { position: absolute; width: 130px; height: 130px; border-radius: 50%; filter: blur(2px); }
+.arrow { color: #94a1b5; }
+.note { color: #94a1b5; max-width: 72ch; }
+</style>
+</head>
+<body>
+<h1>RustyOS Design Tokens</h1>
+<p class="lead">Generated from <code>crates/design-tokens</code>. UI code reads these values instead of hard-coding them. The palette, materials, type roles, and motion values below are the single source of truth for the desktop.</p>
+<h2>Identity</h2><h3>Brand</h3><div class="grid">
+<div class="swatch"><span style="background:rgb(232, 135, 90)"></span><b>Copper</b><code>rgb(232, 135, 90)</code></div>
+<div class="swatch"><span style="background:rgb(194, 96, 58)"></span><b>Copper Deep</b><code>rgb(194, 96, 58)</code></div>
+<div class="swatch"><span style="background:rgb(125, 211, 252)"></span><b>Ice</b><code>rgb(125, 211, 252)</code></div>
+<div class="swatch"><span style="background:rgb(7, 16, 30)"></span><b>Ink</b><code>rgb(7, 16, 30)</code></div>
+</div><h2>Accent Colors</h2><h3>Dark</h3><div class="grid">
+<div class="swatch"><span style="background:rgb(10, 132, 255)"></span><b>Blue</b><code>rgb(10, 132, 255)</code></div>
+<div class="swatch"><span style="background:rgb(191, 90, 242)"></span><b>Purple</b><code>rgb(191, 90, 242)</code></div>
+<div class="swatch"><span style="background:rgb(255, 92, 138)"></span><b>Pink</b><code>rgb(255, 92, 138)</code></div>
+<div class="swatch"><span style="background:rgb(255, 91, 80)"></span><b>Red</b><code>rgb(255, 91, 80)</code></div>
+<div class="swatch"><span style="background:rgb(255, 159, 10)"></span><b>Orange</b><code>rgb(255, 159, 10)</code></div>
+<div class="swatch"><span style="background:rgb(255, 214, 10)"></span><b>Yellow</b><code>rgb(255, 214, 10)</code></div>
+<div class="swatch"><span style="background:rgb(48, 209, 88)"></span><b>Green</b><code>rgb(48, 209, 88)</code></div>
+<div class="swatch"><span style="background:rgb(161, 169, 184)"></span><b>Graphite</b><code>rgb(161, 169, 184)</code></div>
+</div><h3>Light</h3><div class="grid">
+<div class="swatch"><span style="background:rgb(0, 122, 255)"></span><b>Blue</b><code>rgb(0, 122, 255)</code></div>
+<div class="swatch"><span style="background:rgb(175, 82, 222)"></span><b>Purple</b><code>rgb(175, 82, 222)</code></div>
+<div class="swatch"><span style="background:rgb(230, 62, 116)"></span><b>Pink</b><code>rgb(230, 62, 116)</code></div>
+<div class="swatch"><span style="background:rgb(217, 47, 42)"></span><b>Red</b><code>rgb(217, 47, 42)</code></div>
+<div class="swatch"><span style="background:rgb(201, 106, 0)"></span><b>Orange</b><code>rgb(201, 106, 0)</code></div>
+<div class="swatch"><span style="background:rgb(154, 112, 0)"></span><b>Yellow</b><code>rgb(154, 112, 0)</code></div>
+<div class="swatch"><span style="background:rgb(31, 138, 59)"></span><b>Green</b><code>rgb(31, 138, 59)</code></div>
+<div class="swatch"><span style="background:rgb(92, 102, 119)"></span><b>Graphite</b><code>rgb(92, 102, 119)</code></div>
+</div><h2>Dark Palette</h2><div class="grid">
+<div class="swatch"><span style="background:rgb(11, 18, 32)"></span><b>desktop</b><code>rgb(11, 18, 32)</code></div>
+<div class="swatch"><span style="background:rgb(20, 25, 37)"></span><b>window_bg</b><code>rgb(20, 25, 37)</code></div>
+<div class="swatch"><span style="background:rgb(15, 20, 31)"></span><b>content_bg</b><code>rgb(15, 20, 31)</code></div>
+<div class="swatch"><span style="background:rgb(24, 31, 46)"></span><b>sidebar_bg</b><code>rgb(24, 31, 46)</code></div>
+<div class="swatch"><span style="background:rgb(23, 29, 43)"></span><b>titlebar_bg</b><code>rgb(23, 29, 43)</code></div>
+<div class="swatch"><span style="background:rgb(244, 247, 251)"></span><b>text_primary</b><code>rgb(244, 247, 251)</code></div>
+<div class="swatch"><span style="background:rgb(184, 194, 209)"></span><b>text_secondary</b><code>rgb(184, 194, 209)</code></div>
+<div class="swatch"><span style="background:rgb(148, 161, 181)"></span><b>text_tertiary</b><code>rgb(148, 161, 181)</code></div>
+<div class="swatch"><span style="background:rgb(108, 120, 140)"></span><b>text_quaternary</b><code>rgb(108, 120, 140)</code></div>
+<div class="swatch"><span style="background:rgba(255, 255, 255, 0.102)"></span><b>separator</b><code>rgba(255, 255, 255, 0.102)</code></div>
+<div class="swatch"><span style="background:rgba(255, 255, 255, 0.063)"></span><b>fill_subtle</b><code>rgba(255, 255, 255, 0.063)</code></div>
+<div class="swatch"><span style="background:rgba(255, 255, 255, 0.110)"></span><b>fill</b><code>rgba(255, 255, 255, 0.110)</code></div>
+<div class="swatch"><span style="background:rgba(255, 255, 255, 0.180)"></span><b>fill_strong</b><code>rgba(255, 255, 255, 0.180)</code></div>
+<div class="swatch"><span style="background:rgb(10, 132, 255)"></span><b>accent</b><code>rgb(10, 132, 255)</code></div>
+<div class="swatch"><span style="background:rgba(10, 132, 255, 0.180)"></span><b>accent_soft</b><code>rgba(10, 132, 255, 0.180)</code></div>
+<div class="swatch"><span style="background:rgb(50, 215, 75)"></span><b>success</b><code>rgb(50, 215, 75)</code></div>
+<div class="swatch"><span style="background:rgb(255, 214, 10)"></span><b>warning</b><code>rgb(255, 214, 10)</code></div>
+<div class="swatch"><span style="background:rgb(255, 107, 97)"></span><b>danger</b><code>rgb(255, 107, 97)</code></div>
+<div class="swatch"><span style="background:rgb(255, 95, 87)"></span><b>control_close</b><code>rgb(255, 95, 87)</code></div>
+<div class="swatch"><span style="background:rgb(254, 188, 46)"></span><b>control_minimize</b><code>rgb(254, 188, 46)</code></div>
+<div class="swatch"><span style="background:rgb(40, 200, 64)"></span><b>control_zoom</b><code>rgb(40, 200, 64)</code></div>
+</div><h2>Light Palette</h2><div class="grid">
+<div class="swatch"><span style="background:rgb(221, 232, 246)"></span><b>desktop</b><code>rgb(221, 232, 246)</code></div>
+<div class="swatch"><span style="background:rgb(248, 249, 252)"></span><b>window_bg</b><code>rgb(248, 249, 252)</code></div>
+<div class="swatch"><span style="background:rgb(252, 253, 255)"></span><b>content_bg</b><code>rgb(252, 253, 255)</code></div>
+<div class="swatch"><span style="background:rgb(237, 241, 248)"></span><b>sidebar_bg</b><code>rgb(237, 241, 248)</code></div>
+<div class="swatch"><span style="background:rgb(242, 245, 250)"></span><b>titlebar_bg</b><code>rgb(242, 245, 250)</code></div>
+<div class="swatch"><span style="background:rgb(21, 25, 34)"></span><b>text_primary</b><code>rgb(21, 25, 34)</code></div>
+<div class="swatch"><span style="background:rgb(71, 81, 98)"></span><b>text_secondary</b><code>rgb(71, 81, 98)</code></div>
+<div class="swatch"><span style="background:rgb(94, 106, 124)"></span><b>text_tertiary</b><code>rgb(94, 106, 124)</code></div>
+<div class="swatch"><span style="background:rgb(132, 144, 162)"></span><b>text_quaternary</b><code>rgb(132, 144, 162)</code></div>
+<div class="swatch"><span style="background:rgba(15, 23, 42, 0.094)"></span><b>separator</b><code>rgba(15, 23, 42, 0.094)</code></div>
+<div class="swatch"><span style="background:rgba(15, 23, 42, 0.047)"></span><b>fill_subtle</b><code>rgba(15, 23, 42, 0.047)</code></div>
+<div class="swatch"><span style="background:rgba(15, 23, 42, 0.078)"></span><b>fill</b><code>rgba(15, 23, 42, 0.078)</code></div>
+<div class="swatch"><span style="background:rgba(15, 23, 42, 0.133)"></span><b>fill_strong</b><code>rgba(15, 23, 42, 0.133)</code></div>
+<div class="swatch"><span style="background:rgb(0, 122, 255)"></span><b>accent</b><code>rgb(0, 122, 255)</code></div>
+<div class="swatch"><span style="background:rgba(0, 122, 255, 0.141)"></span><b>accent_soft</b><code>rgba(0, 122, 255, 0.141)</code></div>
+<div class="swatch"><span style="background:rgb(23, 122, 51)"></span><b>success</b><code>rgb(23, 122, 51)</code></div>
+<div class="swatch"><span style="background:rgb(138, 90, 0)"></span><b>warning</b><code>rgb(138, 90, 0)</code></div>
+<div class="swatch"><span style="background:rgb(192, 42, 36)"></span><b>danger</b><code>rgb(192, 42, 36)</code></div>
+<div class="swatch"><span style="background:rgb(240, 82, 75)"></span><b>control_close</b><code>rgb(240, 82, 75)</code></div>
+<div class="swatch"><span style="background:rgb(217, 154, 26)"></span><b>control_minimize</b><code>rgb(217, 154, 26)</code></div>
+<div class="swatch"><span style="background:rgb(31, 165, 59)"></span><b>control_zoom</b><code>rgb(31, 165, 59)</code></div>
+</div><h2>Materials</h2><p class="note">Glass surfaces use one of four recipes. Reduce Transparency and the Classic theme switch every material to its opaque fallback and set blur to zero.</p><div class="stage"><div class="glass" style="background:rgba(28, 36, 54, 0.620); border:1px solid rgba(255, 255, 255, 0.141); box-shadow: 0 16px 30px rgba(2, 4, 10, 0.439);"><div class="bg" style="background: radial-gradient(circle at 18% 20%, rgb(232, 135, 90) 0, transparent 46%), radial-gradient(circle at 82% 76%, rgb(125, 211, 252) 0, transparent 50%), rgb(11, 18, 32);"></div><div class="fg"><b>Glass Regular</b><div>fill rgba(28, 36, 54, 0.620)</div><div>blur 24 px · fallback rgb(27, 35, 51)</div></div></div><div class="glass" style="background:rgba(255, 255, 255, 0.071); border:1px solid rgba(255, 255, 255, 0.180); box-shadow: 0 10px 28px rgba(2, 4, 10, 0.290);"><div class="bg" style="background: radial-gradient(circle at 18% 20%, rgb(232, 135, 90) 0, transparent 46%), radial-gradient(circle at 82% 76%, rgb(125, 211, 252) 0, transparent 50%), rgb(11, 18, 32);"></div><div class="fg"><b>Glass Clear</b><div>fill rgba(255, 255, 255, 0.071)</div><div>blur 12 px · fallback rgb(32, 42, 61)</div></div></div><div class="glass" style="background:rgba(20, 25, 37, 0.863); border:1px solid rgba(255, 255, 255, 0.157); box-shadow: 0 16px 30px rgba(2, 4, 10, 0.439);"><div class="bg" style="background: radial-gradient(circle at 18% 20%, rgb(232, 135, 90) 0, transparent 46%), radial-gradient(circle at 82% 76%, rgb(125, 211, 252) 0, transparent 50%), rgb(11, 18, 32);"></div><div class="fg"><b>Glass Thick</b><div>fill rgba(20, 25, 37, 0.863)</div><div>blur 48 px · fallback rgb(20, 25, 37)</div></div></div><div class="glass" style="background:rgba(10, 132, 255, 0.220); border:1px solid rgba(59, 157, 255, 0.588); box-shadow: 0 16px 30px rgba(2, 4, 10, 0.439);"><div class="bg" style="background: radial-gradient(circle at 18% 20%, rgb(232, 135, 90) 0, transparent 46%), radial-gradient(circle at 82% 76%, rgb(125, 211, 252) 0, transparent 50%), rgb(11, 18, 32);"></div><div class="fg"><b>Glass Tinted</b><div>fill rgba(10, 132, 255, 0.220)</div><div>blur 24 px · fallback rgb(17, 55, 98)</div></div></div></div><h3>Accessibility and Classic fallbacks</h3><div class="stage"><div class="glass" style="background:rgb(27, 35, 51); border:1px solid rgba(255, 255, 255, 0.157);"><div class="fg"><b>Reduce Transparency / Glass Regular</b><div>rgb(27, 35, 51) · blur 0 px</div></div></div><div class="glass" style="background:rgb(17, 55, 98); border:1px solid rgba(59, 157, 255, 0.588);"><div class="fg"><b>Classic / Glass Tinted</b><div>rgb(17, 55, 98) · blur 0 px</div></div></div></div>
+<h2>Typography</h2><p class="note">Bundled family: Inter (SIL Open Font License 1.1). Default UI size is 13 px.</p><table><tr><th>Role</th><th>Size / line</th><th>Weight</th><th>Sample</th></tr><tr><td><code>Large Title</code></td><td>34 / 41 px</td><td>SemiBold</td><td style="font-size:34px; line-height:41px; font-weight:600; letter-spacing:-0.4em">RustyOS desktop Large Title</td></tr>
+<tr><td><code>Title</code></td><td>28 / 34 px</td><td>SemiBold</td><td style="font-size:28px; line-height:34px; font-weight:600; letter-spacing:-0.3em">RustyOS desktop Title</td></tr>
+<tr><td><code>Headline</code></td><td>15 / 20 px</td><td>SemiBold</td><td style="font-size:15px; line-height:20px; font-weight:600; letter-spacing:-0.1em">RustyOS desktop Headline</td></tr>
+<tr><td><code>Body</code></td><td>13 / 18 px</td><td>Regular</td><td style="font-size:13px; line-height:18px; font-weight:400; letter-spacing:0em">RustyOS desktop Body</td></tr>
+<tr><td><code>Callout</code></td><td>12 / 16 px</td><td>Regular</td><td style="font-size:12px; line-height:16px; font-weight:400; letter-spacing:0em">RustyOS desktop Callout</td></tr>
+<tr><td><code>Subheadline</code></td><td>12 / 16 px</td><td>Medium</td><td style="font-size:12px; line-height:16px; font-weight:500; letter-spacing:0em">RustyOS desktop Subheadline</td></tr>
+<tr><td><code>Footnote</code></td><td>11 / 14 px</td><td>Regular</td><td style="font-size:11px; line-height:14px; font-weight:400; letter-spacing:0.1em">RustyOS desktop Footnote</td></tr>
+<tr><td><code>Caption</code></td><td>10 / 13 px</td><td>Medium</td><td style="font-size:10px; line-height:13px; font-weight:500; letter-spacing:0.2em">RustyOS desktop Caption</td></tr>
+</table><h2>Shape, Spacing & Layout</h2><table><tr><th>Token</th><th>Value</th></tr><tr><td>Window radius</td><td>12 px small · 16 px regular · 26 px large sheet</td></tr><tr><td>Icon squircle</td><td>exponent 4.5, corner fraction 0.225</td></tr><tr><td>Spacing grid</td><td>4 px base; 4 / 8 / 12 / 16 / 24 / 32 / 48 px</td></tr><tr><td>Menu bar</td><td>28 px</td></tr><tr><td>Toolbar</td><td>52 px</td></tr><tr><td>Dock</td><td>icon 56 px (base), radius 22 px, gap 10 px, margin 16 px</td></tr><tr><td>Reference frame</td><td>1280 × 800</td></tr><tr><td>Blur tiers</td><td>12 / 24 / 48 px</td></tr><tr><td>Motion</td><td>fast 180 ms · regular 260 ms · slow 350 ms · reduced cross-fade 100 ms</td></tr><tr><td>Springs</td><td>position k=220 c=29.66 m=1 · scale k=320 c=23 m=1</td></tr></table>
+</body></html>

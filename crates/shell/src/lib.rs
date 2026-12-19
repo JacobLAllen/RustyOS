@@ -1,0 +1,3013 @@
+//! RustyOS desktop shell: state, input handling, window manager, built-in apps,
+//! cached layer composition, and scripted self-test.
+//!
+//! The shell is safe Rust (`#![forbid(unsafe_code)]`). Hardware access lives in
+//! `rustyos-linux-input` (evdev) and the init crate (framebuffer, reboot).
+//!
+//! Owner: RustyOS desktop team.
+
+#![forbid(unsafe_code)]
+
+pub mod app_render;
+pub mod app_sandbox;
+pub mod apps;
+pub mod auth;
+pub mod calc;
+pub mod clock;
+pub mod keys;
+pub mod layout;
+pub mod render;
+pub mod settings;
+pub mod ui;
+pub mod wallpaper;
+pub mod window;
+
+use std::fs;
+use std::path::PathBuf;
+
+use design_tokens::theme::Accent;
+use design_tokens::Theme;
+use glass_render::{Canvas, Fonts, RectF};
+
+use crate::apps::{
+    filter_apps, AppKind, AppState, CalculatorState, FilesState, NotesState, SettingsState,
+    TerminalState,
+};
+use crate::keys::{DesktopInput, Key, Modifiers, MouseButton};
+use crate::layout::*;
+use crate::render::{ConfirmKind, ConfirmLayout};
+use crate::settings::{Brightness, SessionSettings, SettingsPage, ThemePreset, WallpaperStyle};
+use crate::window::{
+    compose_window_layer, render_window_chrome, WindowChrome, WindowLayer, WindowView,
+};
+
+/// Action requested by the desktop that the OS init process must perform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopAction {
+    PowerOff,
+    Reboot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsChange {
+    Theme(ThemePreset),
+    Accent(Accent),
+    Wallpaper(WallpaperStyle),
+    ReduceTransparency(bool),
+    ShowDesktopIcons(bool),
+    ShowDock(bool),
+    ShowHiddenFiles(bool),
+    Brightness(Brightness),
+    NightLight(bool),
+    ReduceMotion(bool),
+    HighContrast(bool),
+    LargePointer(bool),
+    Clock24Hour(bool),
+    ClockShowDate(bool),
+}
+
+enum FollowUp {
+    OpenNotes(PathBuf, String),
+    NoteSaved,
+    Settings(SettingsChange),
+    ResetAppearance,
+    ResetSettings,
+    RestoreBackup,
+}
+
+fn settings_log_fields(settings: &SessionSettings) -> String {
+    format!(
+        "theme={} accent={} wallpaper={} reduce_transparency={} show_desktop_icons={} show_dock={} show_hidden_files={} brightness={} night_light={} reduce_motion={} high_contrast={} large_pointer={} clock_24h={} clock_show_date={}",
+        settings.theme.id(),
+        settings::accent_id(settings.accent),
+        settings.wallpaper.id(),
+        settings.reduce_transparency,
+        settings.show_desktop_icons,
+        settings.show_dock,
+        settings.show_hidden_files,
+        settings.brightness.id(),
+        settings.night_light,
+        settings.reduce_motion,
+        settings.high_contrast,
+        settings.large_pointer,
+        settings.clock_24h,
+        settings.clock_show_date
+    )
+}
+
+enum DragState {
+    Move {
+        window_id: u64,
+        grab_dx: f32,
+        grab_dy: f32,
+    },
+    Resize {
+        window_id: u64,
+        start_rect: RectF,
+        start_pointer: (f32, f32),
+    },
+}
+
+struct Window {
+    id: u64,
+    kind: AppKind,
+    title: String,
+    rect: RectF,
+    min_size: (f32, f32),
+    restore_rect: Option<RectF>,
+    minimized: bool,
+    state: AppState,
+    layer: Option<WindowLayer>,
+    chrome: Option<WindowChrome>,
+    layer_dirty: bool,
+    chrome_dirty: bool,
+}
+
+pub struct Desktop {
+    width: u32,
+    height: u32,
+    home: PathBuf,
+    settings_path: PathBuf,
+    log_enabled: bool,
+    fonts: Fonts,
+    settings: SessionSettings,
+    theme: Theme,
+    clock: String,
+    clock_unix: Option<u64>,
+
+    windows: Vec<Window>,
+    next_window_id: u64,
+    focused: Option<u64>,
+    cascade: u32,
+
+    launcher_open: bool,
+    launcher_query: String,
+    system_menu_open: bool,
+    app_menu_open: bool,
+    app_menu_anchor: RectF,
+    control_center_open: bool,
+    about_open: bool,
+    confirm: Option<ConfirmKind>,
+    hover_system: Option<SystemMenuItem>,
+    hover_app: Option<AppMenuItem>,
+    auth: auth::AuthConfig,
+    locked: bool,
+    lock_input: String,
+    lock_error: bool,
+
+    pointer: (f32, f32),
+    pointer_pressed: bool,
+    dock_hover: Option<usize>,
+    drag: Option<DragState>,
+
+    background: Canvas,
+    menubar_layer: Canvas,
+    dock_layer: Canvas,
+    dock_origin_y: i32,
+    dock_cache: [Option<Canvas>; 8],
+    scene: Canvas,
+    scene_base: Canvas,
+    cursor_bounds: Option<(u32, u32, u32, u32)>,
+    last_damage: (u32, u32, u32, u32),
+    background_dirty: bool,
+    menubar_dirty: bool,
+    dock_dirty: bool,
+    dirty: bool,
+    base_dirty: bool,
+}
+
+impl Desktop {
+    pub fn new(width: u32, height: u32, home: PathBuf, clock: String, log_enabled: bool) -> Self {
+        let settings_path = home.join(".config/rustyos/settings.toml");
+        let settings = SessionSettings::load(&settings_path);
+        let theme = settings.resolved_theme();
+        let (auth, _) = auth::load_or_default(&auth::auth_path_for_home(&home));
+        let fonts = Fonts::load();
+        let background =
+            render::render_desktop_background(width, height, &settings, &theme, &fonts);
+        let menubar_layer = render::render_menubar_layer(width, &fonts, "Desktop", &clock, &theme);
+        let running = [false; 6];
+        let (dock_layer, dock_origin_y) =
+            render::render_dock_layer(width, height, &fonts, &running, None, &theme);
+        let scene = Canvas::new(width, height, design_tokens::Color::hex(0x050B16));
+        let scene_base = Canvas::new(width, height, design_tokens::Color::hex(0x050B16));
+        let desktop = Self {
+            width,
+            height,
+            home,
+            settings_path,
+            log_enabled,
+            fonts,
+            settings,
+            theme,
+            clock,
+            clock_unix: None,
+            windows: Vec::new(),
+            next_window_id: 1,
+            focused: None,
+            cascade: 0,
+            launcher_open: false,
+            launcher_query: String::new(),
+            system_menu_open: false,
+            app_menu_open: false,
+            app_menu_anchor: RectF::new(0.0, 0.0, 0.0, 0.0),
+            control_center_open: false,
+            about_open: false,
+            confirm: None,
+            hover_system: None,
+            hover_app: None,
+            auth,
+            locked: false,
+            lock_input: String::new(),
+            lock_error: false,
+            pointer: (width as f32 * 0.5, height as f32 * 0.5),
+            pointer_pressed: false,
+            dock_hover: None,
+            drag: None,
+            background,
+            menubar_layer,
+            dock_layer,
+            dock_origin_y,
+            dock_cache: std::array::from_fn(|_| None),
+            scene,
+            scene_base,
+            cursor_bounds: None,
+            last_damage: (0, 0, width, height),
+            background_dirty: false,
+            menubar_dirty: false,
+            dock_dirty: false,
+            dirty: true,
+            base_dirty: true,
+        };
+        if log_enabled {
+            let mb = menu_bar_layout(width, &desktop.fonts, "Desktop", &desktop.clock);
+            eprintln!(
+                "RUSTYOS_MENU_BAR search_x={:.1} control_x={:.1}",
+                mb.search.center_x(),
+                mb.control.center_x()
+            );
+            eprintln!(
+                "RUSTYOS_SETTINGS_LOADED path={} {}",
+                desktop.settings_path.display(),
+                settings_log_fields(&desktop.settings)
+            );
+        }
+        desktop
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn log_enabled(&self) -> bool {
+        self.log_enabled
+    }
+
+    pub fn settings(&self) -> &SessionSettings {
+        &self.settings
+    }
+
+    pub fn clock(&self) -> &str {
+        &self.clock
+    }
+
+    pub fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// True while the lock screen hides the desktop and consumes input.
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    /// Show the lock screen before the normal desktop starts or from the
+    /// system menu. No password is logged.
+    pub fn lock_screen(&mut self) {
+        self.locked = true;
+        self.lock_input.clear();
+        self.lock_error = false;
+        self.system_menu_open = false;
+        self.app_menu_open = false;
+        self.control_center_open = false;
+        self.launcher_open = false;
+        self.about_open = false;
+        self.confirm = None;
+        self.drag = None;
+        self.pointer_pressed = false;
+        self.mark_dirty();
+        self.log("RUSTYOS_LOCK_SCREEN shown=true");
+    }
+
+    fn handle_lock_key(&mut self, key: Key, mods: Modifiers) {
+        match key {
+            Key::Enter => {
+                if self.auth.verify(&self.lock_input) {
+                    self.locked = false;
+                    self.lock_input.clear();
+                    self.lock_error = false;
+                    self.mark_dirty();
+                    self.log("RUSTYOS_LOCK_UNLOCKED");
+                } else {
+                    self.lock_input.clear();
+                    self.lock_error = true;
+                    self.mark_dirty();
+                    self.log("RUSTYOS_LOCK_DENIED");
+                }
+            }
+            Key::Backspace | Key::Delete => {
+                if self.lock_input.pop().is_some() {
+                    self.lock_error = false;
+                    self.mark_dirty();
+                }
+            }
+            Key::Char(ch) if !mods.ctrl && !mods.alt && self.lock_input.chars().count() < 64 => {
+                self.lock_input.push(ch);
+                self.lock_error = false;
+                self.mark_dirty();
+            }
+            _ => {}
+        }
+    }
+
+    /// Update the clock label shown in the menu bar from a fixed string.
+    pub fn set_clock(&mut self, clock: String) {
+        self.clock_unix = None;
+        if clock != self.clock {
+            self.clock = clock;
+            self.menubar_dirty = true;
+            self.mark_dirty();
+        }
+    }
+
+    /// Update the menu bar clock from a UTC Unix timestamp using the current
+    /// Date & Time settings.
+    pub fn set_clock_time(&mut self, unix_secs: u64) {
+        self.clock_unix = Some(unix_secs);
+        let text = clock::format_clock(
+            unix_secs,
+            self.settings.clock_24h,
+            self.settings.clock_show_date,
+        )
+        .text;
+        if text != self.clock {
+            self.clock = text;
+            self.menubar_dirty = true;
+            self.mark_dirty();
+        }
+    }
+
+    fn refresh_clock_label(&mut self) {
+        if let Some(unix_secs) = self.clock_unix {
+            let text = clock::format_clock(
+                unix_secs,
+                self.settings.clock_24h,
+                self.settings.clock_show_date,
+            )
+            .text;
+            if text != self.clock {
+                self.clock = text;
+                self.menubar_dirty = true;
+                self.mark_dirty();
+            }
+        }
+    }
+
+    fn log(&self, marker: &str) {
+        if self.log_enabled {
+            eprintln!("{marker}");
+        }
+    }
+
+    fn window_index(&self, id: u64) -> Option<usize> {
+        self.windows.iter().position(|window| window.id == id)
+    }
+
+    fn window_index_by_kind(&self, kind: AppKind) -> Option<usize> {
+        self.windows.iter().position(|window| window.kind == kind)
+    }
+
+    fn focused_index(&self) -> Option<usize> {
+        self.focused.and_then(|id| self.window_index(id))
+    }
+
+    fn active_app_label(&self) -> String {
+        match self.focused_index() {
+            Some(index) if !self.windows[index].minimized => {
+                self.windows[index].kind.short_name().to_string()
+            }
+            _ => "Desktop".to_string(),
+        }
+    }
+
+    fn running_apps(&self) -> [bool; 6] {
+        let mut running = [false; 6];
+        for window in &self.windows {
+            running[window.kind.dock_index()] = true;
+        }
+        running
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.base_dirty = true;
+    }
+
+    fn mark_dock_dirty(&mut self) {
+        self.dock_dirty = true;
+        self.dock_cache = std::array::from_fn(|_| None);
+        self.mark_dirty();
+    }
+
+    fn mark_all_layers_dirty(&mut self) {
+        self.background_dirty = true;
+        self.menubar_dirty = true;
+        self.dock_dirty = true;
+        self.dock_cache = std::array::from_fn(|_| None);
+        for window in &mut self.windows {
+            window.layer_dirty = true;
+            window.chrome_dirty = true;
+        }
+        self.mark_dirty();
+    }
+
+    // ---------- Window management ----------
+
+    fn default_size(kind: AppKind) -> (f32, f32, f32, f32) {
+        match kind {
+            AppKind::Files => (720.0, 480.0, 420.0, 300.0),
+            AppKind::Terminal => (640.0, 420.0, 380.0, 260.0),
+            AppKind::Notes => (600.0, 460.0, 380.0, 300.0),
+            AppKind::Calculator => (340.0, 500.0, 300.0, 430.0),
+            AppKind::Settings => (760.0, 620.0, 600.0, 500.0),
+            AppKind::Gallery => (760.0, 580.0, 560.0, 440.0),
+        }
+    }
+
+    fn next_rect(&mut self, kind: AppKind) -> RectF {
+        let (want_w, want_h, min_w, min_h) = Self::default_size(kind);
+        let ws = workspace_rect(self.width, self.height);
+        let w = want_w.min(ws.w - 8.0).max(min_w.min(ws.w - 8.0)).max(200.0);
+        let h = want_h.min(ws.h - 8.0).max(min_h.min(ws.h - 8.0)).max(160.0);
+        let step = (self.cascade % 6) as f32 * 26.0;
+        self.cascade = self.cascade.wrapping_add(1);
+        let x = (ws.x + (ws.w - w) * 0.5 - 50.0 + step).clamp(ws.x, (ws.right() - w).max(ws.x));
+        let y = (ws.y + 8.0 + step * 0.55).clamp(ws.y, (ws.bottom() - h).max(ws.y));
+        RectF::new(x, y, w, h)
+    }
+
+    fn push_window(&mut self, kind: AppKind, state: AppState) -> u64 {
+        let rect = self.next_rect(kind);
+        let (_, _, min_w, min_h) = Self::default_size(kind);
+        let ws = workspace_rect(self.width, self.height);
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        let title = match kind {
+            AppKind::Notes => match &state {
+                AppState::Notes(notes) => format!("Notes - {}", notes.file_label()),
+                _ => "Notes".to_string(),
+            },
+            _ => kind.name().to_string(),
+        };
+        let window = Window {
+            id,
+            kind,
+            title,
+            rect,
+            min_size: (min_w.min(ws.w), min_h.min(ws.h)),
+            restore_rect: None,
+            minimized: false,
+            state,
+            layer: None,
+            chrome: None,
+            layer_dirty: true,
+            chrome_dirty: true,
+        };
+        if let Some(old) = self.focused_index() {
+            self.windows[old].layer_dirty = true;
+            self.windows[old].chrome_dirty = true;
+        }
+        self.focused = Some(id);
+        self.windows.push(window);
+        self.mark_dock_dirty();
+        self.menubar_dirty = true;
+        self.mark_dirty();
+        self.log(&format!("RUSTYOS_APP_OPEN app={}", kind.id()));
+        id
+    }
+
+    fn focus_window(&mut self, id: u64) {
+        let Some(index) = self.window_index(id) else {
+            return;
+        };
+        if let Some(old_id) = self.focused {
+            if old_id != id {
+                if let Some(old_index) = self.window_index(old_id) {
+                    self.windows[old_index].layer_dirty = true;
+                    self.windows[old_index].chrome_dirty = true;
+                }
+            }
+        }
+        let was_minimized = self.windows[index].minimized;
+        if self.focused != Some(id) || was_minimized {
+            let mut window = self.windows.remove(index);
+            window.minimized = false;
+            window.layer_dirty = true;
+            window.chrome_dirty = true;
+            self.windows.push(window);
+            self.focused = Some(id);
+            self.menubar_dirty = true;
+            self.mark_dirty();
+        }
+    }
+
+    fn clear_focus(&mut self) {
+        if let Some(old) = self.focused.take() {
+            if let Some(index) = self.window_index(old) {
+                self.windows[index].layer_dirty = true;
+                self.windows[index].chrome_dirty = true;
+            }
+            self.menubar_dirty = true;
+            self.mark_dirty();
+        }
+    }
+
+    fn log_close(&mut self, kind: AppKind) {
+        self.log(&format!("RUSTYOS_APP_CLOSE app={}", kind.id()));
+    }
+
+    fn close_window(&mut self, id: u64) {
+        let Some(index) = self.window_index(id) else {
+            return;
+        };
+        let kind = self.windows[index].kind;
+        self.windows.remove(index);
+        if self.focused == Some(id) {
+            self.focused = None;
+            if let Some(next) = self
+                .windows
+                .iter()
+                .rev()
+                .find(|window| !window.minimized)
+                .map(|window| window.id)
+            {
+                if let Some(next_index) = self.window_index(next) {
+                    self.windows[next_index].layer_dirty = true;
+                    self.windows[next_index].chrome_dirty = true;
+                }
+                self.focused = Some(next);
+            }
+        }
+        self.log_close(kind);
+        self.mark_dock_dirty();
+        self.menubar_dirty = true;
+        self.mark_dirty();
+    }
+
+    fn minimize_window(&mut self, id: u64) {
+        let Some(index) = self.window_index(id) else {
+            return;
+        };
+        self.windows[index].minimized = true;
+        if self.focused == Some(id) {
+            self.focused = None;
+            if let Some(next) = self
+                .windows
+                .iter()
+                .rev()
+                .find(|window| !window.minimized)
+                .map(|window| window.id)
+            {
+                if let Some(next_index) = self.window_index(next) {
+                    self.windows[next_index].layer_dirty = true;
+                    self.windows[next_index].chrome_dirty = true;
+                }
+                self.focused = Some(next);
+            }
+        }
+        self.menubar_dirty = true;
+        self.mark_dirty();
+    }
+
+    fn toggle_zoom(&mut self, index: usize) {
+        let ws = workspace_rect(self.width, self.height);
+        let window = &mut self.windows[index];
+        if let Some(restore) = window.restore_rect.take() {
+            window.rect = restore;
+        } else {
+            window.restore_rect = Some(window.rect);
+            window.rect = RectF::new(
+                ws.x + 6.0,
+                ws.y,
+                (ws.w - 12.0).max(200.0),
+                (ws.h - 4.0).max(160.0),
+            );
+        }
+        window.layer_dirty = true;
+        window.chrome_dirty = true;
+        self.mark_dirty();
+    }
+
+    fn tile_focused(&mut self, left: bool) {
+        let Some(index) = self.focused_index() else {
+            return;
+        };
+        let ws = workspace_rect(self.width, self.height);
+        let half = ((ws.w - 8.0) * 0.5).max(180.0);
+        let window = &mut self.windows[index];
+        if window.restore_rect.is_none() {
+            window.restore_rect = Some(window.rect);
+        }
+        window.rect = RectF::new(
+            if left { ws.x } else { ws.x + ws.w - half },
+            ws.y,
+            half,
+            (ws.h - 4.0).max(160.0),
+        );
+        window.layer_dirty = true;
+        window.chrome_dirty = true;
+        self.mark_dirty();
+    }
+
+    fn open_file_notes_window(&mut self, path: PathBuf, text: String) {
+        if let Some(index) = self.window_index_by_kind(AppKind::Notes) {
+            let window = &mut self.windows[index];
+            let notes = NotesState::from_file(path, text);
+            window.title = format!("Notes - {}", notes.file_label());
+            window.state = AppState::Notes(notes);
+            window.layer_dirty = true;
+            window.chrome_dirty = true;
+            let id = window.id;
+            self.focus_window(id);
+            self.mark_dirty();
+            self.log("RUSTYOS_APP_OPEN app=notes");
+            return;
+        }
+        let state = AppState::Notes(NotesState::from_file(path, text));
+        self.push_window(AppKind::Notes, state);
+    }
+
+    fn open_files_at(&mut self, path: PathBuf) {
+        if let Some(index) = self.window_index_by_kind(AppKind::Files) {
+            let window = &mut self.windows[index];
+            if let AppState::Files(files) = &mut window.state {
+                files.open_path(path);
+            }
+            window.layer_dirty = true;
+            let id = window.id;
+            self.focus_window(id);
+            self.mark_dirty();
+            return;
+        }
+        let state = AppState::Files(FilesState::new(path));
+        self.push_window(AppKind::Files, state);
+    }
+
+    fn open_trash(&mut self) {
+        let trash = self.home.join(".local/share/Trash/files");
+        let _ = crate::app_sandbox::mkdir(&trash);
+        self.open_files_at(trash);
+    }
+
+    /// Open a built-in app, or focus its existing window.
+    pub fn open_app(&mut self, kind: AppKind) {
+        if let Some(index) = self.window_index_by_kind(kind) {
+            let id = self.windows[index].id;
+            let mut refreshed = false;
+            if let AppState::Files(files) = &mut self.windows[index].state {
+                if files.cwd != self.home {
+                    files.refresh();
+                    refreshed = true;
+                }
+            }
+            if refreshed {
+                self.windows[index].layer_dirty = true;
+            }
+            self.focus_window(id);
+            self.mark_dirty();
+            return;
+        }
+        let state = match kind {
+            AppKind::Files => AppState::Files(FilesState::new(self.home.clone())),
+            AppKind::Terminal => AppState::Terminal(TerminalState::new()),
+            AppKind::Notes => AppState::Notes(NotesState::new_empty_at(
+                self.home.join("Documents/Untitled.txt"),
+            )),
+            AppKind::Calculator => AppState::Calculator(CalculatorState::new()),
+            AppKind::Settings => AppState::Settings(SettingsState::default()),
+            AppKind::Gallery => AppState::Gallery,
+        };
+        self.push_window(kind, state);
+    }
+
+    // ---------- Settings ----------
+
+    fn change_settings(&mut self, change: SettingsChange) {
+        let before = self.settings;
+        match change {
+            SettingsChange::Theme(preset) => self.settings.theme = preset,
+            SettingsChange::Accent(accent) => self.settings.accent = accent,
+            SettingsChange::Wallpaper(style) => self.settings.wallpaper = style,
+            SettingsChange::ReduceTransparency(value) => self.settings.reduce_transparency = value,
+            SettingsChange::ShowDesktopIcons(value) => self.settings.show_desktop_icons = value,
+            SettingsChange::ShowDock(value) => self.settings.show_dock = value,
+            SettingsChange::ShowHiddenFiles(value) => self.settings.show_hidden_files = value,
+            SettingsChange::Brightness(value) => self.settings.brightness = value,
+            SettingsChange::NightLight(value) => self.settings.night_light = value,
+            SettingsChange::ReduceMotion(value) => self.settings.reduce_motion = value,
+            SettingsChange::HighContrast(value) => self.settings.high_contrast = value,
+            SettingsChange::LargePointer(value) => self.settings.large_pointer = value,
+            SettingsChange::Clock24Hour(value) => self.settings.clock_24h = value,
+            SettingsChange::ClockShowDate(value) => self.settings.clock_show_date = value,
+        }
+        if self.settings == before {
+            return;
+        }
+        self.theme = self.settings.resolved_theme();
+        if self.settings.clock_24h != before.clock_24h
+            || self.settings.clock_show_date != before.clock_show_date
+        {
+            self.refresh_clock_label();
+        }
+        self.persist_settings("RUSTYOS_SETTINGS_SAVED");
+    }
+
+    fn persist_settings(&mut self, marker: &str) {
+        match crate::app_sandbox::write_text(
+            "settings",
+            &self.settings_path,
+            &self.settings.to_toml(),
+        ) {
+            Ok(()) => self.log(&format!(
+                "{marker} path={} {}",
+                self.settings_path.display(),
+                settings_log_fields(&self.settings)
+            )),
+            Err(error) => self.log(&format!("RUSTYOS_SETTINGS_ERROR {error}")),
+        }
+        self.mark_all_layers_dirty();
+    }
+
+    /// Reload settings from disk after a restore and update the live theme,
+    /// clock format, and layers.
+    fn reload_settings_from_disk(&mut self) {
+        self.settings = SessionSettings::load(&self.settings_path);
+        self.theme = self.settings.resolved_theme();
+        self.refresh_clock_label();
+        self.mark_all_layers_dirty();
+    }
+
+    /// Restore only the Appearance page fields and keep all other settings.
+    fn reset_appearance(&mut self) {
+        let defaults = SessionSettings::default();
+        self.settings.theme = defaults.theme;
+        self.settings.accent = defaults.accent;
+        self.settings.reduce_transparency = defaults.reduce_transparency;
+        self.settings.wallpaper = defaults.wallpaper;
+        self.theme = self.settings.resolved_theme();
+        self.persist_settings("RUSTYOS_SETTINGS_RESET");
+    }
+
+    /// Restore the newest local or off-disk reset backup through the real
+    /// `rustyos-restore` command while keeping the session sandbox active.
+    fn restore_latest_backup(&mut self) {
+        let tool = "/bin/rustyos-restore";
+        if !std::path::Path::new(tool).exists() {
+            self.log(&format!(
+                "RUSTYOS_RESTORE_UI status=failed error=\"{tool} is only available inside RustyOS\""
+            ));
+            return;
+        }
+        let mut last_error = String::new();
+        for args in [&["latest"][..], &["--offdisk", "latest"][..]] {
+            let output = std::process::Command::new(tool)
+                .args(args)
+                .env("PATH", "/bin:/sbin:/usr/bin:/usr/sbin")
+                .env("HOME", "/home/rusty")
+                .output();
+            match output {
+                Ok(output) if output.status.success() => {
+                    let stdout = String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .replace('\n', " | ");
+                    self.reload_settings_from_disk();
+                    self.log(&format!(
+                        "RUSTYOS_RESTORE_UI status=ok args=\"{}\" output=\"{}\"",
+                        args.join(" "),
+                        stdout.replace('"', "'")
+                    ));
+                    return;
+                }
+                Ok(output) => {
+                    last_error = format!(
+                        "{}: {}",
+                        args.join(" "),
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    );
+                }
+                Err(error) => {
+                    last_error = format!("{}: {error}", args.join(" "));
+                }
+            }
+        }
+        self.log(&format!(
+            "RUSTYOS_RESTORE_UI status=failed error=\"{}\"",
+            last_error.replace('"', "'")
+        ));
+    }
+
+    fn reset_settings(&mut self) {
+        self.settings = SessionSettings::default();
+        self.theme = self.settings.resolved_theme();
+        self.refresh_clock_label();
+        self.persist_settings("RUSTYOS_SETTINGS_RESET_ALL");
+    }
+
+    fn handle_control_center_click(&mut self, cl: &ControlCenterLayout, x: f32, y: f32) {
+        for (index, preset) in ThemePreset::ALL.iter().enumerate() {
+            if cl.theme_buttons[index].contains(x, y) {
+                self.control_center_open = false;
+                self.change_settings(SettingsChange::Theme(*preset));
+                self.mark_dirty();
+                return;
+            }
+        }
+        for (index, accent) in Accent::ALL.iter().enumerate() {
+            let (cx, cy) = cl.accent_centers[index];
+            let dx = x - cx;
+            let dy = y - cy;
+            if dx * dx + dy * dy <= 15.0 * 15.0 {
+                self.control_center_open = false;
+                self.change_settings(SettingsChange::Accent(*accent));
+                self.mark_dirty();
+                return;
+            }
+        }
+        if cl.reduce_toggle.contains(x, y) {
+            let next = !self.settings.reduce_transparency;
+            self.control_center_open = false;
+            self.change_settings(SettingsChange::ReduceTransparency(next));
+            self.mark_dirty();
+            return;
+        }
+        if cl.gallery_button.contains(x, y) {
+            self.control_center_open = false;
+            self.open_app(AppKind::Gallery);
+            self.mark_dirty();
+            return;
+        }
+        if cl.settings_button.contains(x, y) {
+            self.control_center_open = false;
+            self.open_app(AppKind::Settings);
+            self.mark_dirty();
+        }
+    }
+
+    fn activate_system_menu(&mut self, item: SystemMenuItem) {
+        match item {
+            SystemMenuItem::About => self.about_open = true,
+            SystemMenuItem::Settings => self.open_app(AppKind::Settings),
+            SystemMenuItem::Gallery => self.open_app(AppKind::Gallery),
+            SystemMenuItem::Lock => {
+                self.lock_screen();
+                return;
+            }
+            SystemMenuItem::Restart => self.confirm = Some(ConfirmKind::Restart),
+            SystemMenuItem::Shutdown => self.confirm = Some(ConfirmKind::ShutDown),
+        }
+        self.mark_dirty();
+    }
+
+    fn activate_app_menu(&mut self, item: AppMenuItem) {
+        let Some(id) = self.focused else {
+            return;
+        };
+        let Some(index) = self.window_index(id) else {
+            return;
+        };
+        match item {
+            AppMenuItem::Minimize => self.minimize_window(id),
+            AppMenuItem::Zoom => self.toggle_zoom(index),
+            AppMenuItem::TileLeft => self.tile_focused(true),
+            AppMenuItem::TileRight => self.tile_focused(false),
+            AppMenuItem::Close => self.close_window(id),
+        }
+    }
+
+    // ---------- App clicks ----------
+
+    fn handle_app_click(&mut self, window_id: u64, x: f32, y: f32) {
+        let Some(index) = self.window_index(window_id) else {
+            return;
+        };
+        let content = window_content_rect(self.windows[index].rect);
+        let home = self.home.clone();
+        let current_settings = self.settings;
+        let mut follow: Option<FollowUp> = None;
+        let mut layer_dirty = false;
+        {
+            let window = &mut self.windows[index];
+            match &mut window.state {
+                AppState::Files(files) => {
+                    let fl = files_layout(content);
+                    if fl.up.contains(x, y) {
+                        files.go_up();
+                        layer_dirty = true;
+                    } else if fl.home.contains(x, y) {
+                        files.open_path(home);
+                        layer_dirty = true;
+                    } else if fl.documents.contains(x, y) {
+                        files.open_path(home.join("Documents"));
+                        layer_dirty = true;
+                    } else if fl.root.contains(x, y) {
+                        files.open_path("/");
+                        layer_dirty = true;
+                    } else if fl.new_folder.contains(x, y) {
+                        let _ = files.create_folder();
+                        layer_dirty = true;
+                    } else if fl.list.contains(x, y) {
+                        let row = ((y - fl.list.y) / fl.row_height).floor() as usize;
+                        let visible =
+                            files.visible_entry_indices(current_settings.show_hidden_files);
+                        let entry_index = visible.get(files.scroll + row).copied();
+                        let entry = entry_index.and_then(|i| files.entries.get(i)).cloned();
+                        if let Some(entry) = entry {
+                            let path = files.cwd.join(&entry.name);
+                            if entry.is_dir {
+                                files.open_path(path);
+                                layer_dirty = true;
+                            } else {
+                                match crate::app_sandbox::read_text("files", &path) {
+                                    Ok(text) => follow = Some(FollowUp::OpenNotes(path, text)),
+                                    Err(error) => {
+                                        files.status = format!("Not a text file ({error})");
+                                        layer_dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                AppState::Notes(notes) => {
+                    let nl = notes_layout(content);
+                    if nl.save.contains(x, y) {
+                        match notes.save() {
+                            Ok(_) => follow = Some(FollowUp::NoteSaved),
+                            Err(error) => {
+                                notes.status = error;
+                                layer_dirty = true;
+                            }
+                        }
+                    }
+                }
+                AppState::Calculator(calc) => {
+                    let cl = calc_layout(content);
+                    'buttons: for (row, row_buttons) in cl.buttons.iter().enumerate() {
+                        for (col, rect) in row_buttons.iter().enumerate() {
+                            if rect.contains(x, y) {
+                                if calc.press(CALC_KEYS[row][col]) {
+                                    layer_dirty = true;
+                                }
+                                break 'buttons;
+                            }
+                        }
+                    }
+                }
+                AppState::Settings(settings_state) => {
+                    let sl = settings_layout(content);
+                    let mut tab_pressed = false;
+                    for (i, page) in SettingsPage::ALL.iter().enumerate() {
+                        if sl.tabs[i].contains(x, y) {
+                            tab_pressed = true;
+                            if settings_state.page != *page {
+                                settings_state.page = *page;
+                                layer_dirty = true;
+                            }
+                            break;
+                        }
+                    }
+                    if !tab_pressed {
+                        let mut change: Option<SettingsChange> = None;
+                        match settings_state.page {
+                            SettingsPage::Appearance => {
+                                for (i, preset) in ThemePreset::ALL.iter().enumerate() {
+                                    if sl.theme_buttons[i].contains(x, y) {
+                                        change = Some(SettingsChange::Theme(*preset));
+                                    }
+                                }
+                                if change.is_none() {
+                                    for (i, accent) in Accent::ALL.iter().enumerate() {
+                                        let (cx, cy) = sl.accent_centers[i];
+                                        let dx = x - cx;
+                                        let dy = y - cy;
+                                        if dx * dx + dy * dy <= 15.0 * 15.0 {
+                                            change = Some(SettingsChange::Accent(*accent));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if change.is_none() && sl.reduce_toggle.contains(x, y) {
+                                    change = Some(SettingsChange::ReduceTransparency(
+                                        !current_settings.reduce_transparency,
+                                    ));
+                                }
+                                if change.is_none() {
+                                    for (i, style) in WallpaperStyle::ALL.iter().enumerate() {
+                                        if sl.wallpaper_cards[i].contains(x, y) {
+                                            change = Some(SettingsChange::Wallpaper(*style));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if change.is_none() && sl.about_card.h >= 40.0 {
+                                    if sl.reset_button.contains(x, y) {
+                                        follow = Some(FollowUp::ResetAppearance);
+                                    } else if sl.restore_button.contains(x, y) {
+                                        follow = Some(FollowUp::RestoreBackup);
+                                    }
+                                }
+                            }
+                            SettingsPage::Desktop => {
+                                if sl.show_icons_toggle.contains(x, y) {
+                                    change = Some(SettingsChange::ShowDesktopIcons(
+                                        !current_settings.show_desktop_icons,
+                                    ));
+                                } else if sl.show_dock_toggle.contains(x, y) {
+                                    change =
+                                        Some(SettingsChange::ShowDock(!current_settings.show_dock));
+                                } else if sl.show_hidden_toggle.contains(x, y) {
+                                    change = Some(SettingsChange::ShowHiddenFiles(
+                                        !current_settings.show_hidden_files,
+                                    ));
+                                }
+                            }
+                            SettingsPage::Display => {
+                                for (i, brightness) in Brightness::ALL.iter().enumerate() {
+                                    if sl.brightness_buttons[i].contains(x, y) {
+                                        change = Some(SettingsChange::Brightness(*brightness));
+                                        break;
+                                    }
+                                }
+                                if change.is_none() && sl.night_light_toggle.contains(x, y) {
+                                    change = Some(SettingsChange::NightLight(
+                                        !current_settings.night_light,
+                                    ));
+                                }
+                            }
+                            SettingsPage::Accessibility => {
+                                if sl.reduce_motion_toggle.contains(x, y) {
+                                    change = Some(SettingsChange::ReduceMotion(
+                                        !current_settings.reduce_motion,
+                                    ));
+                                } else if sl.high_contrast_toggle.contains(x, y) {
+                                    change = Some(SettingsChange::HighContrast(
+                                        !current_settings.high_contrast,
+                                    ));
+                                } else if sl.large_pointer_toggle.contains(x, y) {
+                                    change = Some(SettingsChange::LargePointer(
+                                        !current_settings.large_pointer,
+                                    ));
+                                }
+                            }
+                            SettingsPage::DateTime => {
+                                if sl.clock_24h_toggle.contains(x, y) {
+                                    change = Some(SettingsChange::Clock24Hour(
+                                        !current_settings.clock_24h,
+                                    ));
+                                } else if sl.clock_show_date_toggle.contains(x, y) {
+                                    change = Some(SettingsChange::ClockShowDate(
+                                        !current_settings.clock_show_date,
+                                    ));
+                                }
+                            }
+                            SettingsPage::System => {
+                                if sl.about_card.h >= 40.0 {
+                                    if sl.reset_all_button.contains(x, y) {
+                                        follow = Some(FollowUp::ResetSettings);
+                                    } else if sl.restore_button.contains(x, y) {
+                                        follow = Some(FollowUp::RestoreBackup);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(change) = change {
+                            follow = Some(FollowUp::Settings(change));
+                        }
+                    }
+                }
+                AppState::Gallery => {
+                    let cards = gallery_layout(content);
+                    for (i, style) in WallpaperStyle::ALL.iter().enumerate() {
+                        if cards[i].contains(x, y) {
+                            follow = Some(FollowUp::Settings(SettingsChange::Wallpaper(*style)));
+                            break;
+                        }
+                    }
+                }
+                AppState::Terminal(_) => {}
+            }
+        }
+        if layer_dirty {
+            if let Some(window) = self.windows.get_mut(index) {
+                window.layer_dirty = true;
+            }
+            self.mark_dirty();
+        }
+        match follow {
+            Some(FollowUp::OpenNotes(path, text)) => self.open_file_notes_window(path, text),
+            Some(FollowUp::NoteSaved) => {
+                let mut saved_path: Option<PathBuf> = None;
+                if let Some(window) = self.windows.get_mut(index) {
+                    if let AppState::Notes(notes) = &window.state {
+                        let label = notes.file_label();
+                        window.title = format!("Notes - {label}");
+                        saved_path = notes.path.clone();
+                    }
+                    window.layer_dirty = true;
+                    window.chrome_dirty = true;
+                }
+                self.mark_dirty();
+                if let Some(path) = saved_path {
+                    self.log(&format!("RUSTYOS_NOTE_SAVED path={}", path.display()));
+                }
+            }
+            Some(FollowUp::Settings(change)) => self.change_settings(change),
+            Some(FollowUp::ResetAppearance) => self.reset_appearance(),
+            Some(FollowUp::ResetSettings) => self.reset_settings(),
+            Some(FollowUp::RestoreBackup) => self.restore_latest_backup(),
+            None => {}
+        }
+    }
+
+    // ---------- Pointer handling ----------
+
+    fn set_pointer(&mut self, x: f32, y: f32) {
+        let max_x = self.width.saturating_sub(1) as f32;
+        let max_y = self.height.saturating_sub(1) as f32;
+        let nx = x.clamp(0.0, max_x);
+        let ny = y.clamp(0.0, max_y);
+        let moved = (nx - self.pointer.0).abs() > 0.01 || (ny - self.pointer.1).abs() > 0.01;
+        self.pointer = (nx, ny);
+        if moved {
+            self.dirty = true;
+        }
+        if let Some(drag) = self.drag.take() {
+            self.apply_drag(drag, nx, ny);
+        }
+        self.update_hover();
+    }
+
+    fn apply_drag(&mut self, drag: DragState, x: f32, y: f32) {
+        match drag {
+            DragState::Move {
+                window_id,
+                grab_dx,
+                grab_dy,
+            } => {
+                let Some(index) = self.window_index(window_id) else {
+                    return;
+                };
+                let ws = workspace_rect(self.width, self.height);
+                let window = &mut self.windows[index];
+                let max_x = (ws.right() - window.rect.w).max(ws.x);
+                let max_y = (ws.bottom() - window.rect.h).max(ws.y);
+                window.rect.x = (x - grab_dx).round().clamp(ws.x, max_x);
+                window.rect.y = (y - grab_dy).round().clamp(ws.y, max_y);
+                // The cached layer stores its origin. Integer moves reuse the
+                // cached chrome shape and only recompose app content.
+                window.layer_dirty = true;
+                self.mark_dirty();
+                self.drag = Some(DragState::Move {
+                    window_id,
+                    grab_dx,
+                    grab_dy,
+                });
+            }
+            DragState::Resize {
+                window_id,
+                start_rect,
+                start_pointer,
+            } => {
+                let Some(index) = self.window_index(window_id) else {
+                    return;
+                };
+                let ws = workspace_rect(self.width, self.height);
+                let dx = x - start_pointer.0;
+                let dy = y - start_pointer.1;
+                let window = &mut self.windows[index];
+                let max_w = (ws.right() - window.rect.x).max(window.min_size.0);
+                let max_h = (ws.bottom() - window.rect.y).max(window.min_size.1);
+                window.rect.w = (start_rect.w + dx).clamp(window.min_size.0, max_w);
+                window.rect.h = (start_rect.h + dy).clamp(window.min_size.1, max_h);
+                window.layer_dirty = true;
+                window.chrome_dirty = true;
+                self.mark_dirty();
+                self.drag = Some(DragState::Resize {
+                    window_id,
+                    start_rect,
+                    start_pointer,
+                });
+            }
+        }
+    }
+
+    fn update_hover(&mut self) {
+        let (x, y) = self.pointer;
+        let overlay_open = self.about_open
+            || self.launcher_open
+            || self.system_menu_open
+            || self.app_menu_open
+            || self.control_center_open
+            || self.confirm.is_some();
+        let new_dock_hover = if overlay_open || !self.settings.show_dock {
+            None
+        } else {
+            dock_layout(self.width, self.height).hit(x, y)
+        };
+        if new_dock_hover != self.dock_hover {
+            self.dock_hover = new_dock_hover;
+            self.dock_dirty = true;
+            self.mark_dirty();
+        }
+        let mut hover_changed = false;
+        if self.system_menu_open {
+            let (_, items) = system_menu_layout();
+            let hit = items
+                .iter()
+                .find(|(_, rect)| rect.contains(x, y))
+                .map(|(item, _)| *item);
+            if hit != self.hover_system {
+                self.hover_system = hit;
+                hover_changed = true;
+            }
+        }
+        if self.app_menu_open {
+            let (_, items) = app_menu_layout(self.app_menu_anchor);
+            let hit = items
+                .iter()
+                .find(|(_, rect)| rect.contains(x, y))
+                .map(|(item, _)| *item);
+            if hit != self.hover_app {
+                self.hover_app = hit;
+                hover_changed = true;
+            }
+        }
+        if hover_changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn pointer_press(&mut self, x: f32, y: f32) -> Option<DesktopAction> {
+        let (px, py) = (
+            x.clamp(0.0, self.width as f32 - 1.0),
+            y.clamp(0.0, self.height as f32 - 1.0),
+        );
+        self.pointer = (px, py);
+        self.pointer_pressed = true;
+        self.dirty = true;
+
+        if let Some(kind) = self.confirm {
+            let cl: ConfirmLayout = render::confirm_dialog_rects(self.width, self.height);
+            if cl.cancel.contains(px, py) {
+                self.confirm = None;
+                self.mark_dirty();
+                return None;
+            }
+            if cl.confirm.contains(px, py) {
+                self.confirm = None;
+                self.mark_dirty();
+                return Some(match kind {
+                    ConfirmKind::Restart => {
+                        self.log("RUSTYOS_REBOOT_CONFIRMED");
+                        DesktopAction::Reboot
+                    }
+                    ConfirmKind::ShutDown => {
+                        self.log("RUSTYOS_POWEROFF_CONFIRMED");
+                        DesktopAction::PowerOff
+                    }
+                });
+            }
+            return None;
+        }
+        if self.about_open {
+            let (panel, close) = render::about_dialog_rects(self.width, self.height);
+            if close.contains(px, py) || !panel.contains(px, py) {
+                self.about_open = false;
+                self.mark_dirty();
+            }
+            return None;
+        }
+        if self.launcher_open {
+            let ll = launcher_layout(self.width, self.height);
+            let apps = filter_apps(&self.launcher_query);
+            let mut chosen: Option<AppKind> = None;
+            for (i, app) in apps.iter().take(ll.tiles.len()).enumerate() {
+                if ll.tiles[i].contains(px, py) {
+                    chosen = Some(*app);
+                    break;
+                }
+            }
+            if let Some(app) = chosen {
+                self.launcher_open = false;
+                self.launcher_query.clear();
+                self.open_app(app);
+                self.mark_dirty();
+            } else if !ll.panel.contains(px, py) {
+                self.launcher_open = false;
+                self.mark_dirty();
+            }
+            return None;
+        }
+        if self.system_menu_open {
+            let (_, items) = system_menu_layout();
+            let hit = items
+                .iter()
+                .find(|(_, rect)| rect.contains(px, py))
+                .map(|(item, _)| *item);
+            self.system_menu_open = false;
+            self.hover_system = None;
+            self.mark_dirty();
+            if let Some(item) = hit {
+                self.activate_system_menu(item);
+            }
+            return None;
+        }
+        if self.app_menu_open {
+            let (_, items) = app_menu_layout(self.app_menu_anchor);
+            let hit = items
+                .iter()
+                .find(|(_, rect)| rect.contains(px, py))
+                .map(|(item, _)| *item);
+            self.app_menu_open = false;
+            self.hover_app = None;
+            self.mark_dirty();
+            if let Some(item) = hit {
+                self.activate_app_menu(item);
+            }
+            return None;
+        }
+        if self.control_center_open {
+            let cl = control_center_layout(self.width);
+            if cl.panel.contains(px, py) {
+                self.handle_control_center_click(&cl, px, py);
+            } else {
+                self.control_center_open = false;
+                self.mark_dirty();
+            }
+            self.update_hover();
+            return None;
+        }
+
+        // Menu bar.
+        let active = self.active_app_label();
+        let mb = menu_bar_layout(self.width, &self.fonts, &active, &self.clock);
+        if let Some(hit) = mb.hit(px, py) {
+            match hit {
+                MenuBarHit::System => {
+                    self.system_menu_open = true;
+                    self.hover_system = None;
+                }
+                MenuBarHit::App => {
+                    if self.focused_index().is_some() {
+                        self.app_menu_anchor = mb.app;
+                        self.app_menu_open = true;
+                        self.hover_app = None;
+                    }
+                }
+                MenuBarHit::Search => {
+                    self.launcher_open = true;
+                    self.launcher_query.clear();
+                    self.log("RUSTYOS_LAUNCHER_OPEN");
+                }
+                MenuBarHit::Control => {
+                    self.control_center_open = true;
+                }
+                MenuBarHit::Clock => {}
+            }
+            self.update_hover();
+            self.mark_dirty();
+            return None;
+        }
+
+        // Dock.
+        if self.settings.show_dock {
+            let dock = dock_layout(self.width, self.height);
+            if let Some(index) = dock.hit(px, py) {
+                if index < 6 {
+                    self.open_app(AppKind::ALL[index]);
+                } else {
+                    self.open_trash();
+                }
+                self.update_hover();
+                return None;
+            }
+        }
+
+        // Windows, topmost first.
+        let ids: Vec<u64> = self
+            .windows
+            .iter()
+            .rev()
+            .filter(|window| !window.minimized)
+            .map(|window| window.id)
+            .collect();
+        for id in ids {
+            let Some(index) = self.window_index(id) else {
+                continue;
+            };
+            let rect = self.windows[index].rect;
+            if !rect.contains(px, py) {
+                continue;
+            }
+            self.focus_window(id);
+            let index = self.window_index(id)?;
+            let rect = self.windows[index].rect;
+            if let Some(control) = window_control_at(rect, px, py) {
+                match control {
+                    WindowControl::Close => self.close_window(id),
+                    WindowControl::Minimize => self.minimize_window(id),
+                    WindowControl::Zoom => self.toggle_zoom(index),
+                }
+                return None;
+            }
+            if resize_grip_rect(rect).contains(px, py) {
+                self.drag = Some(DragState::Resize {
+                    window_id: id,
+                    start_rect: rect,
+                    start_pointer: (px, py),
+                });
+                return None;
+            }
+            if py <= rect.y + WINDOW_TOOLBAR_H {
+                self.drag = Some(DragState::Move {
+                    window_id: id,
+                    grab_dx: px - rect.x,
+                    grab_dy: py - rect.y,
+                });
+                return None;
+            }
+            self.handle_app_click(id, px, py);
+            return None;
+        }
+
+        // Desktop icons (below windows in z-order).
+        if self.settings.show_desktop_icons {
+            for (action, rect) in desktop_icon_rects() {
+                if rect.contains(px, py) {
+                    match action {
+                        DesktopIconAction::Home => self.open_files_at(self.home.clone()),
+                        DesktopIconAction::Documents => {
+                            self.open_files_at(self.home.join("Documents"))
+                        }
+                        DesktopIconAction::Trash => self.open_trash(),
+                    }
+                    self.update_hover();
+                    return None;
+                }
+            }
+        }
+
+        // Empty desktop click: clear focus.
+        self.clear_focus();
+        self.mark_dirty();
+        None
+    }
+
+    fn pointer_release(&mut self) -> Option<DesktopAction> {
+        self.pointer_pressed = false;
+        self.drag = None;
+        self.dirty = true;
+        None
+    }
+
+    // ---------- Keyboard handling ----------
+
+    fn handle_key(&mut self, key: Key, mods: Modifiers) -> Option<DesktopAction> {
+        if let Some(kind) = self.confirm {
+            match key {
+                Key::Escape => {
+                    self.confirm = None;
+                    self.mark_dirty();
+                    return None;
+                }
+                Key::Enter => {
+                    self.confirm = None;
+                    self.mark_dirty();
+                    return Some(match kind {
+                        ConfirmKind::Restart => {
+                            self.log("RUSTYOS_REBOOT_CONFIRMED");
+                            DesktopAction::Reboot
+                        }
+                        ConfirmKind::ShutDown => {
+                            self.log("RUSTYOS_POWEROFF_CONFIRMED");
+                            DesktopAction::PowerOff
+                        }
+                    });
+                }
+                _ => return None,
+            }
+        }
+        if self.about_open {
+            if matches!(key, Key::Escape | Key::Enter) {
+                self.about_open = false;
+                self.mark_dirty();
+            }
+            return None;
+        }
+        if self.system_menu_open || self.app_menu_open || self.control_center_open {
+            if key == Key::Escape {
+                self.system_menu_open = false;
+                self.app_menu_open = false;
+                self.control_center_open = false;
+                self.hover_system = None;
+                self.hover_app = None;
+                self.mark_dirty();
+            }
+            return None;
+        }
+        if self.launcher_open {
+            match key {
+                Key::Escape => {
+                    self.launcher_open = false;
+                    self.mark_dirty();
+                }
+                Key::Backspace => {
+                    if self.launcher_query.pop().is_some() {
+                        self.mark_dirty();
+                    } else {
+                        self.launcher_open = false;
+                        self.mark_dirty();
+                    }
+                }
+                Key::Enter => {
+                    let apps = filter_apps(&self.launcher_query);
+                    if let Some(app) = apps.first().copied() {
+                        self.launcher_open = false;
+                        self.launcher_query.clear();
+                        self.open_app(app);
+                        self.mark_dirty();
+                    }
+                }
+                Key::Char(ch)
+                    if !mods.ctrl && !mods.alt && self.launcher_query.chars().count() < 40 =>
+                {
+                    self.launcher_query.push(ch);
+                    self.mark_dirty();
+                }
+                _ => {}
+            }
+            return None;
+        }
+
+        let index = self.focused_index()?;
+        if self.windows[index].minimized {
+            return None;
+        }
+        let mut layer_dirty = false;
+        let mut terminal_marker: Option<String> = None;
+        let mut note_marker: Option<String> = None;
+        {
+            let window = &mut self.windows[index];
+            match &mut window.state {
+                AppState::Terminal(terminal) => match key {
+                    Key::Char(ch) if mods.ctrl && (ch == 'c' || ch == 'C') => {
+                        terminal
+                            .lines
+                            .push(format!("{}{}^C", terminal.prompt(), terminal.input));
+                        terminal.input.clear();
+                        layer_dirty = true;
+                    }
+                    Key::Char(ch) if mods.ctrl && (ch == 'l' || ch == 'L') => {
+                        terminal.lines.clear();
+                        layer_dirty = true;
+                    }
+                    Key::Char(ch) if !mods.ctrl && !mods.alt => {
+                        if !ch.is_control() && terminal.input.chars().count() < 240 {
+                            terminal.input.push(ch);
+                            layer_dirty = true;
+                        }
+                    }
+                    Key::Backspace => {
+                        if terminal.input.pop().is_some() {
+                            layer_dirty = true;
+                        }
+                    }
+                    Key::Enter => {
+                        if let Some((command, code)) = terminal.submit_input() {
+                            let code_text = code
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "signal".to_string());
+                            terminal_marker = Some(format!(
+                                "RUSTYOS_TERMINAL_EXIT code={} cmd={:?}",
+                                code_text, command
+                            ));
+                        }
+                        layer_dirty = true;
+                    }
+                    _ => {}
+                },
+                AppState::Notes(notes) => {
+                    let mut changed = true;
+                    match key {
+                        Key::Char(ch) if mods.ctrl && (ch == 's' || ch == 'S') => {
+                            match notes.save() {
+                                Ok(path) => {
+                                    note_marker =
+                                        Some(format!("RUSTYOS_NOTE_SAVED path={}", path.display()));
+                                }
+                                Err(error) => {
+                                    notes.status = error;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Key::Char(ch) if !mods.ctrl && !mods.alt => {
+                            if ch == '\n' {
+                                notes.insert_char('\n');
+                            } else if !ch.is_control() {
+                                notes.insert_char(ch);
+                            } else {
+                                changed = false;
+                            }
+                        }
+                        Key::Enter => notes.insert_char('\n'),
+                        Key::Tab => notes.insert_tab(),
+                        Key::Backspace => changed = notes.backspace(),
+                        Key::Delete => changed = notes.delete(),
+                        Key::Left => {
+                            notes.move_left();
+                            changed = true;
+                        }
+                        Key::Right => {
+                            notes.move_right();
+                            changed = true;
+                        }
+                        Key::Home => {
+                            notes.move_home();
+                            changed = true;
+                        }
+                        Key::End => {
+                            notes.move_end();
+                            changed = true;
+                        }
+                        _ => changed = false,
+                    }
+                    if changed {
+                        layer_dirty = true;
+                    }
+                }
+                AppState::Calculator(calc) => {
+                    let changed = match key {
+                        Key::Char(ch) if !mods.ctrl && !mods.alt => calc.press(&ch.to_string()),
+                        Key::Enter => calc.press("="),
+                        Key::Backspace | Key::Delete => calc.press("DEL"),
+                        Key::Escape => calc.press("AC"),
+                        _ => false,
+                    };
+                    if changed {
+                        layer_dirty = true;
+                    }
+                }
+                AppState::Files(files) => {
+                    if key == Key::Backspace {
+                        files.go_up();
+                        layer_dirty = true;
+                    }
+                }
+                AppState::Settings(_) | AppState::Gallery => {}
+            }
+        }
+        if layer_dirty {
+            self.windows[index].layer_dirty = true;
+            self.mark_dirty();
+        }
+        if let Some(marker) = terminal_marker {
+            self.log(&marker);
+        }
+        if let Some(marker) = note_marker {
+            if let Some(window) = self.windows.get_mut(index) {
+                if let AppState::Notes(notes) = &window.state {
+                    let label = notes.file_label();
+                    window.title = format!("Notes - {label}");
+                    window.layer_dirty = true;
+                    window.chrome_dirty = true;
+                }
+            }
+            self.log(&marker);
+            self.mark_dirty();
+        }
+        None
+    }
+
+    // ---------- Input entry point ----------
+
+    /// Handle one high-level input event from evdev or the scripted self-test.
+    pub fn handle_input(&mut self, input: DesktopInput) -> Option<DesktopAction> {
+        if self.locked {
+            if let DesktopInput::Key { key, mods } = input {
+                self.handle_lock_key(key, mods);
+            }
+            return None;
+        }
+        match input {
+            DesktopInput::PointerAbs { x, y } => {
+                self.set_pointer(
+                    x.clamp(0.0, 1.0) * (self.width.saturating_sub(1)) as f32,
+                    y.clamp(0.0, 1.0) * (self.height.saturating_sub(1)) as f32,
+                );
+                None
+            }
+            DesktopInput::PointerRel { dx, dy } => {
+                let (x, y) = self.pointer;
+                self.set_pointer(x + dx, y + dy);
+                None
+            }
+            DesktopInput::PointerButton { button, pressed } => {
+                let (x, y) = self.pointer;
+                if button == MouseButton::Left {
+                    if pressed {
+                        self.pointer_press(x, y)
+                    } else {
+                        self.pointer_release()
+                    }
+                } else if pressed && button == MouseButton::Right {
+                    // Right click closes transient UI; it never triggers destructive actions.
+                    self.system_menu_open = false;
+                    self.app_menu_open = false;
+                    self.control_center_open = false;
+                    self.mark_dirty();
+                    None
+                } else {
+                    None
+                }
+            }
+            DesktopInput::Wheel { delta } => {
+                self.handle_wheel(delta);
+                None
+            }
+            DesktopInput::Key { key, mods } => self.handle_key(key, mods),
+        }
+    }
+
+    fn handle_wheel(&mut self, delta: i32) {
+        if delta == 0
+            || self.about_open
+            || self.launcher_open
+            || self.system_menu_open
+            || self.app_menu_open
+            || self.control_center_open
+            || self.confirm.is_some()
+        {
+            return;
+        }
+        let (x, y) = self.pointer;
+        let ids: Vec<u64> = self
+            .windows
+            .iter()
+            .rev()
+            .filter(|window| !window.minimized)
+            .map(|window| window.id)
+            .collect();
+        for id in ids {
+            let Some(index) = self.window_index(id) else {
+                continue;
+            };
+            let rect = self.windows[index].rect;
+            if !rect.contains(x, y) {
+                continue;
+            }
+            let content = window_content_rect(rect);
+            let show_hidden = self.settings.show_hidden_files;
+            let window = &mut self.windows[index];
+            if let AppState::Files(files) = &mut window.state {
+                let fl = files_layout(content);
+                if fl.list.contains(x, y) {
+                    let capacity = fl.row_capacity();
+                    let visible_count = files.visible_entry_indices(show_hidden).len();
+                    let max_scroll = visible_count.saturating_sub(capacity);
+                    let new_scroll = if delta > 0 {
+                        files.scroll.saturating_sub(delta.unsigned_abs() as usize)
+                    } else {
+                        (files.scroll + delta.unsigned_abs() as usize).min(max_scroll)
+                    };
+                    if new_scroll != files.scroll {
+                        files.scroll = new_scroll;
+                        window.layer_dirty = true;
+                        self.mark_dirty();
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // ---------- Frame composition ----------
+
+    fn cursor_rect(&self) -> Option<(u32, u32, u32, u32)> {
+        if self.locked || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let press_scale = if self.pointer_pressed && !self.theme.reduce_motion {
+            0.88
+        } else {
+            1.0
+        };
+        let scale = press_scale
+            * if self.settings.large_pointer {
+                1.4
+            } else {
+                1.0
+            };
+        let pad = 10.0;
+        let x0 = (self.pointer.0 - pad).floor().max(0.0) as u32;
+        let y0 = (self.pointer.1 - pad).floor().max(0.0) as u32;
+        let x1 = (self.pointer.0 + 13.4 * scale + pad)
+            .ceil()
+            .min(self.width as f32) as u32;
+        let y1 = (self.pointer.1 + 21.0 * scale + pad)
+            .ceil()
+            .min(self.height as f32) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            None
+        } else {
+            Some((x0, y0, x1 - x0, y1 - y0))
+        }
+    }
+
+    fn union_damage(
+        a: Option<(u32, u32, u32, u32)>,
+        b: Option<(u32, u32, u32, u32)>,
+        width: u32,
+        height: u32,
+    ) -> (u32, u32, u32, u32) {
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                let x0 = a.0.min(b.0);
+                let y0 = a.1.min(b.1);
+                let x1 = (a.0 + a.2).max(b.0 + b.2).min(width);
+                let y1 = (a.1 + a.3).max(b.1 + b.3).min(height);
+                (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => (0, 0, width, height),
+        }
+    }
+
+    /// Compose and return the scene without exposing the damage rectangle.
+    pub fn frame(&mut self) -> &Canvas {
+        self.compose();
+        &self.scene
+    }
+
+    /// Compose and return the scene together with the pixel rectangle that
+    /// changed since the previous frame.
+    pub fn frame_with_damage(&mut self) -> (&Canvas, (u32, u32, u32, u32)) {
+        self.compose();
+        (&self.scene, self.last_damage)
+    }
+
+    /// Compose the current frame into the scene canvas. Layers are re-rendered
+    /// only when their content changed; plain mouse motion restores the old
+    /// cursor area from the cached desktop and draws only the new cursor.
+    fn compose(&mut self) {
+        if self.background_dirty {
+            self.background = render::render_desktop_background(
+                self.width,
+                self.height,
+                &self.settings,
+                &self.theme,
+                &self.fonts,
+            );
+            self.background_dirty = false;
+        }
+        if !self.locked && !self.base_dirty {
+            let old = self.cursor_bounds;
+            if let Some((x, y, w, h)) = old {
+                self.scene.copy_region_from(&self.scene_base, x, y, w, h);
+            }
+            render::draw_cursor(
+                &mut self.scene,
+                self.pointer.0,
+                self.pointer.1,
+                self.pointer_pressed,
+                &self.theme,
+                self.settings.large_pointer,
+            );
+            let new = self.cursor_rect();
+            self.cursor_bounds = new;
+            self.last_damage = Self::union_damage(old, new, self.width, self.height);
+            self.dirty = false;
+            return;
+        }
+        if self.locked {
+            self.scene_base.copy_from_canvas(&self.background);
+            render::draw_lock_screen(
+                &mut self.scene_base,
+                self.width,
+                self.height,
+                self.lock_input.chars().count(),
+                self.lock_error,
+                &self.theme,
+                &self.fonts,
+            );
+            render::draw_display_filters(
+                &mut self.scene_base,
+                self.width,
+                self.height,
+                &self.settings,
+            );
+            self.scene.copy_from_canvas(&self.scene_base);
+            self.cursor_bounds = None;
+            self.last_damage = (0, 0, self.width, self.height);
+            self.base_dirty = false;
+            self.dirty = false;
+            return;
+        }
+        if self.menubar_dirty {
+            let active = self.active_app_label();
+            self.menubar_layer = render::render_menubar_layer(
+                self.width,
+                &self.fonts,
+                &active,
+                &self.clock,
+                &self.theme,
+            );
+            self.menubar_dirty = false;
+        }
+        if self.dock_dirty {
+            let slot = self.dock_hover.map(|index| index + 1).unwrap_or(0);
+            if let Some(layer) = self.dock_cache[slot].clone() {
+                self.dock_layer = layer;
+            } else {
+                let running = self.running_apps();
+                let (layer, origin_y) = render::render_dock_layer(
+                    self.width,
+                    self.height,
+                    &self.fonts,
+                    &running,
+                    self.dock_hover,
+                    &self.theme,
+                );
+                self.dock_layer = layer;
+                self.dock_origin_y = origin_y;
+                self.dock_cache[slot] = Some(self.dock_layer.clone());
+            }
+            self.dock_dirty = false;
+        }
+        for index in 0..self.windows.len() {
+            if self.windows[index].minimized {
+                continue;
+            }
+            let needs_layer =
+                self.windows[index].layer.is_none() || self.windows[index].layer_dirty;
+            if !needs_layer {
+                continue;
+            }
+            let needs_chrome = {
+                let window = &self.windows[index];
+                window.chrome_dirty
+                    || match &window.chrome {
+                        Some(chrome) => !chrome.matches_rect(window.rect),
+                        None => true,
+                    }
+            };
+            if needs_chrome {
+                let chrome = {
+                    let window = &self.windows[index];
+                    let view = WindowView {
+                        id: window.id,
+                        title: &window.title,
+                        app: window.kind,
+                        rect: window.rect,
+                        focused: self.focused == Some(window.id),
+                        state: &window.state,
+                    };
+                    render_window_chrome(
+                        &view,
+                        &self.settings,
+                        &self.theme,
+                        &self.fonts,
+                        self.width,
+                        self.height,
+                    )
+                };
+                self.windows[index].chrome = Some(chrome);
+                self.windows[index].chrome_dirty = false;
+            }
+            let layer = {
+                let window = &self.windows[index];
+                let view = WindowView {
+                    id: window.id,
+                    title: &window.title,
+                    app: window.kind,
+                    rect: window.rect,
+                    focused: self.focused == Some(window.id),
+                    state: &window.state,
+                };
+                window
+                    .chrome
+                    .as_ref()
+                    .map(|chrome| {
+                        compose_window_layer(
+                            chrome,
+                            &view,
+                            &self.settings,
+                            &self.theme,
+                            &self.fonts,
+                            self.width,
+                            self.height,
+                        )
+                    })
+                    .expect("window chrome is cached")
+            };
+            self.windows[index].layer = Some(layer);
+            self.windows[index].layer_dirty = false;
+        }
+
+        self.scene_base.copy_from_canvas(&self.background);
+        self.scene_base.blit_layer(&self.menubar_layer, 0, 0);
+        for window in &self.windows {
+            if window.minimized {
+                continue;
+            }
+            if let Some(layer) = &window.layer {
+                self.scene_base
+                    .blit_layer(&layer.canvas, layer.origin_x, layer.origin_y);
+            }
+        }
+        if self.settings.show_dock {
+            self.scene_base
+                .blit_layer(&self.dock_layer, 0, self.dock_origin_y);
+        }
+
+        if let Some(kind) = self.confirm {
+            render::draw_confirm_dialog(
+                &mut self.scene_base,
+                self.width,
+                self.height,
+                kind,
+                &self.theme,
+                &self.fonts,
+            );
+        } else if self.about_open {
+            render::draw_about_dialog(
+                &mut self.scene_base,
+                self.width,
+                self.height,
+                &self.theme,
+                &self.fonts,
+                &self.settings,
+            );
+        } else {
+            if self.system_menu_open {
+                render::draw_system_menu(
+                    &mut self.scene_base,
+                    &self.theme,
+                    &self.fonts,
+                    self.hover_system,
+                );
+            }
+            if self.app_menu_open {
+                render::draw_app_menu(
+                    &mut self.scene_base,
+                    self.app_menu_anchor,
+                    &self.theme,
+                    &self.fonts,
+                    self.hover_app,
+                );
+            }
+            if self.control_center_open {
+                render::draw_control_center(
+                    &mut self.scene_base,
+                    self.width,
+                    &self.settings,
+                    &self.theme,
+                    &self.fonts,
+                );
+            }
+            if self.launcher_open {
+                render::draw_launcher(
+                    &mut self.scene_base,
+                    self.width,
+                    self.height,
+                    &self.launcher_query,
+                    &self.theme,
+                    &self.fonts,
+                );
+            }
+        }
+        render::draw_display_filters(
+            &mut self.scene_base,
+            self.width,
+            self.height,
+            &self.settings,
+        );
+        self.scene.copy_from_canvas(&self.scene_base);
+        render::draw_cursor(
+            &mut self.scene,
+            self.pointer.0,
+            self.pointer.1,
+            self.pointer_pressed,
+            &self.theme,
+            self.settings.large_pointer,
+        );
+        self.cursor_bounds = self.cursor_rect();
+        self.last_damage = (0, 0, self.width, self.height);
+        self.base_dirty = false;
+        self.dirty = false;
+    }
+
+    /// True when something changed since the last composed frame.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Pixel rectangle `(x, y, width, height)` changed by the last frame.
+    pub fn last_damage(&self) -> (u32, u32, u32, u32) {
+        self.last_damage
+    }
+
+    // ---------- Scripted self-test ----------
+
+    fn synthetic_click(&mut self, x: f32, y: f32) -> Option<DesktopAction> {
+        let nx = (x / self.width as f32).clamp(0.0, 1.0);
+        let ny = (y / self.height as f32).clamp(0.0, 1.0);
+        let _ = self.handle_input(DesktopInput::PointerAbs { x: nx, y: ny });
+        let _ = self.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        self.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+        })
+    }
+
+    fn synthetic_key(&mut self, key: Key, mods: Modifiers) -> Option<DesktopAction> {
+        self.handle_input(DesktopInput::Key { key, mods })
+    }
+
+    fn synthetic_type(&mut self, text: &str) {
+        let none = Modifiers::default();
+        for ch in text.chars() {
+            let _ = self.synthetic_key(Key::Char(ch), none);
+        }
+    }
+
+    fn window_rect_by_kind(&self, kind: AppKind) -> Option<RectF> {
+        self.windows
+            .iter()
+            .find(|window| window.kind == kind)
+            .map(|window| window.rect)
+    }
+
+    /// Screen rectangle of the open window for `kind`, if any.
+    pub fn window_rect_of(&self, kind: AppKind) -> Option<RectF> {
+        self.window_rect_by_kind(kind)
+    }
+
+    /// Menu bar geometry for the current clock and active app label.
+    pub fn menu_bar(&self) -> MenuBarLayout {
+        menu_bar_layout(
+            self.width,
+            &self.fonts,
+            &self.active_app_label(),
+            &self.clock,
+        )
+    }
+
+    /// Simulate a full left click at a screen position (host preview/tests).
+    pub fn click(&mut self, x: f32, y: f32) {
+        let _ = self.synthetic_click(x, y);
+    }
+
+    /// Simulate typing text through the normal key path (host preview).
+    pub fn type_text(&mut self, text: &str) {
+        self.synthetic_type(text);
+    }
+
+    /// Simulate one key press (host preview).
+    pub fn press_key(&mut self, key: Key) {
+        let _ = self.synthetic_key(key, Modifiers::default());
+    }
+
+    /// Run a deterministic desktop flow using the same input paths as real
+    /// devices: open apps from the Dock, type in Terminal/Notes/Calculator,
+    /// click Settings and Gallery controls, and verify real state/files.
+    pub fn run_self_test(&mut self) -> (DesktopAction, bool) {
+        self.log("RUSTYOS_SELFTEST_START");
+        let mut passed = 0u32;
+        let mut total = 0u32;
+
+        // 1. Terminal: open from Dock and run a real shell command.
+        total += 1;
+        let dock = dock_layout(self.width, self.height);
+        let (tx, ty) = dock_icon_center(&dock, AppKind::Terminal.dock_index());
+        self.synthetic_click(tx, ty);
+        self.synthetic_type("echo SELFTEST-$((6*7))");
+        let _ = self.synthetic_key(Key::Enter, Modifiers::default());
+        let terminal_ok = self.windows.iter().any(|window| {
+            matches!(&window.state, AppState::Terminal(terminal) if terminal.lines.iter().any(|line| line.contains("SELFTEST-42")))
+        });
+        self.log(&format!("RUSTYOS_SELFTEST_TERMINAL ok={terminal_ok}"));
+        if terminal_ok {
+            passed += 1;
+        }
+
+        // 2. Notes: open, type, and save with Ctrl+S.
+        total += 1;
+        let (nx, ny) = dock_icon_center(&dock, AppKind::Notes.dock_index());
+        self.synthetic_click(nx, ny);
+        self.synthetic_type("RustyOS desktop self test");
+        let _ = self.synthetic_key(
+            Key::Char('s'),
+            Modifiers {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+        );
+        let note_path = self.home.join("Documents/Untitled.txt");
+        let note_ok = fs::read_to_string(&note_path)
+            .map(|text| text == "RustyOS desktop self test")
+            .unwrap_or(false);
+        self.log(&format!("RUSTYOS_SELFTEST_NOTES ok={note_ok}"));
+        if note_ok {
+            passed += 1;
+        }
+
+        // 3. Calculator: open from Dock, type 6*7 and Enter.
+        total += 1;
+        let (cx, cy) = dock_icon_center(&dock, AppKind::Calculator.dock_index());
+        self.synthetic_click(cx, cy);
+        self.synthetic_type("6*7");
+        let _ = self.synthetic_key(Key::Enter, Modifiers::default());
+        let calc_ok = self.windows.iter().any(
+            |window| matches!(&window.state, AppState::Calculator(calc) if calc.display() == "42"),
+        );
+        self.log(&format!("RUSTYOS_SELFTEST_CALC ok={calc_ok}"));
+        if calc_ok {
+            passed += 1;
+        }
+
+        // 4. Settings: open from Dock and click "Light Glass".
+        total += 1;
+        let (sx, sy) = dock_icon_center(&dock, AppKind::Settings.dock_index());
+        self.synthetic_click(sx, sy);
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Settings) {
+            let button = settings_layout(window_content_rect(rect)).theme_buttons[1];
+            self.synthetic_click(button.center_x(), button.center_y());
+        }
+        let settings_text = fs::read_to_string(&self.settings_path).unwrap_or_default();
+        let settings_ok =
+            self.settings.theme == ThemePreset::LightGlass && settings_text.contains("light-glass");
+        self.log(&format!("RUSTYOS_SELFTEST_SETTINGS ok={settings_ok}"));
+        if settings_ok {
+            passed += 1;
+        }
+
+        // 5. Settings reset: click Reset Appearance and verify defaults return.
+        total += 1;
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Settings) {
+            let reset = settings_layout(window_content_rect(rect)).reset_button;
+            self.synthetic_click(reset.center_x(), reset.center_y());
+        }
+        let reset_text = fs::read_to_string(&self.settings_path).unwrap_or_default();
+        let reset_ok = self.settings == SessionSettings::default()
+            && reset_text.contains("theme = \"dark-glass\"")
+            && reset_text.contains("accent = \"blue\"")
+            && reset_text.contains("wallpaper = \"aurora\"")
+            && reset_text.contains("reduce_transparency = false");
+        self.log(&format!("RUSTYOS_SELFTEST_RESET ok={reset_ok}"));
+        if reset_ok {
+            passed += 1;
+        }
+
+        // 6. Gallery: open from Dock and click the Tide wallpaper card.
+        total += 1;
+        let (gx, gy) = dock_icon_center(&dock, AppKind::Gallery.dock_index());
+        self.synthetic_click(gx, gy);
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Gallery) {
+            let card = gallery_layout(window_content_rect(rect))[2];
+            self.synthetic_click(card.center_x(), card.center_y());
+        }
+        let gallery_ok = self.settings.wallpaper == WallpaperStyle::Tide
+            && fs::read_to_string(&self.settings_path)
+                .map(|text| text.contains("tide"))
+                .unwrap_or(false);
+        self.log(&format!("RUSTYOS_SELFTEST_GALLERY ok={gallery_ok}"));
+        if gallery_ok {
+            passed += 1;
+        }
+
+        // 7. Files: open from Dock and check entries are listed.
+        total += 1;
+        let (fx, fy) = dock_icon_center(&dock, AppKind::Files.dock_index());
+        self.synthetic_click(fx, fy);
+        let files_ok = self.windows.iter().any(|window| {
+            matches!(&window.state, AppState::Files(files) if files.entries.iter().any(|entry| entry.name == "Documents"))
+        });
+        self.log(&format!("RUSTYOS_SELFTEST_FILES ok={files_ok}"));
+        if files_ok {
+            passed += 1;
+        }
+
+        // 8. Compose a frame to prove layers render.
+        total += 1;
+        let width = self.width;
+        let height = self.height;
+        let canvas = self.frame();
+        let render_ok =
+            canvas.is_visually_nonempty() && canvas.width() == width && canvas.height() == height;
+        self.log(&format!("RUSTYOS_SELFTEST_RENDER ok={render_ok}"));
+        if render_ok {
+            passed += 1;
+        }
+
+        let all_ok = passed == total;
+        self.log(&format!(
+            "RUSTYOS_SELFTEST_RESULT passed={passed} total={total} ok={all_ok}"
+        ));
+        if all_ok {
+            self.log("RUSTYOS_SELFTEST_OK");
+        } else {
+            self.log("RUSTYOS_SELFTEST_FAILED");
+        }
+        (DesktopAction::PowerOff, all_ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_desktop(name: &str) -> (Desktop, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rustyos-shell-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Documents")).unwrap();
+        fs::create_dir_all(dir.join(".config/rustyos")).unwrap();
+        let desktop = Desktop::new(1280, 800, dir.clone(), "12:00".to_string(), false);
+        (desktop, dir)
+    }
+
+    fn click(desktop: &mut Desktop, x: f32, y: f32) -> Option<DesktopAction> {
+        let nx = x / desktop.width() as f32;
+        let ny = y / desktop.height() as f32;
+        let _ = desktop.handle_input(DesktopInput::PointerAbs { x: nx, y: ny });
+        let press = desktop.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        let _ = desktop.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+        });
+        press
+    }
+
+    #[test]
+    fn desktop_opens_terminal_runs_command_and_uses_shutdown_dialog() {
+        let (mut desktop, dir) = test_desktop("flow");
+        let dock = dock_layout(desktop.width(), desktop.height());
+        let (x, y) = dock_icon_center(&dock, AppKind::Terminal.dock_index());
+        click(&mut desktop, x, y);
+        assert_eq!(desktop.window_count(), 1);
+        for ch in "echo hello-desktop".chars() {
+            let _ = desktop.handle_input(DesktopInput::Key {
+                key: Key::Char(ch),
+                mods: Modifiers::default(),
+            });
+        }
+        let _ = desktop.handle_input(DesktopInput::Key {
+            key: Key::Enter,
+            mods: Modifiers::default(),
+        });
+        let has_hello = desktop.windows.iter().any(|window| {
+            matches!(&window.state, AppState::Terminal(terminal) if terminal.lines.iter().any(|line| line == "hello-desktop"))
+        });
+        assert!(has_hello);
+        let canvas = desktop.frame();
+        assert!(canvas.is_visually_nonempty());
+
+        // System menu -> Shut Down -> confirmation dialog -> confirm.
+        let mb = menu_bar_layout(
+            desktop.width(),
+            &desktop.fonts,
+            &desktop.active_app_label(),
+            &desktop.clock,
+        );
+        click(&mut desktop, mb.system.center_x(), mb.system.center_y());
+        assert!(desktop.system_menu_open);
+        let (_, items) = system_menu_layout();
+        let (_, shutdown_rect) = items
+            .iter()
+            .find(|(item, _)| *item == SystemMenuItem::Shutdown)
+            .unwrap();
+        click(
+            &mut desktop,
+            shutdown_rect.center_x(),
+            shutdown_rect.center_y(),
+        );
+        assert_eq!(desktop.confirm, Some(ConfirmKind::ShutDown));
+        let cl = render::confirm_dialog_rects(desktop.width(), desktop.height());
+        let action = click(&mut desktop, cl.confirm.center_x(), cl.confirm.center_y());
+        assert_eq!(action, Some(DesktopAction::PowerOff));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pointer_motion_redraws_only_cursor_and_matches_full_compose() {
+        let (mut desktop, dir) = test_desktop("cursor-damage");
+        desktop.open_app(AppKind::Settings);
+        desktop.open_app(AppKind::Notes);
+        let _ = desktop.frame();
+        desktop.handle_input(DesktopInput::PointerAbs {
+            x: 500.0 / 1280.0,
+            y: 350.0 / 800.0,
+        });
+        let _ = desktop.frame();
+        desktop.handle_input(DesktopInput::PointerAbs {
+            x: 504.0 / 1280.0,
+            y: 353.0 / 800.0,
+        });
+        let _ = desktop.frame();
+        let damage = desktop.last_damage();
+        assert!(
+            damage.2 <= 120 && damage.3 <= 120,
+            "cursor damage was {damage:?}"
+        );
+        let incremental = desktop.scene.data().to_vec();
+        desktop.base_dirty = true;
+        desktop.dirty = true;
+        let (_, damage_full) = desktop.frame_with_damage();
+        assert_eq!(desktop.scene.data(), incremental.as_slice());
+        assert_eq!(damage_full, (0, 0, 1280, 800));
+
+        // Pressed large-pointer frames change only the cursor shape and area.
+        desktop.settings.large_pointer = true;
+        desktop.mark_all_layers_dirty();
+        let _ = desktop.frame();
+        let rect = desktop.windows.last().unwrap().rect;
+        desktop.handle_input(DesktopInput::PointerAbs {
+            x: (rect.x + 300.0) / 1280.0,
+            y: (rect.y + 20.0) / 800.0,
+        });
+        let _ = desktop.frame();
+        desktop.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        let _ = desktop.frame();
+        let press_damage = desktop.last_damage();
+        assert!(press_damage.2 <= 160 && press_damage.3 <= 160);
+        let pressed = desktop.scene.data().to_vec();
+        desktop.base_dirty = true;
+        desktop.dirty = true;
+        let _ = desktop.frame();
+        assert_eq!(desktop.scene.data(), pressed.as_slice());
+        desktop.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+        });
+        let _ = desktop.frame();
+        let released = desktop.scene.data().to_vec();
+        desktop.base_dirty = true;
+        desktop.dirty = true;
+        let _ = desktop.frame();
+        assert_eq!(desktop.scene.data(), released.as_slice());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_screen_blocks_desktop_until_password_matches() {
+        let (mut desktop, dir) = test_desktop("lock");
+        desktop.open_app(AppKind::Files);
+        let before = desktop.window_count();
+        desktop.lock_screen();
+        assert!(desktop.is_locked());
+        let canvas = desktop.frame();
+        assert!(canvas.is_visually_nonempty());
+        // Clicking the dock or typing desktop shortcuts has no effect while locked.
+        let dock = dock_layout(desktop.width(), desktop.height());
+        let (x, y) = dock_icon_center(&dock, AppKind::Terminal.dock_index());
+        click(&mut desktop, x, y);
+        desktop.type_text("echo hidden");
+        assert!(desktop.is_locked());
+        assert_eq!(desktop.window_count(), before);
+        let action = desktop.handle_input(DesktopInput::Key {
+            key: Key::Char('x'),
+            mods: Modifiers::default(),
+        });
+        assert_eq!(action, None);
+        assert_eq!(desktop.lock_input, "echo hiddenx");
+        // Reset the field, reject a wrong password, then unlock with `rusty`.
+        desktop.lock_screen();
+        desktop.type_text("wrong");
+        desktop.press_key(Key::Enter);
+        assert!(desktop.is_locked());
+        assert!(desktop.lock_error);
+        assert!(desktop.lock_input.is_empty());
+        desktop.type_text("rusty");
+        desktop.press_key(Key::Enter);
+        assert!(!desktop.is_locked());
+        assert!(!desktop.lock_error);
+        assert!(desktop.lock_input.is_empty());
+        let _ = desktop.frame();
+        // System menu -> Lock Screen locks the desktop again.
+        let mb = menu_bar_layout(
+            desktop.width(),
+            &desktop.fonts,
+            &desktop.active_app_label(),
+            &desktop.clock,
+        );
+        click(&mut desktop, mb.system.center_x(), mb.system.center_y());
+        assert!(desktop.system_menu_open);
+        let (_, items) = system_menu_layout();
+        let (_, lock_rect) = items
+            .iter()
+            .find(|(item, _)| *item == SystemMenuItem::Lock)
+            .unwrap();
+        click(&mut desktop, lock_rect.center_x(), lock_rect.center_y());
+        assert!(desktop.is_locked());
+        assert!(!desktop.system_menu_open);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_move_resize_zoom_and_close() {
+        let (mut desktop, dir) = test_desktop("window");
+        // Desktop Home icon opens Files.
+        let icons = desktop_icon_rects();
+        click(&mut desktop, icons[0].1.center_x(), icons[0].1.center_y());
+        assert_eq!(desktop.window_count(), 1);
+        let rect0 = desktop.windows[0].rect;
+        // Drag the toolbar.
+        let start_x = rect0.x + 150.0;
+        let start_y = rect0.y + 26.0;
+        let _ = desktop.handle_input(DesktopInput::PointerAbs {
+            x: start_x / desktop.width() as f32,
+            y: start_y / desktop.height() as f32,
+        });
+        let _ = desktop.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        let _ = desktop.handle_input(DesktopInput::PointerRel { dx: 40.0, dy: 30.0 });
+        let _ = desktop.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+        });
+        let rect1 = desktop.windows[0].rect;
+        assert!(
+            (rect1.x - (rect0.x + 40.0)).abs() < 0.01,
+            "rect0={rect0:?} rect1={rect1:?}"
+        );
+        assert!(
+            (rect1.y - (rect0.y + 30.0)).abs() < 0.01,
+            "rect0={rect0:?} rect1={rect1:?}"
+        );
+
+        // Resize from bottom-right grip.
+        let grip = resize_grip_rect(rect1);
+        let _ = desktop.handle_input(DesktopInput::PointerAbs {
+            x: grip.right() / desktop.width() as f32,
+            y: grip.bottom() / desktop.height() as f32,
+        });
+        let _ = desktop.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        let _ = desktop.handle_input(DesktopInput::PointerRel {
+            dx: -30.0,
+            dy: -20.0,
+        });
+        let _ = desktop.handle_input(DesktopInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+        });
+        let rect2 = desktop.windows[0].rect;
+        assert!(rect2.w < rect1.w && rect2.h < rect1.h);
+
+        // Zoom control fills the workspace; click again restores.
+        let zoom_xy = window_control_centers(rect2)[2];
+        click(&mut desktop, zoom_xy.1, zoom_xy.2);
+        let zoomed = desktop.windows[0].rect;
+        assert!(zoomed.w > rect2.w + 50.0);
+        let zoom_xy2 = window_control_centers(zoomed)[2];
+        click(&mut desktop, zoom_xy2.1, zoom_xy2.2);
+        let restored = desktop.windows[0].rect;
+        assert!(
+            (restored.w - rect2.w).abs() < 0.01,
+            "restored={restored:?} rect2={rect2:?} zoomed={zoomed:?}"
+        );
+
+        // Close control removes the window.
+        let close_xy = window_control_centers(restored)[0];
+        click(&mut desktop, close_xy.1, close_xy.2);
+        assert_eq!(desktop.window_count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripted_self_test_opens_apps_and_verifies_files() {
+        let (mut desktop, dir) = test_desktop("selftest");
+        let (action, ok) = desktop.run_self_test();
+        assert_eq!(action, DesktopAction::PowerOff);
+        assert!(ok);
+        assert!(desktop.window_count() >= 6);
+        assert_eq!(desktop.settings().theme, ThemePreset::DarkGlass);
+        assert_eq!(desktop.settings().wallpaper, WallpaperStyle::Tide);
+        assert_eq!(
+            fs::read_to_string(dir.join("Documents/Untitled.txt")).unwrap(),
+            "RustyOS desktop self test"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_lifecycle_stress_keeps_state_consistent() {
+        let (mut desktop, dir) = test_desktop("stress");
+        for round in 0..8 {
+            for kind in AppKind::ALL {
+                desktop.open_app(kind);
+            }
+            assert_eq!(desktop.window_count(), AppKind::ALL.len(), "round {round}");
+            let _ = desktop.frame();
+
+            // Minimize the top window, then restore it through open_app.
+            let top = desktop.windows.last().unwrap();
+            let top_kind = top.kind;
+            let controls = window_control_centers(top.rect);
+            click(&mut desktop, controls[1].1, controls[1].2);
+            assert!(desktop.windows.last().unwrap().minimized, "round {round}");
+            desktop.open_app(top_kind);
+            assert!(!desktop.windows.last().unwrap().minimized, "round {round}");
+
+            // Close every window through its close control.
+            while desktop.window_count() > 0 {
+                let rect = desktop.windows.last().unwrap().rect;
+                let close = window_control_centers(rect)[0];
+                click(&mut desktop, close.1, close.2);
+            }
+            assert_eq!(desktop.window_count(), 0, "round {round}");
+            assert!(desktop.focused.is_none(), "round {round}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn many_files_in_home_are_listed_and_scrollable() {
+        let (mut desktop, dir) = test_desktop("many-files");
+        for index in 0..150 {
+            fs::write(dir.join(format!("file-{index:03}.txt")), b"x").unwrap();
+        }
+        desktop.open_app(AppKind::Files);
+        {
+            let window = desktop
+                .windows
+                .iter_mut()
+                .find(|window| matches!(window.state, AppState::Files(_)))
+                .expect("Files window");
+            let AppState::Files(files) = &mut window.state else {
+                unreachable!();
+            };
+            assert!(files.entries.len() >= 150);
+            assert_eq!(files.status, format!("{} items", files.entries.len()));
+            assert!(files
+                .entries
+                .iter()
+                .any(|entry| entry.name == "file-000.txt"));
+            assert!(files
+                .entries
+                .iter()
+                .any(|entry| entry.name == "file-149.txt"));
+            // A refresh clamps a stale scroll offset to the last item.
+            files.scroll = usize::MAX;
+            files.refresh();
+            assert_eq!(files.scroll, files.entries.len() - 1);
+        }
+        let _ = desktop.frame();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_pages_change_live_values_and_persist() {
+        let (mut desktop, dir) = test_desktop("settings-pages");
+        desktop.set_clock_time(13 * 3600 + 5 * 60);
+        assert_eq!(desktop.clock(), "Thu 1 Jan  1:05 PM");
+        desktop.open_app(AppKind::Settings);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Settings).unwrap());
+
+        // Desktop page: hide desktop icons and the Dock, and show hidden files.
+        let tabs = settings_layout(content).tabs;
+        click(&mut desktop, tabs[1].center_x(), tabs[1].center_y());
+        let sl = settings_layout(content);
+        click(
+            &mut desktop,
+            sl.show_icons_toggle.center_x(),
+            sl.show_icons_toggle.center_y(),
+        );
+        click(
+            &mut desktop,
+            sl.show_dock_toggle.center_x(),
+            sl.show_dock_toggle.center_y(),
+        );
+        click(
+            &mut desktop,
+            sl.show_hidden_toggle.center_x(),
+            sl.show_hidden_toggle.center_y(),
+        );
+        assert!(!desktop.settings().show_desktop_icons);
+        assert!(!desktop.settings().show_dock);
+        assert!(desktop.settings().show_hidden_files);
+        // Hidden desktop icons and Dock do not respond to clicks.
+        let open_windows = desktop.window_count();
+        let icons = desktop_icon_rects();
+        click(&mut desktop, icons[0].1.center_x(), icons[0].1.center_y());
+        let dock = dock_layout(desktop.width(), desktop.height());
+        let (dock_x, dock_y) = dock_icon_center(&dock, AppKind::Terminal.dock_index());
+        click(&mut desktop, dock_x, dock_y);
+        assert_eq!(desktop.window_count(), open_windows);
+        // Rendering with icons and Dock hidden still composes a frame.
+        let _ = desktop.frame();
+
+        // Display page: low brightness and Night Light.
+        click(&mut desktop, tabs[2].center_x(), tabs[2].center_y());
+        click(
+            &mut desktop,
+            sl.brightness_buttons[0].center_x(),
+            sl.brightness_buttons[0].center_y(),
+        );
+        click(
+            &mut desktop,
+            sl.night_light_toggle.center_x(),
+            sl.night_light_toggle.center_y(),
+        );
+        assert_eq!(desktop.settings().brightness, Brightness::Low);
+        assert!(desktop.settings().night_light);
+
+        // Accessibility page: Reduce Motion, Increase Contrast, Larger Pointer.
+        click(&mut desktop, tabs[3].center_x(), tabs[3].center_y());
+        click(
+            &mut desktop,
+            sl.reduce_motion_toggle.center_x(),
+            sl.reduce_motion_toggle.center_y(),
+        );
+        click(
+            &mut desktop,
+            sl.high_contrast_toggle.center_x(),
+            sl.high_contrast_toggle.center_y(),
+        );
+        click(
+            &mut desktop,
+            sl.large_pointer_toggle.center_x(),
+            sl.large_pointer_toggle.center_y(),
+        );
+        assert!(desktop.settings().reduce_motion);
+        assert!(desktop.settings().high_contrast);
+        assert!(desktop.settings().large_pointer);
+        assert!(desktop.theme.reduce_motion);
+        assert!(desktop.theme.reduce_transparency);
+
+        // Date & Time page: 24-hour clock without a date.
+        click(&mut desktop, tabs[4].center_x(), tabs[4].center_y());
+        click(
+            &mut desktop,
+            sl.clock_24h_toggle.center_x(),
+            sl.clock_24h_toggle.center_y(),
+        );
+        click(
+            &mut desktop,
+            sl.clock_show_date_toggle.center_x(),
+            sl.clock_show_date_toggle.center_y(),
+        );
+        assert!(desktop.settings().clock_24h);
+        assert!(!desktop.settings().clock_show_date);
+        assert_eq!(desktop.clock(), "13:05");
+        let _ = desktop.frame();
+
+        let saved = fs::read_to_string(dir.join(".config/rustyos/settings.toml")).unwrap();
+        assert!(saved.contains("show_desktop_icons = false"));
+        assert!(saved.contains("show_dock = false"));
+        assert!(saved.contains("show_hidden_files = true"));
+        assert!(saved.contains("brightness = \"low\""));
+        assert!(saved.contains("night_light = true"));
+        assert!(saved.contains("reduce_motion = true"));
+        assert!(saved.contains("high_contrast = true"));
+        assert!(saved.contains("large_pointer = true"));
+        assert!(saved.contains("clock_24h = true"));
+        assert!(saved.contains("clock_show_date = false"));
+        assert_eq!(SessionSettings::from_toml(&saved), *desktop.settings());
+
+        // System page: Reset All Settings restores every default and the clock.
+        click(&mut desktop, tabs[5].center_x(), tabs[5].center_y());
+        let sl = settings_layout(content);
+        click(
+            &mut desktop,
+            sl.reset_all_button.center_x(),
+            sl.reset_all_button.center_y(),
+        );
+        assert_eq!(*desktop.settings(), SessionSettings::default());
+        assert_eq!(desktop.clock(), "Thu 1 Jan  1:05 PM");
+        let reset = fs::read_to_string(dir.join(".config/rustyos/settings.toml")).unwrap();
+        assert!(reset.contains("show_dock = true"));
+        assert!(reset.contains("clock_24h = false"));
+
+        // Reset Appearance keeps non-appearance options.
+        desktop.change_settings(SettingsChange::ShowDock(false));
+        desktop.change_settings(SettingsChange::NightLight(true));
+        desktop.change_settings(SettingsChange::Theme(ThemePreset::LightGlass));
+        desktop.reset_appearance();
+        assert_eq!(desktop.settings().theme, ThemePreset::DarkGlass);
+        assert!(!desktop.settings().show_dock);
+        assert!(desktop.settings().night_light);
+        let kept = fs::read_to_string(dir.join(".config/rustyos/settings.toml")).unwrap();
+        assert!(kept.contains("show_dock = false"));
+        assert!(kept.contains("night_light = true"));
+        assert!(kept.contains("theme = \"dark-glass\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_files_are_filtered_until_the_setting_is_on() {
+        let (mut desktop, dir) = test_desktop("hidden-files");
+        fs::write(dir.join(".secret"), b"x").unwrap();
+        desktop.open_app(AppKind::Files);
+        let window = desktop
+            .windows
+            .iter()
+            .find(|window| matches!(window.state, AppState::Files(_)))
+            .expect("Files window");
+        let AppState::Files(files) = &window.state else {
+            unreachable!();
+        };
+        assert!(files.entries.iter().any(|entry| entry.name == ".secret"));
+        assert!(!files
+            .visible_entry_indices(false)
+            .iter()
+            .any(|index| files.entries[*index].name == ".secret"));
+        assert!(files
+            .visible_entry_indices(true)
+            .iter()
+            .any(|index| files.entries[*index].name == ".secret"));
+        desktop.change_settings(SettingsChange::ShowHiddenFiles(true));
+        let _ = desktop.frame();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_all_pages_render_at_minimum_window_size() {
+        let dir =
+            std::env::temp_dir().join(format!("rustyos-shell-{}-min-size", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Documents")).unwrap();
+        fs::create_dir_all(dir.join(".config/rustyos")).unwrap();
+        let mut desktop = Desktop::new(800, 638, dir.clone(), "12:00".to_string(), false);
+        desktop.open_app(AppKind::Settings);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Settings).unwrap());
+        let sl = settings_layout(content);
+        // At the minimum height the footer card is only 40 px high.
+        assert!((sl.about_card.h - 40.0).abs() < 0.01);
+        for tab in sl.tabs {
+            click(&mut desktop, tab.center_x(), tab.center_y());
+            let canvas = desktop.frame();
+            assert!(canvas.is_visually_nonempty());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_overlays_and_focusing_existing_apps_marks_full_frame() {
+        fn assert_matches_full(desktop: &mut Desktop, label: &str) {
+            assert_eq!(
+                desktop.last_damage(),
+                (0, 0, 1280, 800),
+                "{label}: expected full-frame damage"
+            );
+            let incremental = desktop.scene.data().to_vec();
+            desktop.base_dirty = true;
+            desktop.dirty = true;
+            let (_, damage) = desktop.frame_with_damage();
+            assert_eq!(damage, (0, 0, 1280, 800));
+            assert_eq!(
+                desktop.scene.data(),
+                incremental.as_slice(),
+                "{label}: incremental frame matched full recompose"
+            );
+        }
+
+        let (mut desktop, dir) = test_desktop("stale-overlays");
+        let mb = menu_bar_layout(
+            desktop.width(),
+            &desktop.fonts,
+            &desktop.active_app_label(),
+            &desktop.clock,
+        );
+
+        // Closing the Control Center by clicking the already-selected theme
+        // changes no settings, so the close itself must mark the frame dirty.
+        click(&mut desktop, mb.control.center_x(), mb.control.center_y());
+        assert!(desktop.control_center_open);
+        let _ = desktop.frame();
+        let cl = control_center_layout(desktop.width());
+        let selected = ThemePreset::ALL
+            .iter()
+            .position(|preset| *preset == desktop.settings.theme)
+            .unwrap();
+        click(
+            &mut desktop,
+            cl.theme_buttons[selected].center_x(),
+            cl.theme_buttons[selected].center_y(),
+        );
+        assert!(!desktop.control_center_open);
+        let (_, damage) = desktop.frame_with_damage();
+        assert_matches_full(&mut desktop, "control-center selected theme");
+        assert_eq!(damage, (0, 0, 1280, 800));
+
+        // Opening Gallery from the Control Center while Gallery is already
+        // focused closes the overlay and keeps the window focused.
+        desktop.open_app(AppKind::Gallery);
+        let _ = desktop.frame();
+        click(&mut desktop, mb.control.center_x(), mb.control.center_y());
+        assert!(desktop.control_center_open);
+        let _ = desktop.frame();
+        click(
+            &mut desktop,
+            cl.gallery_button.center_x(),
+            cl.gallery_button.center_y(),
+        );
+        assert!(!desktop.control_center_open);
+        let _ = desktop.frame_with_damage();
+        assert_matches_full(&mut desktop, "control-center existing Gallery");
+
+        // Clicking the Documents desktop icon redirects an already-focused
+        // Files window and must redraw its list.
+        desktop.open_app(AppKind::Files);
+        let _ = desktop.frame();
+        let documents = desktop_icon_rects()
+            .iter()
+            .find(|(action, _)| *action == DesktopIconAction::Documents)
+            .unwrap()
+            .1;
+        click(&mut desktop, documents.center_x(), documents.center_y());
+        let _ = desktop.frame_with_damage();
+        assert_matches_full(&mut desktop, "existing Files redirected");
+        let files = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Files(files) => Some(files),
+                _ => None,
+            })
+            .expect("Files window");
+        assert_eq!(files.cwd, dir.join("Documents"));
+
+        // Opening a note reuses the focused Notes window and updates its
+        // content and title.
+        desktop.open_app(AppKind::Notes);
+        let _ = desktop.frame();
+        let note_path = dir.join("Documents/opened.txt");
+        fs::write(&note_path, "opened note").unwrap();
+        desktop.open_file_notes_window(note_path, "opened note".to_string());
+        let _ = desktop.frame_with_damage();
+        assert_matches_full(&mut desktop, "existing Notes opened file");
+        assert!(desktop.windows.iter().any(|window| {
+            window.kind == AppKind::Notes && window.title.contains("opened.txt")
+        }));
+
+        // Pressing Enter in the launcher for the already-focused app closes
+        // the launcher and redraws the base scene.
+        click(&mut desktop, mb.search.center_x(), mb.search.center_y());
+        assert!(desktop.launcher_open);
+        let _ = desktop.frame();
+        desktop.type_text("Notes");
+        desktop.press_key(Key::Enter);
+        assert!(!desktop.launcher_open);
+        let _ = desktop.frame_with_damage();
+        assert_matches_full(&mut desktop, "launcher Enter existing Notes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reloading_restored_settings_updates_clock_format() {
+        let (mut desktop, dir) = test_desktop("restore-clock");
+        desktop.set_clock_time(13 * 3600 + 5 * 60);
+        assert_eq!(desktop.clock(), "Thu 1 Jan  1:05 PM");
+        let restored = SessionSettings {
+            clock_24h: true,
+            clock_show_date: false,
+            ..SessionSettings::default()
+        };
+        restored.save(&desktop.settings_path).unwrap();
+        desktop.reload_settings_from_disk();
+        assert_eq!(desktop.clock(), "13:05");
+        assert!(desktop.settings().clock_24h);
+        assert!(!desktop.settings().clock_show_date);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

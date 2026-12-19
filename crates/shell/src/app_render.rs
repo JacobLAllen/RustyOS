@@ -1,0 +1,1423 @@
+//! Rendering for each built-in app inside a window layer.
+
+use design_tokens::theme::Accent;
+use design_tokens::{Color, Theme};
+use glass_render::icons::{draw_glyph, Glyph};
+use glass_render::{Canvas, FontWeight, Fonts, RectF};
+
+use crate::apps::{AppState, FilesState, NotesState, SettingsState};
+use crate::layout::{
+    calc_layout, files_layout, gallery_layout, notes_layout, settings_layout, terminal_rect,
+    CALC_KEYS,
+};
+use crate::settings::{
+    accent_id, Brightness, SessionSettings, SettingsPage, ThemePreset, WallpaperStyle,
+};
+use crate::ui::{
+    draw_button, draw_card, draw_toggle, draw_wallpaper_thumb, format_size, truncate_tail_to_width,
+    truncate_to_width,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_app(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &AppState,
+    settings: &SessionSettings,
+    theme: &Theme,
+    fonts: &Fonts,
+    viewport_w: u32,
+    viewport_h: u32,
+) {
+    match state {
+        AppState::Files(files) => render_files(
+            canvas,
+            inner,
+            files,
+            settings.show_hidden_files,
+            theme,
+            fonts,
+        ),
+        AppState::Terminal(terminal) => render_terminal(canvas, inner, terminal, theme, fonts),
+        AppState::Notes(notes) => render_notes(canvas, inner, notes, theme, fonts),
+        AppState::Calculator(calc) => render_calculator(canvas, inner, calc, theme, fonts),
+        AppState::Settings(state) => render_settings(
+            canvas, inner, state, settings, theme, fonts, viewport_w, viewport_h,
+        ),
+        AppState::Gallery => render_gallery(canvas, inner, settings, theme, fonts),
+    }
+}
+
+fn render_files(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &FilesState,
+    show_hidden: bool,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    let il = files_layout(inner);
+    let cy = inner.y + 21.0;
+    // Toolbar buttons.
+    let button_fill = p.fill_subtle.mix(p.fill, 0.45);
+    for rect in [il.home, il.documents, il.root, il.new_folder] {
+        canvas.fill_round_rect_gradient(
+            rect,
+            7.0,
+            button_fill.lighten(0.03),
+            button_fill.darken(0.02),
+        );
+        canvas.stroke_round_rect(rect.inset(0.5), 6.5, 1.0, p.separator);
+    }
+    canvas.fill_round_rect_gradient(
+        il.up,
+        7.0,
+        button_fill.lighten(0.03),
+        button_fill.darken(0.02),
+    );
+    canvas.stroke_round_rect(il.up.inset(0.5), 6.5, 1.0, p.separator);
+    draw_glyph(
+        canvas,
+        Glyph::ArrowUp,
+        il.up.center_x(),
+        il.up.center_y(),
+        15.0,
+        p.text_primary,
+    );
+
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::Medium,
+        "Home",
+        il.home.center_x(),
+        il.home.center_y(),
+        11.5,
+        p.text_primary,
+    );
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::Medium,
+        "Documents",
+        il.documents.center_x(),
+        il.documents.center_y(),
+        11.5,
+        p.text_primary,
+    );
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::Medium,
+        "Root",
+        il.root.center_x(),
+        il.root.center_y(),
+        11.5,
+        p.text_primary,
+    );
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::Medium,
+        "New Folder",
+        il.new_folder.center_x(),
+        il.new_folder.center_y(),
+        11.5,
+        p.text_primary,
+    );
+
+    let path_text = state.cwd.to_string_lossy().to_string();
+    let path_shown = truncate_to_width(fonts, FontWeight::Medium, &path_text, 12.0, il.path.w);
+    fonts.draw_middle(
+        canvas,
+        FontWeight::Medium,
+        &path_shown,
+        il.path.x,
+        cy,
+        12.0,
+        p.text_secondary,
+    );
+
+    canvas.fill_rect(
+        RectF::new(inner.x, inner.y + 42.0, inner.w, 1.0),
+        p.separator,
+    );
+
+    let visible = state.visible_entry_indices(show_hidden);
+    if visible.is_empty() {
+        fonts.draw_middle(
+            canvas,
+            FontWeight::Regular,
+            "This folder is empty.",
+            il.list.x + 14.0,
+            il.list.y + 28.0,
+            12.5,
+            p.text_tertiary,
+        );
+    }
+    let hidden_count = state.entries.len().saturating_sub(visible.len());
+    let status_text = if hidden_count > 0 {
+        format!("{} items ({} hidden)", visible.len(), hidden_count)
+    } else {
+        state.status.clone()
+    };
+    let capacity = il.row_capacity();
+    for (index, entry_index) in visible.iter().skip(state.scroll).take(capacity).enumerate() {
+        let entry = &state.entries[*entry_index];
+        let row_y = il.list.y + index as f32 * il.row_height;
+        let row_cy = row_y + il.row_height * 0.5;
+        let icon_color = if entry.is_dir {
+            p.accent.lighten(0.25)
+        } else {
+            p.text_tertiary
+        };
+        let glyph = if entry.is_dir {
+            Glyph::Folder
+        } else {
+            Glyph::Document
+        };
+        draw_glyph(canvas, glyph, il.list.x + 18.0, row_cy, 16.0, icon_color);
+        let name_max = (il.list.w - 150.0).max(40.0);
+        let name = truncate_to_width(fonts, FontWeight::Regular, &entry.name, 12.5, name_max);
+        fonts.draw_middle(
+            canvas,
+            FontWeight::Regular,
+            &name,
+            il.list.x + 38.0,
+            row_cy,
+            12.5,
+            p.text_primary,
+        );
+        let detail = if entry.is_dir {
+            "Folder".to_string()
+        } else {
+            format_size(entry.size)
+        };
+        fonts.draw_right(
+            canvas,
+            FontWeight::Regular,
+            &detail,
+            il.list.right() - 10.0,
+            row_cy + 4.0,
+            11.0,
+            p.text_tertiary,
+        );
+        canvas.fill_rect(
+            RectF::new(
+                il.list.x + 8.0,
+                row_y + il.row_height - 1.0,
+                il.list.w - 16.0,
+                1.0,
+            ),
+            p.separator.with_alpha(14),
+        );
+    }
+    if visible.len() > state.scroll + capacity {
+        let more = format!("+{} more", visible.len() - state.scroll - capacity);
+        fonts.draw_right(
+            canvas,
+            FontWeight::Regular,
+            &more,
+            il.list.right() - 10.0,
+            il.list.bottom() - 7.0,
+            10.5,
+            p.text_tertiary,
+        );
+    }
+
+    fonts.draw_middle(
+        canvas,
+        FontWeight::Regular,
+        &status_text,
+        inner.x + 16.0,
+        inner.bottom() - 14.0,
+        11.0,
+        p.text_tertiary,
+    );
+    fonts.draw_right(
+        canvas,
+        FontWeight::Regular,
+        "Click a text file to open it in Notes",
+        inner.right() - 16.0,
+        inner.bottom() - 10.0,
+        11.0,
+        p.text_tertiary,
+    );
+}
+
+fn render_terminal(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &crate::apps::TerminalState,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let card = terminal_rect(inner);
+    let opaque = theme.uses_opaque_surfaces();
+    let bg = Color::hex(0x070B13).with_alpha(if opaque { 255 } else { 242 });
+    canvas.shadow_round_rect(
+        card,
+        12.0,
+        design_tokens::Shadow {
+            color: Color::BLACK.with_alpha(70),
+            offset_y: 3.0,
+            sigma: 8.0,
+        },
+        1.0,
+    );
+    canvas.fill_round_rect_gradient(card, 12.0, bg.lighten(0.03), bg.darken(0.02));
+    canvas.stroke_round_rect(card.inset(0.5), 11.5, 1.0, Color::WHITE.with_alpha(22));
+
+    let line_h = 18.0;
+    let px = 12.5;
+    let pad = 14.0;
+    let content = RectF::new(
+        card.x + pad,
+        card.y + pad,
+        card.w - pad * 2.0,
+        card.h - pad * 2.0,
+    );
+    let max_width = content.w;
+    let prompt = state.prompt();
+    let visible = ((content.h / line_h).floor() as usize).max(1);
+    let mut display_lines: Vec<(String, Color)> = Vec::new();
+    for (index, line) in state.lines.iter().enumerate() {
+        let color = if index < 3 {
+            Color::hex(0x9FB2C8)
+        } else if line.starts_with("rusty@rustyos") {
+            Color::hex(0x8ED8FF)
+        } else if line.contains("not found")
+            || line.contains("No such")
+            || line.starts_with("terminal error")
+            || line.starts_with("cd:")
+        {
+            Color::hex(0xFF9A93)
+        } else {
+            Color::hex(0xEEF4FB)
+        };
+        display_lines.push((
+            truncate_to_width(fonts, FontWeight::Regular, line, px, max_width),
+            color,
+        ));
+    }
+    let input_avail = (max_width - fonts.width(FontWeight::Regular, &prompt, px)).max(20.0);
+    let shown_input = truncate_tail_to_width(
+        fonts,
+        FontWeight::Regular,
+        &state.input,
+        px,
+        input_avail - 10.0,
+    );
+    display_lines.push((format!("{prompt}{shown_input}"), Color::hex(0xF7FAFF)));
+
+    let start = display_lines.len().saturating_sub(visible);
+    for (row, (text, color)) in display_lines[start..].iter().enumerate() {
+        let baseline = content.y + 13.0 + row as f32 * line_h;
+        if text.starts_with(&prompt) {
+            let prompt_w = fonts.draw(
+                canvas,
+                FontWeight::Medium,
+                &prompt,
+                content.x,
+                baseline,
+                px,
+                Color::hex(0x7DD3FC),
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                text.strip_prefix(&prompt).unwrap_or(""),
+                content.x + prompt_w,
+                baseline,
+                px,
+                *color,
+            );
+        } else {
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                text,
+                content.x,
+                baseline,
+                px,
+                *color,
+            );
+        }
+    }
+    // Steady block caret at the end of the input line.
+    if let Some(last) = display_lines.last() {
+        if display_lines.len() > start {
+            let row = display_lines.len() - 1 - start;
+            let baseline = content.y + 13.0 + row as f32 * line_h;
+            let text = &last.0;
+            let text_w = fonts.width(FontWeight::Regular, text, px);
+            canvas.fill_round_rect(
+                RectF::new(content.x + text_w + 1.5, baseline - 11.5, 7.0, 14.0),
+                1.5,
+                Color::hex(0x7DD3FC).with_alpha(190),
+            );
+        }
+    }
+}
+
+struct WrappedLine {
+    start: usize,
+    end: usize,
+}
+
+fn wrap_chars(chars: &[char], fonts: &Fonts, px: f32, max_width: f32) -> Vec<WrappedLine> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut width = 0.0f32;
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == '\n' {
+            lines.push(WrappedLine { start, end: index });
+            start = index + 1;
+            width = 0.0;
+            continue;
+        }
+        let mut buf = [0u8; 4];
+        let text: &str = ch.encode_utf8(&mut buf);
+        let ch_w = fonts.width(FontWeight::Regular, text, px);
+        if width + ch_w > max_width && index > start {
+            lines.push(WrappedLine { start, end: index });
+            start = index;
+            width = 0.0;
+        }
+        width += ch_w;
+    }
+    lines.push(WrappedLine {
+        start,
+        end: chars.len(),
+    });
+    lines
+}
+
+fn render_notes(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &NotesState,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    let nl = notes_layout(inner);
+    let header_cy = inner.y + 21.0;
+    let label = format!("File: {}", state.file_label());
+    let label_max = (nl.save.x - 12.0 - (inner.x + 16.0) - 90.0).max(40.0);
+    let label = truncate_to_width(fonts, FontWeight::Medium, &label, 12.0, label_max);
+    fonts.draw_middle(
+        canvas,
+        FontWeight::Medium,
+        &label,
+        inner.x + 16.0,
+        header_cy,
+        12.0,
+        p.text_primary,
+    );
+    fonts.draw_right(
+        canvas,
+        FontWeight::Regular,
+        &state.status,
+        nl.save.x - 10.0,
+        header_cy + 4.0,
+        11.0,
+        p.text_tertiary,
+    );
+    draw_button(canvas, nl.save, "Save", true, theme, fonts, 12.0);
+    canvas.fill_rect(
+        RectF::new(inner.x, inner.y + 42.0, inner.w, 1.0),
+        p.separator,
+    );
+
+    let area = nl.text_area;
+    draw_card(canvas, area, 10.0, theme);
+    let pad = 14.0;
+    let text_x = area.x + pad;
+    let text_top = area.y + pad;
+    let max_width = (area.w - pad * 2.0).max(40.0);
+    let line_h = 20.0;
+    let px = 13.0;
+    let lines = wrap_chars(&state.chars, fonts, px, max_width);
+    let visible = (((area.h - pad * 2.0) / line_h).floor() as usize).max(1);
+    let cursor = state.cursor.min(state.chars.len());
+    let caret_line = lines
+        .iter()
+        .position(|line| cursor >= line.start && cursor <= line.end)
+        .unwrap_or(lines.len().saturating_sub(1));
+    let first = if caret_line >= visible {
+        caret_line + 1 - visible
+    } else {
+        0
+    };
+    if state.chars.is_empty() {
+        fonts.draw_middle(
+            canvas,
+            FontWeight::Regular,
+            "Start typing...",
+            text_x,
+            text_top + 10.0,
+            13.0,
+            p.text_tertiary,
+        );
+    }
+    for (row, line) in lines.iter().skip(first).take(visible).enumerate() {
+        let baseline = text_top + 14.0 + row as f32 * line_h;
+        let text: String = state.chars[line.start..line.end].iter().collect();
+        fonts.draw(
+            canvas,
+            FontWeight::Regular,
+            &text,
+            text_x,
+            baseline,
+            px,
+            p.text_primary,
+        );
+    }
+    if let Some(line) = lines.get(caret_line) {
+        if caret_line >= first && caret_line < first + visible {
+            let row = caret_line - first;
+            let line_top = text_top + row as f32 * line_h;
+            let before: String = state.chars[line.start..cursor.min(line.end)]
+                .iter()
+                .collect();
+            let x = text_x + fonts.width(FontWeight::Regular, &before, px);
+            canvas.fill_rect(
+                RectF::new(x, line_top + 1.0, 1.6, line_h - 2.0),
+                p.accent.lighten(0.2),
+            );
+        }
+    }
+}
+
+fn render_calculator(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &crate::apps::CalculatorState,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    let cl = calc_layout(inner);
+    let opaque = theme.uses_opaque_surfaces();
+    let display_fill = p.window_bg.with_alpha(if opaque { 255 } else { 170 });
+    canvas.fill_round_rect_gradient(
+        cl.display,
+        12.0,
+        display_fill.lighten(0.03),
+        display_fill.darken(0.03),
+    );
+    canvas.stroke_round_rect(cl.display.inset(0.5), 11.5, 1.0, p.separator);
+    let value = state.display();
+    let font_size = if value.chars().count() > 12 {
+        20.0
+    } else if value.chars().count() > 9 {
+        25.0
+    } else {
+        32.0
+    };
+    let shown = truncate_to_width(
+        fonts,
+        FontWeight::Medium,
+        &value,
+        font_size,
+        cl.display.w - 28.0,
+    );
+    fonts.draw_right(
+        canvas,
+        FontWeight::Medium,
+        &shown,
+        cl.display.right() - 14.0,
+        cl.display.y + 64.0,
+        font_size,
+        if state.error.is_some() {
+            p.danger
+        } else {
+            p.text_primary
+        },
+    );
+    let secondary = state.secondary();
+    if !secondary.is_empty() {
+        let secondary = truncate_to_width(
+            fonts,
+            FontWeight::Regular,
+            &secondary,
+            11.0,
+            cl.display.w - 28.0,
+        );
+        fonts.draw_right(
+            canvas,
+            FontWeight::Regular,
+            &secondary,
+            cl.display.right() - 14.0,
+            cl.display.bottom() - 12.0,
+            11.0,
+            if state.error.is_some() {
+                p.danger
+            } else {
+                p.text_tertiary
+            },
+        );
+    }
+
+    for (row, row_buttons) in cl.buttons.iter().enumerate() {
+        for (col, rect) in row_buttons.iter().enumerate() {
+            let label = CALC_KEYS[row][col];
+            let radius = 10.0;
+            let (fill, ink, stroke) = if label == "=" {
+                (
+                    p.accent.with_alpha(255),
+                    p.text_on_accent,
+                    p.accent.lighten(0.3).with_alpha(170),
+                )
+            } else if matches!(label, "+" | "-" | "*" | "/" | "%") {
+                (
+                    p.accent_soft.mix(p.fill, 0.35),
+                    p.text_primary,
+                    p.accent_border.with_alpha(90),
+                )
+            } else if matches!(label, "AC" | "DEL" | "+/-") {
+                (
+                    p.fill.mix(p.fill_subtle, 0.3),
+                    if label == "AC" {
+                        p.danger
+                    } else {
+                        p.text_secondary
+                    },
+                    p.separator,
+                )
+            } else {
+                (
+                    p.fill_subtle.mix(p.fill, 0.35),
+                    p.text_primary,
+                    p.separator.with_alpha(40),
+                )
+            };
+            canvas.fill_round_rect_gradient(*rect, radius, fill.lighten(0.035), fill.darken(0.035));
+            canvas.stroke_round_rect(rect.inset(0.5), radius - 0.5, 1.0, stroke);
+            let font_size = if label == "+/-" { 12.5 } else { 15.0 };
+            fonts.draw_center_middle(
+                canvas,
+                FontWeight::Medium,
+                label,
+                rect.center_x(),
+                rect.center_y(),
+                font_size,
+                ink,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_toggle_row(
+    canvas: &mut Canvas,
+    label_x: f32,
+    center_y: f32,
+    label: &str,
+    toggle: RectF,
+    on: bool,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    fonts.draw_middle(
+        canvas,
+        FontWeight::Regular,
+        label,
+        label_x,
+        center_y,
+        12.5,
+        theme.palette.text_primary,
+    );
+    draw_toggle(canvas, toggle, on, theme);
+}
+
+fn draw_settings_footer(
+    canvas: &mut Canvas,
+    rect: RectF,
+    title: &str,
+    lines: &[&str],
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    if rect.h < 40.0 {
+        return;
+    }
+    let p = &theme.palette;
+    draw_card(canvas, rect, 14.0, theme);
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        title,
+        rect.x + 18.0,
+        rect.y + 26.0,
+        13.0,
+        p.text_primary,
+    );
+    for (index, line) in lines.iter().enumerate() {
+        let baseline = rect.y + 50.0 + index as f32 * 19.0;
+        if baseline < rect.bottom() - 4.0 {
+            let shown = truncate_to_width(fonts, FontWeight::Regular, line, 11.5, rect.w - 36.0);
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                &shown,
+                rect.x + 18.0,
+                baseline,
+                11.5,
+                if index == 0 {
+                    p.text_secondary
+                } else {
+                    p.text_tertiary
+                },
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settings(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &SettingsState,
+    settings: &SessionSettings,
+    theme: &Theme,
+    fonts: &Fonts,
+    viewport_w: u32,
+    viewport_h: u32,
+) {
+    let p = &theme.palette;
+    let sl = settings_layout(inner);
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        "System Settings",
+        inner.x + 22.0,
+        inner.y + 30.0,
+        20.0,
+        p.text_primary,
+    );
+    for (index, page) in SettingsPage::ALL.iter().enumerate() {
+        draw_button(
+            canvas,
+            sl.tabs[index],
+            page.label(),
+            state.page == *page,
+            theme,
+            fonts,
+            10.5,
+        );
+    }
+    draw_card(canvas, sl.card, 14.0, theme);
+
+    match state.page {
+        SettingsPage::Appearance => {
+            fonts.draw(
+                canvas,
+                FontWeight::SemiBold,
+                "Appearance",
+                sl.card.x + 18.0,
+                sl.card.y + 27.0,
+                13.5,
+                p.text_primary,
+            );
+            for (index, preset) in ThemePreset::ALL.iter().enumerate() {
+                let active = settings.theme == *preset;
+                draw_button(
+                    canvas,
+                    sl.theme_buttons[index],
+                    preset.label(),
+                    active,
+                    theme,
+                    fonts,
+                    12.0,
+                );
+            }
+            fonts.draw(
+                canvas,
+                FontWeight::Medium,
+                "Accent color",
+                sl.card.x + 18.0,
+                sl.card.y + 108.0,
+                12.0,
+                p.text_secondary,
+            );
+            for (index, accent) in Accent::ALL.iter().enumerate() {
+                let (cx, cy) = sl.accent_centers[index];
+                let color = accent.color(theme.appearance);
+                canvas.fill_circle_gradient(cx, cy, 11.0, color.lighten(0.15), color.darken(0.1));
+                canvas.stroke_circle(cx, cy, 11.0, 1.0, Color::BLACK.with_alpha(40));
+                if settings.accent == *accent {
+                    canvas.stroke_circle(cx, cy, 14.0, 2.0, p.text_primary.with_alpha(230));
+                }
+            }
+            fonts.draw_middle(
+                canvas,
+                FontWeight::Regular,
+                "Reduce Transparency",
+                sl.card.x + 18.0,
+                sl.card.y + 169.0,
+                12.5,
+                p.text_primary,
+            );
+            draw_toggle(
+                canvas,
+                sl.reduce_toggle,
+                settings.reduce_transparency,
+                theme,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Medium,
+                "Wallpaper",
+                sl.card.x + 18.0,
+                sl.card.y + 205.0,
+                12.0,
+                p.text_secondary,
+            );
+            for (index, style) in WallpaperStyle::ALL.iter().enumerate() {
+                let card = sl.wallpaper_cards[index];
+                let active = settings.wallpaper == *style;
+                let preview = RectF::new(card.x + 4.0, card.y + 4.0, card.w - 8.0, card.h - 28.0);
+                draw_wallpaper_thumb(canvas, preview, *style);
+                canvas.stroke_round_rect(
+                    preview.inset(0.5),
+                    (6.0_f32 - 0.5).max(0.0),
+                    1.0,
+                    if active { p.accent } else { p.separator },
+                );
+                if active {
+                    canvas.stroke_round_rect(
+                        preview.inset(-0.5),
+                        (6.0_f32 + 0.5).max(0.0),
+                        2.0,
+                        p.accent.lighten(0.2),
+                    );
+                    canvas.fill_circle(card.right() - 14.0, card.y + 14.0, 7.0, p.accent);
+                    draw_glyph(
+                        canvas,
+                        Glyph::Check,
+                        card.right() - 14.0,
+                        card.y + 14.0,
+                        10.0,
+                        p.text_on_accent,
+                    );
+                }
+                fonts.draw_center_middle(
+                    canvas,
+                    if active {
+                        FontWeight::Medium
+                    } else {
+                        FontWeight::Regular
+                    },
+                    style.label(),
+                    card.center_x(),
+                    card.bottom() - 12.0,
+                    10.5,
+                    if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    },
+                );
+            }
+            if sl.about_card.h >= 40.0 {
+                draw_card(canvas, sl.about_card, 14.0, theme);
+                fonts.draw(
+                    canvas,
+                    FontWeight::SemiBold,
+                    "Appearance & Backup",
+                    sl.about_card.x + 18.0,
+                    sl.about_card.y + 26.0,
+                    13.0,
+                    p.text_primary,
+                );
+                draw_button(
+                    canvas,
+                    sl.restore_button,
+                    "Restore Latest Backup",
+                    false,
+                    theme,
+                    fonts,
+                    11.0,
+                );
+                draw_button(
+                    canvas,
+                    sl.reset_button,
+                    "Reset Appearance",
+                    false,
+                    theme,
+                    fonts,
+                    11.0,
+                );
+                let lines = [
+                    "Reset Appearance restores theme, accent, transparency, and wallpaper.",
+                    "Restore Latest Backup runs rustyos-restore latest, then off-disk latest.",
+                    "Settings file: /home/rusty/.config/rustyos/settings.toml",
+                ];
+                for (index, line) in lines.iter().enumerate() {
+                    let baseline = sl.about_card.y + 58.0 + index as f32 * 19.0;
+                    if baseline >= sl.about_card.bottom() - 4.0 {
+                        continue;
+                    }
+                    let shown = truncate_to_width(
+                        fonts,
+                        FontWeight::Regular,
+                        line,
+                        11.5,
+                        sl.about_card.w - 36.0,
+                    );
+                    fonts.draw(
+                        canvas,
+                        FontWeight::Regular,
+                        &shown,
+                        sl.about_card.x + 18.0,
+                        baseline,
+                        11.5,
+                        if index == 0 {
+                            p.text_secondary
+                        } else {
+                            p.text_tertiary
+                        },
+                    );
+                }
+            }
+        }
+        SettingsPage::Desktop => {
+            fonts.draw(
+                canvas,
+                FontWeight::SemiBold,
+                "Desktop & Files",
+                sl.card.x + 18.0,
+                sl.card.y + 27.0,
+                13.5,
+                p.text_primary,
+            );
+            draw_settings_toggle_row(
+                canvas,
+                sl.card.x + 18.0,
+                sl.card.y + 78.0,
+                "Show Desktop Icons",
+                sl.show_icons_toggle,
+                settings.show_desktop_icons,
+                theme,
+                fonts,
+            );
+            draw_settings_toggle_row(
+                canvas,
+                sl.card.x + 18.0,
+                sl.card.y + 130.0,
+                "Show Dock",
+                sl.show_dock_toggle,
+                settings.show_dock,
+                theme,
+                fonts,
+            );
+            canvas.fill_rect(
+                RectF::new(sl.card.x + 18.0, sl.card.y + 158.0, sl.card.w - 36.0, 1.0),
+                p.separator,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Medium,
+                "File Manager",
+                sl.card.x + 18.0,
+                sl.card.y + 184.0,
+                12.0,
+                p.text_secondary,
+            );
+            draw_settings_toggle_row(
+                canvas,
+                sl.card.x + 18.0,
+                sl.card.y + 210.0,
+                "Show Hidden Files",
+                sl.show_hidden_toggle,
+                settings.show_hidden_files,
+                theme,
+                fonts,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "Hidden names start with a dot, such as .config.",
+                sl.card.x + 18.0,
+                sl.card.y + 252.0,
+                11.5,
+                p.text_secondary,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "The Launcher still opens apps when the Dock is hidden.",
+                sl.card.x + 18.0,
+                sl.card.y + 272.0,
+                11.5,
+                p.text_tertiary,
+            );
+            draw_settings_footer(
+                canvas,
+                sl.about_card,
+                "Desktop Tips",
+                &[
+                    "Desktop icons open Home, Documents, and Trash in Files.",
+                    "Show Hidden Files also applies to the Files list.",
+                    "Settings are saved to /home/rusty/.config/rustyos/settings.toml",
+                ],
+                theme,
+                fonts,
+            );
+        }
+        SettingsPage::Display => {
+            fonts.draw(
+                canvas,
+                FontWeight::SemiBold,
+                "Display",
+                sl.card.x + 18.0,
+                sl.card.y + 27.0,
+                13.5,
+                p.text_primary,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Medium,
+                "Brightness",
+                sl.card.x + 18.0,
+                sl.card.y + 64.0,
+                12.0,
+                p.text_secondary,
+            );
+            for (index, brightness) in Brightness::ALL.iter().enumerate() {
+                draw_button(
+                    canvas,
+                    sl.brightness_buttons[index],
+                    brightness.label(),
+                    settings.brightness == *brightness,
+                    theme,
+                    fonts,
+                    12.0,
+                );
+            }
+            draw_settings_toggle_row(
+                canvas,
+                sl.card.x + 18.0,
+                sl.card.y + 154.0,
+                "Night Light",
+                sl.night_light_toggle,
+                settings.night_light,
+                theme,
+                fonts,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "Night Light adds a warm color filter for evening use.",
+                sl.card.x + 18.0,
+                sl.card.y + 198.0,
+                11.5,
+                p.text_secondary,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "Brightness dims the frame in software before it is presented.",
+                sl.card.x + 18.0,
+                sl.card.y + 218.0,
+                11.5,
+                p.text_tertiary,
+            );
+            draw_settings_footer(
+                canvas,
+                sl.about_card,
+                "Software Display Filters",
+                &[
+                    "Filters cover the desktop and the lock screen without a GPU.",
+                    "High brightness and Night Light off match the original look.",
+                    "Settings are saved to /home/rusty/.config/rustyos/settings.toml",
+                ],
+                theme,
+                fonts,
+            );
+        }
+        SettingsPage::Accessibility => {
+            fonts.draw(
+                canvas,
+                FontWeight::SemiBold,
+                "Accessibility",
+                sl.card.x + 18.0,
+                sl.card.y + 27.0,
+                13.5,
+                p.text_primary,
+            );
+            draw_settings_toggle_row(
+                canvas,
+                sl.card.x + 18.0,
+                sl.card.y + 78.0,
+                "Reduce Motion",
+                sl.reduce_motion_toggle,
+                settings.reduce_motion,
+                theme,
+                fonts,
+            );
+            draw_settings_toggle_row(
+                canvas,
+                sl.card.x + 18.0,
+                sl.card.y + 130.0,
+                "Increase Contrast",
+                sl.high_contrast_toggle,
+                settings.high_contrast,
+                theme,
+                fonts,
+            );
+            draw_settings_toggle_row(
+                canvas,
+                sl.card.x + 18.0,
+                sl.card.y + 182.0,
+                "Larger Pointer",
+                sl.large_pointer_toggle,
+                settings.large_pointer,
+                theme,
+                fonts,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "Reduce Motion stops pointer press scaling.",
+                sl.card.x + 18.0,
+                sl.card.y + 238.0,
+                11.5,
+                p.text_secondary,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "Increase Contrast uses opaque surfaces and stronger text.",
+                sl.card.x + 18.0,
+                sl.card.y + 258.0,
+                11.5,
+                p.text_tertiary,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "Larger Pointer draws a bigger mouse cursor.",
+                sl.card.x + 18.0,
+                sl.card.y + 278.0,
+                11.5,
+                p.text_tertiary,
+            );
+            draw_settings_footer(
+                canvas,
+                sl.about_card,
+                "Accessibility Notes",
+                &[
+                    "Accessibility options apply live to all desktop layers.",
+                    "Classic themes already use opaque surfaces and no blur.",
+                    "Settings are saved to /home/rusty/.config/rustyos/settings.toml",
+                ],
+                theme,
+                fonts,
+            );
+        }
+        SettingsPage::DateTime => {
+            fonts.draw(
+                canvas,
+                FontWeight::SemiBold,
+                "Date & Time",
+                sl.card.x + 18.0,
+                sl.card.y + 27.0,
+                13.5,
+                p.text_primary,
+            );
+            draw_settings_toggle_row(
+                canvas,
+                sl.card.x + 18.0,
+                sl.card.y + 78.0,
+                "Use 24-Hour Clock",
+                sl.clock_24h_toggle,
+                settings.clock_24h,
+                theme,
+                fonts,
+            );
+            draw_settings_toggle_row(
+                canvas,
+                sl.card.x + 18.0,
+                sl.card.y + 130.0,
+                "Show Date in Menu Bar",
+                sl.clock_show_date_toggle,
+                settings.clock_show_date,
+                theme,
+                fonts,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "The menu bar uses UTC system time.",
+                sl.card.x + 18.0,
+                sl.card.y + 188.0,
+                11.5,
+                p.text_secondary,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "24-hour example: 13:05. 12-hour example: 1:05 PM.",
+                sl.card.x + 18.0,
+                sl.card.y + 208.0,
+                11.5,
+                p.text_tertiary,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Regular,
+                "Date example: Thu 1 Jan. Clock changes apply immediately.",
+                sl.card.x + 18.0,
+                sl.card.y + 228.0,
+                11.5,
+                p.text_tertiary,
+            );
+            draw_settings_footer(
+                canvas,
+                sl.about_card,
+                "Clock Formatting",
+                &[
+                    "The clock wakes at each minute boundary in the session loop.",
+                    "The date and 24-hour options change only the menu bar label.",
+                    "Settings are saved to /home/rusty/.config/rustyos/settings.toml",
+                ],
+                theme,
+                fonts,
+            );
+        }
+        SettingsPage::System => {
+            fonts.draw(
+                canvas,
+                FontWeight::SemiBold,
+                "System & About",
+                sl.card.x + 18.0,
+                sl.card.y + 27.0,
+                13.5,
+                p.text_primary,
+            );
+            let display_line =
+                format!("Display: {viewport_w} x {viewport_h} - Software CPU renderer");
+            let info_lines: [(&str, f32, Color); 3] = [
+                (
+                    "RustyOS 0.2 - Interactive Desktop Preview",
+                    12.0,
+                    p.text_primary,
+                ),
+                (
+                    "Linux 7.3.9-0-virt kernel - Rust PID 1 - static musl",
+                    11.5,
+                    p.text_secondary,
+                ),
+                (display_line.as_str(), 11.5, p.text_tertiary),
+            ];
+            for (index, (text, size, color)) in info_lines.iter().enumerate() {
+                let shown =
+                    truncate_to_width(fonts, FontWeight::Regular, text, *size, sl.card.w - 36.0);
+                fonts.draw(
+                    canvas,
+                    FontWeight::Regular,
+                    &shown,
+                    sl.card.x + 18.0,
+                    sl.card.y + 54.0 + index as f32 * 19.0,
+                    *size,
+                    *color,
+                );
+            }
+            canvas.fill_rect(
+                RectF::new(sl.card.x + 18.0, sl.card.y + 116.0, sl.card.w - 36.0, 1.0),
+                p.separator,
+            );
+            fonts.draw(
+                canvas,
+                FontWeight::Medium,
+                "Current Settings",
+                sl.card.x + 18.0,
+                sl.card.y + 140.0,
+                12.0,
+                p.text_secondary,
+            );
+            let summary = [
+                format!(
+                    "Theme: {} - Accent: {} - Wallpaper: {}",
+                    settings.theme.label(),
+                    accent_id(settings.accent),
+                    settings.wallpaper.label()
+                ),
+                format!(
+                    "Brightness: {} - Night Light: {} - Reduce Motion: {}",
+                    settings.brightness.label(),
+                    if settings.night_light { "On" } else { "Off" },
+                    if settings.reduce_motion { "On" } else { "Off" }
+                ),
+                format!(
+                    "Clock: {} - Desktop icons: {} - Dock: {}",
+                    if settings.clock_24h {
+                        "24-hour"
+                    } else {
+                        "12-hour"
+                    },
+                    if settings.show_desktop_icons {
+                        "Shown"
+                    } else {
+                        "Hidden"
+                    },
+                    if settings.show_dock {
+                        "Shown"
+                    } else {
+                        "Hidden"
+                    }
+                ),
+                "Files and settings live in /home/rusty".to_string(),
+            ];
+            for (index, line) in summary.iter().enumerate() {
+                let shown =
+                    truncate_to_width(fonts, FontWeight::Regular, line, 11.5, sl.card.w - 36.0);
+                fonts.draw(
+                    canvas,
+                    FontWeight::Regular,
+                    &shown,
+                    sl.card.x + 18.0,
+                    sl.card.y + 164.0 + index as f32 * 20.0,
+                    11.5,
+                    if index < 3 {
+                        p.text_secondary
+                    } else {
+                        p.text_tertiary
+                    },
+                );
+            }
+            if sl.about_card.h >= 40.0 {
+                draw_card(canvas, sl.about_card, 14.0, theme);
+                fonts.draw(
+                    canvas,
+                    FontWeight::SemiBold,
+                    "Settings & Backup",
+                    sl.about_card.x + 18.0,
+                    sl.about_card.y + 26.0,
+                    13.0,
+                    p.text_primary,
+                );
+                draw_button(
+                    canvas,
+                    sl.restore_button,
+                    "Restore Latest Backup",
+                    false,
+                    theme,
+                    fonts,
+                    11.0,
+                );
+                draw_button(
+                    canvas,
+                    sl.reset_all_button,
+                    "Reset All Settings",
+                    false,
+                    theme,
+                    fonts,
+                    11.0,
+                );
+                let lines = [
+                    "Reset All Settings restores every option to its default.",
+                    "Reset Appearance resets only the Appearance page options.",
+                    "Settings file: /home/rusty/.config/rustyos/settings.toml",
+                ];
+                for (index, line) in lines.iter().enumerate() {
+                    let baseline = sl.about_card.y + 58.0 + index as f32 * 19.0;
+                    if baseline >= sl.about_card.bottom() - 4.0 {
+                        continue;
+                    }
+                    let shown = truncate_to_width(
+                        fonts,
+                        FontWeight::Regular,
+                        line,
+                        11.5,
+                        sl.about_card.w - 36.0,
+                    );
+                    fonts.draw(
+                        canvas,
+                        FontWeight::Regular,
+                        &shown,
+                        sl.about_card.x + 18.0,
+                        baseline,
+                        11.5,
+                        if index == 0 {
+                            p.text_secondary
+                        } else {
+                            p.text_tertiary
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn render_gallery(
+    canvas: &mut Canvas,
+    inner: RectF,
+    settings: &SessionSettings,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        "Wallpaper Gallery",
+        inner.x + 22.0,
+        inner.y + 32.0,
+        20.0,
+        p.text_primary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::Regular,
+        "Original procedural wallpapers. Click one to set the desktop background.",
+        inner.x + 22.0,
+        inner.y + 52.0,
+        11.5,
+        p.text_secondary,
+    );
+    let cards = gallery_layout(inner);
+    for (index, style) in crate::settings::WallpaperStyle::ALL.iter().enumerate() {
+        let card = cards[index];
+        let active = settings.wallpaper == *style;
+        draw_card(canvas, card, 14.0, theme);
+        let preview = RectF::new(card.x + 6.0, card.y + 6.0, card.w - 12.0, card.h - 34.0);
+        draw_wallpaper_thumb(canvas, preview, *style);
+        canvas.stroke_round_rect(
+            preview.inset(0.5),
+            8.0,
+            1.0,
+            if active { p.accent } else { p.separator },
+        );
+        if active {
+            canvas.stroke_round_rect(card.inset(0.5), 13.5, 2.0, p.accent.lighten(0.15));
+            canvas.fill_circle(card.right() - 18.0, card.y + 18.0, 9.0, p.accent);
+            draw_glyph(
+                canvas,
+                Glyph::Check,
+                card.right() - 18.0,
+                card.y + 18.0,
+                12.0,
+                p.text_on_accent,
+            );
+        }
+        fonts.draw_center_middle(
+            canvas,
+            if active {
+                FontWeight::SemiBold
+            } else {
+                FontWeight::Medium
+            },
+            style.label(),
+            card.center_x(),
+            card.bottom() - 14.0,
+            12.0,
+            if active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            },
+        );
+    }
+}

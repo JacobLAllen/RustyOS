@@ -1,0 +1,11 @@
+[package]
+name = "rustyos-sys"
+description = "Marked Linux syscall FFI boundary for RustyOS init (mount, module load, hostname, session sandbox)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

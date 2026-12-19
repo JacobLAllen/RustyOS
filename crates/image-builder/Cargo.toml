@@ -1,0 +1,17 @@
+[package]
+name = "rustyos-image-builder"
+description = "Reproducible RustyOS desktop preview image builder (initramfs, ISO9660/El Torito)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustyos-image-builder"
+path = "src/main.rs"
+
+[dependencies]
+flate2.workspace = true
+sha2.workspace = true
+tar.workspace = true

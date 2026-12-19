@@ -1,0 +1,16 @@
+{
+  "name": "RustyOS 0.2 desktop preview image",
+  "iso": "j_rustyos_tests/test.iso",
+  "iso_bytes": 23017472,
+  "iso_sha256": "becec519e2a8bcb3cc44fd071bd646786a77f117d12f3d8a56ae0ce4e9044046",
+  "initramfs_bytes": 5911897,
+  "initramfs_sha256": "0c86adf7cb4924144c603134b4875f4bd1b3e8dfbf8666dff3d1d9f23dde96f6",
+  "boot_image_bytes": 3145728,
+  "boot_image_sectors": 6144,
+  "kernel_release": "7.3.9-0-virt",
+  "kernel_sha256": "e0d2b6564c86a6979191387635e362b980ae948046dc0e4c85112064245adea2",
+  "busybox_sha256": "5822fd18865b838db1b7a803084e9c54c72055d6d471d2482ac2444315a6a41d",
+  "limine_sha256": "c79f417dbda8f431c6907f1306da83205fe4200130d7d5011786d290e860ff40",
+  "linux_virt_sha256": "e773b4a1143447d6df88c716e9e4cc54c96edba3c7eb622849bdb5d88dcc8310",
+  "e2fsprogs_sha256": "36aee186fa374692a3450e36da5aad3c89730a26bed9c12721514ba76c07b8d9"
+}

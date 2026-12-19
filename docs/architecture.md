@@ -1,0 +1,728 @@
+# RustyOS Architecture — 0.2 Desktop Preview
+
+Version 0.2 builds an interactive desktop on the M0 boot foundation. A pinned
+Linux kernel boots a static Rust PID 1 (`rustyos-init`), which loads the GPU,
+input, and persistence modules, prepares `/home`, shows a Rust-rendered splash,
+grants device access, and starts a **uid 1001 display/input broker** and a
+separate **non-root desktop session** (uid/gid 1000). The broker drives a
+**DRM/KMS double-buffered dumb buffer** (`/dev/dri/card0`,
+`DRM_IOCTL_MODE_PAGE_FLIP` with vblank completion events; `SETCRTC`+`DIRTYFB`
+and `/dev/fb0` fbdev fallbacks). The session renders with a CPU software
+renderer, writes frames to a shared frame file, and talks to the broker over
+Unix sockets under `/run/rustyos`; it has no broad `/dev` rule. Input comes
+from Linux evdev devices (`virtio-keyboard`, `virtio-tablet`, PS/2, USB HID)
+read by the broker. An optional MBR-partitioned FAT16 data disk
+(`rustyos-data.img`, attached as virtio-blk `/dev/vda`, mounted from
+`/dev/vda1`) is mounted as `/home` so notes and settings persist across
+reboots. The non-root session applies a Landlock filesystem policy and a
+seccomp-bpf denylist before it builds the desktop; `rustyos.reset=1` backs up
+`/home/rusty` before clearing it (ADR 0009), and `rustyos-restore` restores a
+reset backup into `/home/rusty` from Terminal (ADR 0010). ADR 0011 added the
+lock screen, blank ext4 install target (`rustyos.install=1`/`e2fsck`), and
+`rustyos.recovery=1` rescue shell. ADR 0012 adds DRM page flips, the
+broker, six per-app Landlock profiles, off-disk ext4 backup mirror/retention,
+boot-time restore, a home schema v2 marker, and a Settings restore button.
+
+This is **not** a Wayland compositor and has no GPU shader stack. Direct
+DRM/KMS presentation is a CPU-rendered dumb buffer with page-flip/vblank
+completion events but no hardware acceleration, damage tracking, or GPU
+buffers. The long-term architecture (custom kernel fork, Wayland compositor,
+GPU glass shaders, packages, Wine runtime) is described in
+`docs/backlog.md`; this file records what exists today.
+
+## Boot, supervisor, and session flow
+
+```
+UEFI firmware (OVMF / edk2, x86-64) or legacy BIOS
+  │  El Torito EFI catalog -> RUSTYOS.IMG (Limine limine-uefi-cd.bin)
+  │  El Torito BIOS catalog -> RUSTYOSB.IMG (limine-bios-cd.bin)
+  │      -> limine-bios.sys from the ISO root
+  ▼
+Limine 12.12.0
+  │  reads /limine.conf, /vmlinuz.bin, /initrd.bin from the ISO 9660 volume
+  ▼
+Linux 7.3.9-0-virt (pinned Alpine virt kernel, serial console ttyS0)
+  │  unpacks newc cpio initramfs, runs /init as PID 1
+  ▼
+rustyos-init PID 1 supervisor (root, static x86-64 musl, #![forbid(unsafe_code)])
+  │  parse rustyos.* options and debug
+  │  mount(2) proc, sysfs, devtmpfs, devpts, tmpfs /tmp (mode 1777); sethostname(2)
+  │  load display modules in modules.dep order (BusyBox fallback):
+  │      virtio-gpu, bochs, cirrus-qemu, vboxvideo, vmwgfx, hyperv_drm, qxl,
+  │      simpledrm; ENODEV drivers for absent virtual GPUs are skipped
+  │      -> DRM /dev/dri/card0 and /dev/fb0
+  │  framebuffer backend: DRM/KMS dumb buffer on /dev/dri/card0, else /dev/fb0
+  │      (rustyos.display=fbdev forces /dev/fb0)
+  │  glass-render splash -> display buffer, log RUSTYOS_SPLASH_READY
+  │  while splash is visible:
+  │      finit_module persistence closure (virtio_blk, vfat, nls_*, ext4,
+  │          jbd2, mbcache, crc16)
+  │      finit_module input closure (virtio_input, evdev, psmouse, xHCI/EHCI/OHCI/UHCI, usbhid, hid-generic)
+  │      prepare_home():
+  │          /dev/vda1 present and persistence enabled -> mount vfat with
+  │            uid=1000,gid=1000,umask=022,shortname=mixed,iocharset=utf8
+  │          else /dev/vda legacy superfloppy -> same mount
+  │          else -> mount tmpfs
+  │          rustyos.backup_install=1 -> format blank /dev/vdb as ext4, e2fsck,
+  │            mount /dev/vdb1 on /mnt/backup (backup root /mnt/backup/rustyos-backups)
+  │          rustyos.reset=1 -> copy /home/rusty to /home/.rustyos-backups/reset-<ms>,
+  │            mirror to off-disk root if mounted, prune to rustyos.backup_keep;
+  │            skip reset if backup fails; then remove contents, log RUSTYOS_HOME_RESET
+  │          rustyos.restore=... -> restore from local/off-disk backup before seeding
+  │          missing schema marker -> back up existing home (unless fresh/reset/restore),
+  │            log RUSTYOS_HOME_UPGRADE, write /home/rusty/.rustyos-schema version=2
+  │          seed missing welcome files and default settings.toml; chown 1000:1000
+  │      prepare /dev/dri/card0, /dev/dri/renderD128, /dev/fb0, /dev/input/event* ->
+  │          root:rusty mode 0660 (for the broker); /run/rustyos -> root:rusty 0770
+  │  spawn /init --session <w> <h> desktop|test lock|unlock with uid(1000)/gid(1000)
+  │      log RUSTYOS_SESSION_SPAWN user=rusty uid=1000
+  │  wait for /tmp/rustyos-session.ready (session built Desktop, no display open)
+  │  sleep only the remaining minimum splash hold (default 800 ms, configurable)
+  │  drop supervisor framebuffer; spawn /init --broker <w> <h> drm|fbdev
+  │      as uid(1001)/gid(1000), log RUSTYOS_BROKER_SPAWN; wait for
+  │      /run/rustyos/broker.ready, log RUSTYOS_BROKER_READY; write
+  │      /tmp/rustyos-session.go
+  │  wait for session exit: 10 PowerOff, 11 Reboot, 12 no display
+  │      -> reap broker, sync(2) through rustyos-sys, BusyBox poweroff -f / reboot -f
+  ▼
+rustyos-init --broker (uid 1001, separate process)
+  │  harden_broker(): Landlock (/dev + /run/rustyos), seccomp denylist; probes
+  │      /proc/self/comm blocked, unshare(0) blocked, home write blocked
+  │  open framebuffer (DRM page-flip pair or fbdev) and InputHub (/dev/input/event*)
+  │  bind /run/rustyos/input.sock and display.sock (SO_PEERCRED uid 1000),
+  │      create /run/rustyos/frame.bin (w*h*4), write broker.ready
+  │  accept session; forward input events; on FRAME <checksum> <w> <h> [x y w h]
+  │      read frame.bin (full or region), verify checksum, blit both DRM buffers,
+  │      flush (page flip / dirtyfb), ACK
+  ▼
+rustyos-init --session (uid/gid 1000, separate process)
+  │  log RUSTYOS_SESSION_START user=rusty uid=<effective uid> width=<w> height=<h> test=<bool>
+  │  reject any effective UID other than 1000 (exit 14 and power off)
+  │  harden_session(): PR_SET_NO_NEW_PRIVS, Landlock (no broad /dev; /dev/null,
+  │      /run/rustyos, /home/rusty, /tmp), seccomp denylist
+  │  log RUSTYOS_SANDBOX applied=landlock+seccomp ... (exit 14 and power off on failure)
+  │  Desktop::new(<w>x<h>, /home/rusty) while splash is still scanned out
+  │  normal desktop: lock_screen() unless rustyos.lock=0
+  │  write /tmp/rustyos-session.ready, wait for /tmp/rustyos-session.go
+  │  DisplayClient/InputClient connect to broker; log RUSTYOS_DISPLAY_CLIENT ...
+  │  log RUSTYOS_DESKTOP_READY
+  │  event loop: blocking recv_timeout(next minute)
+  │      broker input -> Desktop::handle_input -> if dirty, render + DisplayClient::present
+  │      timeout -> update clock -> if dirty, render + present
+  │      DesktopAction::PowerOff / Reboot -> confirm already done ->
+  │          exit code 10 / 11 (PID 1 syncs and powers off/reboots)
+  ▼
+Interactive software desktop (framebuffer size, usually 1280x800) running as non-root user rusty
+```
+
+Boot options:
+
+- `rustyos.desktop=off` skips graphics, input, and persistence modules and
+  starts a root BusyBox rescue shell using
+  `busybox setsid busybox cttyhack busybox sh -i` (direct `sh -i` spawn
+  fallback) so it has a controlling terminal and no tty warning. `/home` is
+  not mounted in this mode, so `rustyos-restore` needs a normal desktop boot
+  (Terminal). `rustyos.poweroff_on_shell_exit=1` powers off when that shell
+  exits.
+- `rustyos.test=1` runs the app-sandbox self-test for all six profiles plus
+  `Desktop::run_self_test()` (8 checks) inside the non-root session, prints
+  `RUSTYOS_APP_SANDBOX_SELFTEST`, `RUSTYOS_SELFTEST_*`, and `RUSTYOS_TEST_DONE`,
+  then exits for poweroff. On ext4 test sessions it also seeds the hidden 0600
+  private restore fixture that a later reset boot backs up for the restore
+  self-test. `rustyos.test=broker-disconnect` exits the broker after frame 1,
+  `rustyos.test=present-fail` rejects every presented frame, and
+  `rustyos.test=present-fail-after-first` rejects frames after frame 1 (the VM
+  test moves the pointer to trigger the second present), and
+  `rustyos.test=present-fail-after-first-clock` uses the same broker rejection
+  without input (the minute-rollover clock present triggers it); the session
+  must exit with code 12 and PID 1 runs the shell self-test. `rustyos.test=restore` restores the local backup root as uid
+  1000; `rustyos.test=restore-offdisk` restores `/mnt/backup/rustyos-backups`
+  with `--offdisk` and checks the ext4 0600 private fixture on both paths.
+- `rustyos.splash_ms=<ms>` sets the minimum splash hold (default 800 ms).
+- `rustyos.persistence=off` forces the RAM-only `/home` even when a data disk
+  is attached; `rustyos.display=fbdev` forces the `/dev/fb0` display fallback.
+- `rustyos.install=1` validates that `/dev/vda` is a block device and either
+  accepts an existing RustyOS MBR layout (`0x83` at LBA 2048) or writes an MBR
+  only when the first sector is all zero and `BLKRRPART` succeeds; a foreign
+  partition table is refused. It formats the Linux partition as ext4, logs
+  `RUSTYOS_INSTALL device=/dev/vda partition=/dev/vda1 fs=ext4 status=ok`,
+  runs `e2fsck`, and mounts ext4 with Unix permissions; later ext4 boots also
+  run `e2fsck` before mount. If `e2fsck` fails, init does not mount ext4
+  read-write: it logs `RUSTYOS_HOME_EXT4_SKIPPED ... action=no-rw-mount` and
+  uses a RAM `/home` so an uncorrected filesystem is not modified. Boot
+  `rustyos.recovery=1` to run manual `e2fsck` as root. `rustyos.recovery=1` loads persistence modules,
+  prepares `/home`, logs `RUSTYOS_RECOVERY_READY mode=rescue`, and starts the
+  root rescue shell with `/home` mounted. `rustyos.lock=0` skips the normal
+  desktop lock screen. Create a blank target with
+  `rustyos-image-builder data --layout ext4 --size-mib <n> --out <path>`.
+- `rustyos.reset=1` copies `/home/rusty` to
+  `/home/.rustyos-backups/reset-<uptime_ms>` on the prepared `/home`, mirrors
+  it to `/mnt/backup/rustyos-backups` when mounted, prunes to
+  `rustyos.backup_keep`, syncs, then removes home contents before seeding
+  defaults; if the backup fails (including a read error) the reset is
+  skipped and files stay in place. Run `rustyos-restore list` in Terminal to
+  list local backups, `rustyos-restore --offdisk list` for the backup disk,
+  and `rustyos-restore [--offdisk] latest|reset-<ms>|prune [n]|delete reset-<ms>`
+  to manage them; `rustyos-init restore ...` is the same command. Prune and
+  delete need root. Run restore in Terminal during a normal desktop boot,
+  where `/home` is mounted; `rustyos.desktop=off` does not mount `/home`.
+- `rustyos.backup_install=1` formats a blank `/dev/vdb` as ext4 (or reuses a
+  RustyOS layout, refusing foreign tables), runs `e2fsck`, and mounts
+  `/dev/vdb1` on `/mnt/backup`; an existing ext4 partition is never
+  reformatted (`status=existing`), and `rustyos.install=1` has the same
+  existing-ext4 skip. Backup trees are chowned to uid/gid 1000 on Unix so a
+  uid 1000 restore can read private ext4 files; Landlock keeps backup roots
+  read-only. An existing ext4 `/dev/vdb1` is mounted without the option. `rustyos.backup_keep=<n>` accepts 1..=100 (default 3).
+  `rustyos.restore=<latest|reset-<ms>>` restores before the desktop, trying
+  local then off-disk; `local:` and `offdisk:` force one root. A missing
+  `/home/rusty/.rustyos-schema` (`version=2`) on a non-reset, non-restore boot
+  with existing content triggers a pre-upgrade backup and
+  `RUSTYOS_HOME_UPGRADE`; fresh/reset/restored boots stay on the fast
+  `version=2 status=upgraded` marker path. Settings has a **Restore Latest
+  Backup** button that runs `rustyos-restore latest` then `--offdisk latest`
+  (`RUSTYOS_RESTORE_UI`), not clicked in QEMU.
+
+Session exit codes `10` PowerOff, `11` Reboot, and `12` no display are logged
+as `RUSTYOS_SESSION_EXIT code=...`; only a confirmed dialog action produces
+10/11. Exit code `13` marks a failed self-test, which logs
+`RUSTYOS_TEST_DONE uptime_ms=<ms> ok=false` before powering off; `ok=true` is
+logged for a passing self-test. Exit code `14` marks a sandbox failure
+(`RUSTYOS_SANDBOX_FAILED`) and also powers off, so the desktop session never
+runs unsandboxed. If the session crashes, times out, or exits without a power
+action, PID 1 starts the compatibility rescue shell (or the shell self-test
+in test mode) instead of powering off silently. The session never regains
+root.
+
+## Privilege separation
+
+The default desktop runs in a separate non-root session process under a
+session-wide Landlock + seccomp kernel sandbox, with a lock screen, a uid 1001
+display/input broker, and additive per-app Landlock profiles for helper file
+operations:
+
+- PID 1 remains root for boot-only work: mounts, module loading, `/home`
+  preparation/seeding, splash presentation, and device permission changes.
+- PID 1 makes `/tmp` mode `1777`, sets `/dev/dri/card0`,
+  `/dev/dri/renderD128`, `/dev/fb0`, and `/dev/input/event*` to `root:rusty`
+  mode `0660`, creates `/run/rustyos` (`0770`, `root:rusty`), and spawns the
+  session with `uid(1000)`/`gid(1000)`. The session logs its effective UID
+  from `/proc/self/status`.
+- `/tmp/rustyos-session.ready` is written by the session after it constructs
+  the desktop but before it uses the display channel. PID 1 waits out the
+  splash hold, drops its framebuffer, spawns `/init --broker <w> <h>
+  drm|fbdev` as uid 1001 gid 1000, waits for `/run/rustyos/broker.ready`,
+  then writes `/tmp/rustyos-session.go`. The broker starts only after the
+  supervisor releases the framebuffer.
+- The broker applies Landlock limited to `/dev` and `/run/rustyos` plus the
+  inherited seccomp denylist, probes `/proc/self/comm` and `unshare(0)`
+  blocked and a home write blocked, opens the framebuffer and input devices,
+  binds `/run/rustyos/display.sock` and `input.sock` (accepting only uid
+  1000 via `SO_PEERCRED`), creates `/run/rustyos/frame.bin`, and writes
+  `broker.ready`. On `FRAME <checksum> <w> <h>` it reads the full frame; on
+  `FRAME <checksum> <w> <h> <x> <y> <w> <h>` it reads one changed rectangle.
+  It verifies geometry and checksum, writes that full frame or region to both
+  DRM page-flip buffers, and flushes; it forwards serialized input events on
+  the input socket. Logs include `RUSTYOS_BROKER_SANDBOX`,
+  `RUSTYOS_BROKER_ACCEPT`, `RUSTYOS_BROKER_FRAME ... sync=...`, and
+  `RUSTYOS_BROKER_REAPED`.
+- The session sets `PR_SET_NO_NEW_PRIVS`, enforces a Landlock filesystem
+  policy (read/execute on `/`; read/write on `/run/rustyos` and `/dev/null`;
+  read/write/execute plus create/remove/rename/truncate on `/home/rusty` and
+  `/tmp`; **no broad `/dev` rule**; device-node creation and writes elsewhere
+  denied), and installs a seccomp-bpf denylist (architecture check; `EPERM`
+  for mount, module, reboot/kexec, ptrace/process-vm, keyring, bpf, perf,
+  userfaultfd, io_uring, new mount API, namespace, and hostname/time
+  syscalls; `ENOSYS` for `clone3`; `EPERM` for namespace flags on `clone`).
+  The session logs `RUSTYOS_SANDBOX applied=landlock+seccomp landlock_abi=<n>
+  no_new_privs=1 seccomp_mode=2 landlock_probe=blocked
+  seccomp_probe=blocked`; if hardening or either probe fails it exits 14 and
+  PID 1 powers off. It logs `RUSTYOS_DISPLAY_CLIENT broker=connected
+  backend=... sync=... devices=<n>` after connecting.
+- The lock screen loads `/home/.rustyos-auth` (salted iterated SHA-256,
+  4096 rounds; fresh password `rusty`) and starts locked before
+  `RUSTYOS_DESKTOP_READY` unless `rustyos.lock=0`. It hides the desktop and
+  ignores pointer/shortcut input; wrong passwords log `RUSTYOS_LOCK_DENIED`,
+  the correct password logs `RUSTYOS_LOCK_UNLOCKED`. System menu → **Lock
+  Screen** re-locks. The password is never logged. This is a single-user UI
+  gate; the hash file is readable by uid 1000 and is not a secure login
+  service.
+- `rustyos-init --app-sandbox <profile> <op>` supports `terminal`, `files`,
+  `notes`, `settings`, `calculator`, and `gallery`. Each helper accepts only
+  uid 1000, applies an additive Landlock layer over the session policy, keeps
+  `/dev/null` usable, denies raw `/dev` nodes by probe (`/dev/zero` blocked),
+  writes `/tmp/rustyos-app-sandbox.status`, and runs the command or native op
+  (`--list`, `--read`, `--mkdir`, `--write`). Terminal may write `/home/rusty`
+  and `/tmp` and read both backup roots; Files only `/home/rusty`; Notes only
+  `Documents`/`Projects`; Settings only `.config/rustyos`; Calculator and
+  Gallery are read-only. Parent/self-test logs use `RUSTYOS_APP_SANDBOX` and
+  `RUSTYOS_APP_SANDBOX_SELFTEST ... profiles=6`. Files listing/read/mkdir,
+  Notes save, Settings save, and trash-folder creation go through helpers;
+  Calculator/Gallery profiles are only exercised by the self-test because
+  those apps do no file I/O.
+- Still missing: mount namespaces, separate app processes, per-app seccomp
+  profiles, multi-user session manager, and service supervision. The shell,
+  app UI, and helpers share uid 1000, `/home/rusty`, and `/tmp`. The broker
+  shares gid 1000 and `root:rusty` `0660` device DAC access; the session
+  blocks raw device opens with Landlock, not device ownership, and the frame
+  channel is a checksummed frame-file copy (full frames or damage rectangles).
+  `rustyos.desktop=off` is a
+  root rescue shell; `rustyos.recovery=1` is a root rescue shell with `/home`
+  mounted.
+
+## Display path
+
+`crates/framebuffer` is the marked display FFI crate. `Framebuffer::open_default`
+tries DRM/KMS first and falls back to `/dev/fb0`:
+
+- **DRM/KMS** (`open_drm_path("/dev/dri/card0")`, used by the broker):
+  - Opens the card node and queries `DRM_IOCTL_MODE_GETRESOURCES`.
+  - Gets connectors/encoders/modes with `GETCONNECTOR`/`GETENCODER`; picks a
+    connected connector (preferred mode, else first usable mode) and its CRTC
+    (or a free CRTC allowed by `possible_crtcs`).
+  - Creates two 32-bit XRGB8888 dumb buffers (`CREATE_DUMB`), maps them
+    (`MAP_DUMB` + `mmap`), registers both (`ADDFB2`), and starts scanout with
+    `SETCRTC` on buffer 0; the CPU draws into the back buffer.
+  - `Framebuffer::flush` submits `DRM_IOCTL_MODE_PAGE_FLIP` with
+    `DRM_MODE_PAGE_FLIP_EVENT` and a sequence cookie, then polls/reads the
+    card node for up to 250 ms for the matching `DRM_EVENT_FLIP_COMPLETE`
+    vblank event (`drm_event_vblank.user_data` at byte offset 8 of the event).
+    On success the buffers swap. If the flip ioctl fails or the event times
+    out, `flush` falls back to `SETCRTC` plus a full-screen `DIRTYFB` clip and
+    records `sync=dirtyfb`. `sync_mode()` reports `page-flip`, `dirtyfb`, or
+    `fbdev`; broker frame logs include the current sync mode.
+  - The UAPI structures and ioctl request numbers match Linux UAPI
+    (`drm.h`/`drm_mode.h`); the wrapper encodes `_IOWR('d', nr, type)` from
+    each structure's size. QEMU logs `RUSTYOS_DISPLAY_CLIENT broker=connected
+    backend=drm sync=page-flip` and `RUSTYOS_BROKER_FRAME frames=1 ...
+    sync=page-flip`.
+- **fbdev fallback** (`open_path("/dev/fb0")`): handles 16, 24, and 32 bpp
+  layouts via the kernel's channel bitfields and `msync` on flush. It is used
+  when DRM setup fails, or when `rustyos.display=fbdev` is set. Final smoke
+  and default self-test runs exercised DRM page flips; the automated fallback
+  self-test mode verified `backend=fbdev sync=fbdev`.
+
+Presentation is still a **software renderer** (`glass-render` CPU RGBA2D
+canvas); the DRM backend only provides scanout of the dumb buffers and full
+frame copies pass through the broker's shared frame file. There is no
+Wayland server, GPU shader pipeline, backdrop blur/refraction, XWayland,
+zero-copy buffer sharing, or damage tracking. DRM page flips wait for vblank
+completion events with a 250 ms timeout and `dirtyfb` fallback, verified on
+QEMU virtio-gpu, standard VGA (bochs), Cirrus, and QXL under TCG, and on
+VirtualBox 7.2.24 with VMSVGA and VBoxSVGA under legacy BIOS and UEFI,
+including BIOS runs with 16 MB VRAM and 3D acceleration on. The DRM
+simple-framebuffer (`simpledrm`), VirtualBox (`vboxvideo`, `vmwgfx`), VMware
+(`vmwgfx`), and Hyper-V (`hyperv_drm`) driver modules are included
+automatically. VirtualBox VMSVGA (1280x800) and VBoxSVGA (1024x768) both
+reached the lock screen and unlocked desktop; VMware, Hyper-V, and generic
+UEFI framebuffer paths were not available on this host for testing.
+
+## Input path
+
+- **`crates/linux-input`** (`rustyos-linux-input`): marked hardware FFI
+  boundary. Opens `/dev/input/event*`, reads `input_event` records, reads
+  absolute axis ranges with `EVIOCGABS`, and exposes safe decoding helpers.
+  Every `unsafe` block has a `// SAFETY:` comment.
+- **`crates/init/src/input.rs`**: `InputHub` scans `/dev/input/event*` inside
+  the uid 1001 broker, classifies devices as keyboard, tablet (absolute axes),
+  or mouse (relative axes) from `EVIOCGABS` axis ranges plus device-name hints,
+  and spawns one reader thread per device. The broker forwards serialized
+  events over `/run/rustyos/input.sock` to the session's `InputClient`. A US keymap converts
+  keycodes to characters/modifiers (Ctrl, Shift, Alt). Tablet absolute
+  coordinates are normalized to `0..1`; relative mouse motion is accumulated
+  and clamped. Wheel, left/right buttons, and key presses are sent as
+  `DesktopInput` values (key releases update modifier state only). When no
+  devices exist, boot logs extra diagnostics (`RUSTYOS_INPUT_DIAG*`).
+- **`crates/shell`**: `Desktop::handle_input` updates overlays, windows, apps,
+  and settings; returns `Option<DesktopAction>` only after the user confirms
+  Restart or Shut Down in the dialog.
+
+The smoke test uses QMP `input-send-event` (absolute pointer and buttons) and
+`send-key` (US qcodes) so the guest receives real emulated device events; the
+VM reports four devices: AT keyboard, QEMU Virtio Keyboard, QEMU Virtio
+Tablet, and a PS/2 mouse.
+
+## Home directory and persistence
+
+`crates/init` prepares `/home` during the splash stage in the PID 1
+supervisor:
+
+- **Disk mode** (`/dev/vda1` present, or legacy `/dev/vda` superfloppy,
+  persistence not off): the repository seed is a deterministic 64 MiB
+  MBR-partitioned FAT16 image generated by `rustyos-image-builder data`
+  (`src/fat.rs`). The MBR has one partition entry of type `0x0E` at LBA 2048;
+  the FAT16 BPB has 2048 hidden sectors. On the 64 MiB seed the partition
+  spans LBA 2048..131072 with 32,184 clusters, 126 FAT sectors, and 4
+  sectors per cluster. `--size-mib` accepts 8..=1024 MiB with dynamic
+  geometry; output is deterministic for a given size, and
+  `rustyos-image-builder check --image <path>` validates an image read-only.
+  Init mounts `/dev/vda1` on `/home` with
+  `uid=1000,gid=1000,umask=022,shortname=mixed,iocharset=utf8` and logs
+  `RUSTYOS_HOME mode=disk device=/dev/vda1 fs=vfat`; legacy superfloppy
+  images use `/dev/vda`. `image/build-iso.sh` creates the data image only
+  when it is absent, so ordinary builds do not overwrite existing user data;
+  the `data` subcommand itself writes the requested output path. The smoke
+  and boot-mode scripts always work on temporary copies.
+- **RAM fallback** (no disk or `rustyos.persistence=off`): init mounts tmpfs
+  on `/home` and logs `RUSTYOS_HOME mode=ram`. The smoke and DRM self-test
+  runs used the data disk; the automated fallback self-test mode verified
+  `RUSTYOS_HOME mode=ram device=tmpfs fs=tmpfs` and 8/8 checks.
+- **Reset**: `rustyos.reset=1` first copies `/home/rusty` to
+  `/home/.rustyos-backups/reset-<uptime_ms>`, syncs the filesystem, and logs
+  `RUSTYOS_HOME_BACKUP path=... files=<n> bytes=<n>`. If the copy fails
+  (including a read error), the reset is skipped, files stay in place, and it
+  logs `RUSTYOS_HOME_RESET removed=0 backup=skipped`. On success it removes
+  `/home/rusty` contents before seeding defaults and logs
+  `RUSTYOS_HOME_RESET removed=<n> backup=<path|none> path=/home/rusty`. The
+  Settings **Reset Appearance** button separately restores default appearance
+  values and rewrites `settings.toml`.
+- **Restore command**: `/bin/rustyos-restore` is a symlink to `../init`; the
+  init binary dispatches on that name or on `rustyos-init restore`. `list`
+  prints `reset-<ms> files=<n> bytes=<n> path=<path>`; no argument or
+  `latest` picks the most recently modified valid backup (name tie-break).
+  Explicit targets must be a `reset-<digits>[-<digits>]` directory under
+  `/home/.rustyos-backups` (or a full path inside it); traversal, symlinks,
+  non-directories, missing/empty backups, and missing home fail without
+  touching `/home/rusty`. Restore stages the backup in a private `0700`
+  directory under `/tmp`, copies current `/home/rusty` to a second `/tmp`
+  rollback directory, removes home contents, copies the staged tree in,
+  restores the rollback copy if any remove/copy fails, removes both temporary
+  directories, and syncs. `rustyos-restore list` is also verified in QEMU
+  inside Terminal through the Terminal app-sandbox helper. It logs `RUSTYOS_HOME_RESTORE backup=<path>
+  path=/home/rusty files=<n> bytes=<n> removed=<n> uptime_ms=<ms>` and prints
+  a summary; errors print `RUSTYOS_HOME_RESTORE_FAILED error="..."` and exit
+  nonzero. The command refuses to run outside RustyOS (it requires
+  `/etc/rustyos-release`). Because it reads the backups and writes only
+  `/home/rusty` and `/tmp`, the non-root sandboxed session runs it without a
+  policy change; the session cannot write the backup directory itself.
+- Init seeds `/home/rusty` with `Documents`, `Projects`, `Music`, welcome
+  notes, and default settings only when files are missing, so a populated data
+  disk keeps user changes. It recursively sets tmpfs ownership to `1000:1000`
+  (disk ownership comes from the vfat mount options).
+- Settings and notes are written immediately to `/home/rusty`. The smoke test
+  checks that `hello vm notes` and `light-glass` appear on the raw data disk,
+  then reboots a second VM with the same disk and verifies restored
+  `theme=light-glass accent=blue wallpaper=orchid reduce_transparency=true`.
+
+The **ext4 install path** (ADR 0011) adds journaling, Unix permissions, and
+`e2fsck -p` (with `-y` fallback) before ext4 mounts. `rustyos.install=1`
+formats `/dev/vda1` from a blank MBR target, and `rustyos.recovery=1` starts
+a root rescue shell with `/home` mounted. ADR 0012 adds an optional plain ext4
+backup disk on `/dev/vdb1` mounted at `/mnt/backup`
+(`rustyos.backup_install=1`, mirror, retention prune), root-only backup
+delete/prune, boot-time restore (`rustyos.restore=...`), Settings **Restore
+Latest Backup**, and a `/home/rusty/.rustyos-schema` `version=2` marker with
+pre-upgrade backup. Still open: encryption/key management, a full
+bootloader/partition installer, restore UI click coverage, merge restore, and
+real migrations; the lock password file, both filesystems, and the backup
+file remain unencrypted. The boot-mode script verifies 21 cases: reset-on-disk
+and prune, restore as uid 1000 under the session sandbox, ext4 install/ext4
+reboot with fsck, recovery shell, crash/timeout fallback, splash hold timing,
+legacy `/dev/vda` superfloppy, off-disk install/mirror/prune, off-disk boot
+restore from a fresh home disk, and `desktop=off`. Unit tests cover FAT16
+geometry across 8..=1024 MiB, ext4 target MBR/partition layout,
+build/verify images through 128 MiB, backup mirror/prune/delete, boot-restore
+parsing, schema logic, lock/auth parsing and input blocking, per-app
+Landlock rules, window lifecycle stress, 150-file Files listing, and fixed
+menu-bar icon positions.
+
+## Desktop shell and built-in apps
+
+`crates/shell` (`#![forbid(unsafe_code)]`) owns all desktop state and runs in
+the non-root session process:
+
+- **Window manager**: floating windows with 52 px toolbar, close/minimize/
+  zoom controls, title-bar drag, bottom-right resize grip, app menu with
+  Minimize, Zoom, Tile Left, Tile Right, Close Window. New windows cascade
+  inside the workspace above the Dock.
+- **Chrome**: menu bar (RustyOS system menu, focused app menu, Launcher search,
+  Control Center, clock), Dock (Files, Terminal, Notes, Calculator, Settings,
+  Gallery, Trash; hover labels, running indicators), desktop icons (Home,
+  Documents, Trash).
+- **Overlays**: system menu (About, Settings, Gallery, Restart, Shut Down),
+  app menu, Launcher with substring app filter, Control Center (theme, accent,
+  Reduce Transparency, Gallery/Settings shortcuts), About dialog, and a
+  confirmation dialog for Restart/Shut Down.
+- **Built-in apps**:
+  - **Files**: home/Documents/root navigation, folder creation, text-file
+    opening into Notes.
+  - **Terminal**: checks its effective UID from `/proc/self/status`. In the
+    default non-root session it runs commands through
+    `/init --app-sandbox terminal /bin/busybox sh -c <cmd>` as `rusty` when
+    `/init` exists (host previews fall back to plain `sh`); `su -s /bin/sh
+    rusty -c ...` remains only as a privileged fallback. Prompt is
+    `rusty@rustyos:<cwd> $`; `/etc/passwd` defines `rusty` uid/gid 1000 with
+    an empty password in `/etc/shadow`, `root` is locked. Logs record
+    `RUSTYOS_TERMINAL_EXEC user=rusty mode=direct` (or `mode=su` for the
+    privileged fallback), `RUSTYOS_APP_SANDBOX app=terminal ...`, and
+    `RUSTYOS_TERMINAL_EXIT code=...`. Ctrl+C cancels the input line, Ctrl+L
+    clears. Terminal inherits the session Landlock + seccomp policy and adds
+    its stricter per-app Landlock layer.
+  - **Notes**: editable text buffer, Save button and Ctrl+S; new note saves to
+    `/home/rusty/Documents/Untitled.txt`; opened files save back to their path.
+  - **Calculator**: keyboard and button input with a safe expression parser and
+    formatted results.
+  - **System Settings**: six tabbed pages: **Appearance** (Dark Glass, Light
+    Glass, Classic; eight accents; four wallpapers; Reduce Transparency),
+    **Desktop** (show desktop icons, show Dock, show hidden files in Files),
+    **Display** (Low/Medium/High software brightness and Night Light), 
+    **Accessibility** (Reduce Motion, Increase Contrast, Larger Pointer),
+    **Date & Time** (24-hour clock, show date in the menu bar), and **System**
+    (About, Reset All Settings). **Reset Appearance** resets only theme,
+    accent, transparency, and wallpaper; **Reset All Settings** restores all
+    defaults; both write settings immediately. Live apply; saves to
+    `/home/rusty/.config/rustyos/settings.toml`. The session clock uses UTC
+    and reformats immediately when Date & Time options change.
+  - **Wallpaper Gallery**: Aurora, Dune, Tide, Orchid — original procedural
+    wallpapers shared by the desktop background and thumbnails.
+- **Themes and accessibility**: `design-tokens` supplies palette, glass
+  materials, radius/shadow/motion/type tokens, light/dark appearance, Classic
+  flat fallback, and Reduce Transparency fallback (opaque surfaces, no blur).
+  Increase Contrast forces opaque surfaces with stronger text and separators;
+  Reduce Motion disables pointer press scaling; Larger Pointer draws a larger
+  cursor. Brightness and Night Light draw overlays over the composed frame,
+  including the lock screen, without a GPU.
+- **Self-test**: `Desktop::run_self_test()` runs 8 checks inside the session:
+  Terminal command, Notes save, Calculator `6*7`, Settings light theme,
+  Reset Appearance defaults, Gallery wallpaper, Files listing, and
+  non-empty frame composition.
+
+### Rendering and caching
+
+`glass-render` is a CPU RGBA canvas supporting SDF rounded rectangles,
+gradients, soft two-layer shadows, specular borders, circles, lines, arcs,
+alpha-preserving layers, layer blit, PNG I/O, and a fast 64-bit
+word-at-a-time checksum. Rounded fills and shadows use fast flat-interior
+paths, and `blit_layer` uses tight row loops with an opaque fast path.
+`Renderer` loads the bundled Inter Regular/Medium/SemiBold fonts once.
+
+The desktop keeps cached canvases: an opaque wallpaper + desktop icons
+background, a menu bar layer, a Dock layer for each hover state, one
+transparent layer per window, and cached window chrome (base and overlay)
+that is reused while app content changes or a window moves by integer pixels.
+It also caches the composed desktop without the cursor. `Desktop::frame_with_damage()`
+rebuilds only dirty layers, recomposites the cached layers when content
+changes, and on pointer-only frames restores only the old cursor rectangle
+and draws the new cursor. `DisplayClient` sends only the changed rectangle on
+`FRAME`; the broker blits that region to both DRM page-flip buffers so either
+buffer can be scanned out after the next flip. `rustyos-init::present` times
+frame composition (render), frame-file copy + broker round trip (present), and
+logs `RUSTYOS_FRAME_PRESENTED` for frames 1, 2, and every 60th frame. In
+VirtualBox 7.2.24 VMSVGA (BIOS, 64 MB VRAM, 3D off) the same display check
+measured frame 1 at 8.10 ms render / 61.71 ms present and frame 2 at 8.16 ms
+render / 6.99 ms present; the previous build measured 46.71 / 120.75 ms and
+46.04 / 48.03 ms. On the Windows host, a probe of three open windows measured
+0.02 ms to render a pointer-only frame with a 37x44 px damage rectangle, and
+typing render + checksum fell from 53.6 ms to about 10 ms.
+
+### Idle behaviour and shutdown
+
+There is no timer tick or animation loop. On every loop iteration the session
+recomputes the duration until the next minute boundary and blocks in
+`recv_timeout`; input wakes it immediately, and a timeout only updates the
+clock text (rendering only if the visible clock changed). In the final VM
+smoke run, QEMU CPU time increased by 156 ms over a 4 s idle sample.
+
+Restart and Shut Down do not act on the menu click: they open a modal
+confirmation dialog. Only the dialog's confirm button returns
+`DesktopAction::Reboot` or `DesktopAction::PowerOff`, which the session turns
+into exit code 11 or 10. PID 1 logs `RUSTYOS_SESSION_EXIT`, calls
+`rustyos-sys::sync_filesystems` (wrapping `sync(2)`), and invokes BusyBox
+`reboot -f` / `poweroff -f`. The smoke test verifies that the VM powers down
+with QEMU exit code 0 only after the desktop confirm button click.
+
+## Kernel-facing FFI boundaries
+
+- **`crates/sys`** (`rustyos-sys`): marked FFI boundary with `#![allow(unsafe_code)]`
+  and `#![deny(unsafe_op_in_unsafe_fn)]`. Wraps `mount(2)`, `sethostname(2)`,
+  `finit_module(2)`, `sync(2)`, the Landlock ruleset/rule/restrict syscalls,
+  `prctl(PR_SET_NO_NEW_PRIVS)`, and seccomp-bpf installation/probing, with
+  non-Linux stubs and unit tests. Every unsafe block has a `// SAFETY:`
+  comment. Used by init to mount filesystems, load modules directly, and
+  harden the non-root session. Landlock masks are built for ABI 1–5+ and the
+  seccomp filter program is built in safe Rust and tested for shape.
+- **Module loading**: init parses the filtered `modules.dep`, resolves the
+  dependency closure for display, input, and persistence roots, and loads
+  each module in topological order with `finit_module(2)` (treating `EEXIST`
+  as already loaded). Display roots use a tolerant loader: a driver for absent
+  virtual hardware that returns `ENODEV` (for example `hyperv_drm` outside
+  Hyper-V) is skipped so another driver, ending with `simpledrm`, can bind.
+  If the direct path fails it logs a warning and falls back to BusyBox
+  `modprobe`.
+- **Process credentials**: the session spawn uses the safe
+  `std::os::unix::process::CommandExt::{uid, gid}` methods; no extra FFI is
+  needed for the non-root session.
+
+## ISO and initramfs layout
+
+- **ISO 9660**: PVD at LBA 16, El Torito Boot Record Volume Descriptor at LBA
+  17, terminator at LBA 18, root path tables at LBA 19–20, boot catalog at LBA
+  21, root directory at LBA 22, then `README.TXT`, `limine.conf`,
+  `vmlinuz.bin`, `initrd.bin`, `limine-bios.sys`, `RUSTYOS.IMG`, and
+  `RUSTYOSB.IMG`.
+- **El Torito boot images**: the boot catalog has a BIOS initial entry
+  (platform `0x00`, 4 x 512-byte sectors) and an EFI section entry (platform
+  `0xEF`). The BIOS image is Limine 12.12.0 `limine-bios-cd.bin` (28,672
+  bytes) with an El Torito Boot Information Table pointing at its ISO LBA;
+  the EFI image is Limine 12.12.0 `limine-uefi-cd.bin` (3,145,728 bytes).
+  QEMU legacy BIOS (SeaBIOS) and QEMU UEFI (OVMF) both reached
+  `RUSTYOS_DESKTOP_READY` from the hybrid ISO on 2026-12-19.
+- **Config lookup**: Limine asks for `/limine.conf`; the full 11-character
+  name is required. Payload names are lowercase relaxed ISO 9660 identifiers.
+- **Initramfs**: deterministic gzip-compressed newc cpio built in Rust:
+  - `/init` = static musl `rustyos-init`
+  - `/bin/busybox` = BusyBox static 1.38.0-r13 plus `/bin/sh` and common
+    applet symlinks (including `su` and `chown`), `/sbin/modprobe`,
+    `/sbin/poweroff`, `/sbin/reboot`
+  - `/bin/rustyos-restore` and `/bin/rustyos-install` = symlinks to `../init`
+  - `mke2fs`, `e2fsck` under `/sbin`, the musl loader
+    `/lib/ld-musl-x86_64.so.1`, e2fsprogs/util-linux/libeconf libraries under
+    `/usr/lib`, and `/etc/mke2fs.conf` extracted from the seven pinned
+    Alpine 3.25 `e2fsprogs` 1.47.4-r0 runtime APKs (ADR 0011)
+  - `/lib/modules/7.3.9-0-virt/` = filtered `modules.dep`, the transitive
+    base closure of `virtio-gpu`, the input roots (`virtio_input`, `usbhid`,
+    `hid-generic`, xHCI/EHCI/OHCI/UHCI), and the persistence roots
+    (`virtio_blk`, `vfat`, `nls_cp437`, `nls_iso8859-1`, `nls_utf8`) from
+    Alpine `initramfs-virt`, merged with the `linux-virt` APK closure for
+    `evdev`, `psmouse`, `ext4` (`mbcache`, `crc16`, `jbd2`), and the display
+    fallback drivers (`bochs`, `cirrus-qemu`, `vboxvideo`, `vmwgfx`,
+    `hyperv_drm`, `qxl`, `simpledrm` plus their dependencies); modules
+    already in the base closure are shared, not duplicated
+  - the additional `linux-virt-7.3.9-r0.apk` modules are extracted and
+    gunzipped; dependency lines come from the APK's own `modules.dep`
+    (normalized from `.ko.gz` to `.ko`)
+  - minimal `/etc` (`passwd` with `root` and `rusty`, `group`, `shadow` with
+    locked `root` and empty-password `rusty`, `hostname`, `rustyos-release`)
+- **Data disk** (outside the ISO): `rustyos-data.img` in the repository root,
+  a blank 64 MiB MBR-partitioned FAT16 disk built by
+  `rustyos-image-builder data` (or by `image/build-iso.sh` only when
+  missing). Copy it before booting to keep the repository copy clean.
+
+### Pinned inputs
+
+`crates/image-builder/src/assets.rs` pins each URL, SHA-256, and license;
+`build/cache/` holds verified downloads. Twelve assets: Alpine kernel
+`vmlinuz-virt` 7.3.9-0-virt, Alpine `initramfs-virt`, Alpine
+`busybox-static-1.38.0-r13.apk`, Limine 12.12.0 archive, Alpine
+`linux-virt-7.3.9-r0.apk`, and seven Alpine 3.25 `e2fsprogs` 1.47.4-r0 APKs.
+The builder refuses digest mismatches.
+
+## Automated verification
+
+- **`tests/qemu-smoke.mjs`**: copies the data disk, boots `test.iso`, drives
+  the full desktop with QMP input and screenshots, checks `backend=drm`, frame
+  1 `RUSTYOS_BROKER_FRAME ... sync=page-flip`, `/dev/vda1` home,
+  `RUSTYOS_SESSION_START user=rusty uid=1000`, the `RUSTYOS_SANDBOX` log and
+  both blocked probes, the lock screen (wrong password denied, `rusty`
+  unlocks), Terminal's `RUSTYOS_APP_SANDBOX` log and per-app denials
+  (`/dev/zero`, `/dev/dri/card0`) with `/dev/null` allowed, non-root Terminal
+  checks including `echo x > /proc/self/comm` exit 1, Notes/Settings saves and
+  Files listing through helpers, raw data-disk bytes, confirmed shutdown, and
+  a persistence reboot on the same disk.
+- **`tests/qemu-bios-boot.mjs`**: boots `test.iso` (or `ISO`) with QEMU's
+  default SeaBIOS firmware (no pflash/OVMF drives), default standard VGA and
+  PS/2 keyboard/mouse (no virtio-gpu), and a temporary copy of
+  `rustyos-data.img`. It waits for `RUSTYOS_INIT_START`, the `gpu modules`
+  load line, `splash framebuffer: 1280x800`, the `/dev/vda1` home mount,
+  `RUSTYOS_DISPLAY_CLIENT broker=connected backend=drm sync=page-flip`,
+  `RUSTYOS_INPUT_READY`, and `RUSTYOS_DESKTOP_READY`; it fails on any kernel
+  panic and exits cleanly through the monitor. This is the regression check
+  for the BIOS El Torito entry and the standard-VGA display fallback added
+  on 2026-12-19.
+- **`tests/virtualbox-display.mjs`**: creates temporary headless
+  VirtualBox VMs (1024 MB RAM, 2 vCPUs, SATA CD-ROM, no data disk) for both
+  VMSVGA and VBoxSVGA with legacy BIOS and UEFI firmware by default (64 MB
+  VRAM, 3D off). It waits for the init, GPU module load, `backend=drm
+  sync=page-flip`, two input devices, lock screen, and `RUSTYOS_DESKTOP_READY`
+  markers, checks the expected controller resolution, unlocks with `rusty`,
+  and decodes the lock-screen and desktop PNG screenshots to reject nearly
+  black frames, fewer than 16 sampled colors, or an unchanged lock-screen
+  frame after unlock. It saves
+  `artifacts/vbox-*-lock.png`, `vbox-*-desktop.png`, `vbox-*-serial.log`, and
+  trimmed `vbox-*-VBox-excerpt.log`, then removes the temporary VM. Env
+  overrides cover `VBOXMANAGE_BIN`, `ISO`, timeout, firmware/controller
+  subsets, VRAM, 3D, artifact prefix, and `ARTIFACTS_DIR`.
+- **`tests/qemu-boot-modes.mjs`**: builds temporary ISOs with
+  `rustyos-image-builder iso --cmdline ...` and verifies 21 cases: DRM/disk
+  self-test with broker sandbox/frame-1 page-flip probes and six-profile
+  `RUSTYOS_APP_SANDBOX_SELFTEST`, fbdev/RAM fallback, reset-on-existing-disk
+  with prune, restore-command self-test on that backup, ext4 install
+  self-test, ext4 reboot fsck self-test, ext4 reset backup with a 0600 private
+  fixture mirrored to an ext4 off-disk disk, ext4 local restore and ext4
+  off-disk restore of that backup as uid 1000 (content/mode/owner checked),
+  recovery shell (root uid, ext4 `/home` mount, auth file present),
+  session crash recovery, session timeout recovery, broker disconnect and
+  frame-present failure on every frame and after frame 1 with pointer input
+  and clock ticks (all session exit code 12), splash hold timing,
+  legacy `/dev/vda` superfloppy, off-disk backup install/mirror/prune,
+  off-disk boot restore from a fresh home disk, and interactive `desktop=off`
+  serial shell. All self-test modes assert the full session Landlock + seccomp
+  log with both blocked probes; the reset mode also requires the backup and
+  reset paths to match. Logs are written to `artifacts/qemu-*.log`.
+- **Unit tests** cover MBR/FAT16 generation, full-range geometry and check,
+  boot-option parsing, session/device option helpers, test-completion exit
+  mapping, Terminal effective-UID/mode parsing, module closure, Landlock
+  masks and seccomp filter shape, backup copy/empty/collision/failure-skip
+  behavior, restore argument/name validation, list/latest, replace+cleanup,
+  rejected targets, missing home, syscall stubs, shell state, and rendering
+  goldens.
+
+## Crates
+
+| Crate | Owner | Role |
+|---|---|---|
+| `design-tokens` | desktop team | Palette, accents, glass materials, accessibility fallbacks, radii, shadows, type roles, spacing, motion, layout; HTML preview generator |
+| `glass-render` | desktop team | CPU RGBA canvas, SDF shapes, shadows, alpha layers, Inter text, icons, reference scenes and splash; golden tests |
+| `compositor` | compositor team | `HeadlessCompositor` reference-frame core and CLI with damage merging, `FrameStats`, JSON output |
+| `framebuffer` | platform team | DRM/KMS double-buffered dumb-buffer backend with page flips, vblank completion events, `DIRTYFB` fallback, and fbdev `/dev/fb0` fallback; marked `unsafe` with `// SAFETY:` comments |
+| `linux-input` | platform team | Linux evdev `/dev/input/event*` FFI reader and safe decoding; marked `unsafe` with `// SAFETY:` comments |
+| `sys` | platform team | `mount(2)`, `sethostname(2)`, `finit_module(2)`, `sync(2)`, Landlock/seccomp session sandbox FFI wrappers; marked `unsafe` with `// SAFETY:` comments |
+| `shell` | desktop team | Desktop state, window manager, menus, overlays, built-in apps, settings, Reset Appearance, layered rendering, preview CLI; `#![forbid(unsafe_code)]` |
+| `init` | platform team | Root PID 1 supervisor, uid 1001 display/input broker, and sandboxed non-root session: mounts, home (partitioned data disk or tmpfs), ext4/off-disk backups, retention, boot restore, schema marker, modules, option parsing, device grants, splash/desktop handoff, per-app sandbox helpers, desktop loop, shutdown; `#![forbid(unsafe_code)]` |
+| `image-builder` | platform team | Pinned assets, MBR/FAT16 data image generator and read-only check, initramfs/cpio, ISO 9660 + El Torito (BIOS + EFI), CLI, JSON summary; `#![forbid(unsafe_code)]` |
+| `bench` | platform team | Headless software render benchmark for the reference scene |
+
+Every crate uses `#![forbid(unsafe_code)]` except the three marked FFI
+crates (`framebuffer`, `linux-input`, `sys`). Every binary target forbids
+unsafe code.
+
+## Reproducibility and safety
+
+- Toolchain pinned in `rust-toolchain.toml` (Rust 1.100.1, rustfmt, clippy,
+  musl target); Rust dependencies pinned in `Cargo.lock`; twelve build inputs
+  pinned by SHA-256.
+- ISO timestamps and directory ordering are fixed; building twice produces
+  identical bytes. The data image generator is deterministic and is never
+  overwritten by the build script once present.
+- PID 1 runs as root for a narrow boot task, then spawns the uid 1001 broker
+  and the desktop session with uid/gid 1000. The broker and session each apply
+  Landlock + seccomp; the session fails closed on error. PID 1 starts no
+  network and launches fixed BusyBox commands plus Terminal commands run under
+  the session policy and the Terminal Landlock layer; `desktop=off` and
+  `recovery=1` remain root rescue shells. Per-app profiles are additive helper
+  operations in the session, not separate processes or mount namespaces.
+- Terminal input is capped (240 chars), Notes/files are read as UTF-8 text
+  from `/home/rusty` (FAT16 data disk or RAM), and the calculator uses a safe
+  parser rather than evaluating code.
+- `cargo-deny` enforces a permissive license allow list, denies unknown
+  registries/git sources and yanked advisories, and bans wildcard
+  dependencies (workspace crates are `publish = false`).
+
+## Deferred to later milestones
+
+- `linux-rustyos` kernel fork, `rustyos_defconfig`, kernel Rust support,
+  signed UKI, measured boot, simpledrm early graphics, Btrfs/zstd, zram,
+  io_uring, KSPP hardening.
+- Wayland compositor on smithay/Vulkan/GLES, frame pacing and vblank, damage
+  tracking into page flips, zero-copy, XWayland, protocols, server-side
+  decorations, watchdog.
+- GPU Liquid Glass shaders (backdrop blur, refraction, chromatic aberration);
+  keep the CPU renderer as the software fallback.
+- Full system installer, disk encryption/key management, restore UI click
+  flow/merge restore, real schema migrations, atomic updates, `.rapp`
+  packages, mount namespaces, separate app processes with per-app seccomp,
+  shared-memory/damage display protocol, multi-user login manager, service
+  supervision, and Wine-based Windows runtime (ext4 install/recovery, off-disk
+  backup mirror/retention, boot restore, schema marker, DRM page flips,
+  display/input broker, six helper profiles, session-wide Landlock + seccomp,
+  and lock screen now exist).
+- Real hardware and accelerated QEMU boot-time verification.

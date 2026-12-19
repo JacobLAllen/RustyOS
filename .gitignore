@@ -1,0 +1,7 @@
+/target/
+/build/
+/artifacts/
+*.iso
+*.img
+*.log
+.DS_Store

@@ -1,0 +1,1237 @@
+//! Minimal Linux syscall wrappers for RustyOS PID 1.
+//!
+//! This is a marked hardware/OS FFI boundary: `mount(2)`, `sethostname(2)`,
+//! and `finit_module(2)` are called here. Every unsafe block has a `// SAFETY:`
+//! comment. All other crates keep `#![forbid(unsafe_code)]`.
+//!
+//! Owner: RustyOS platform team.
+
+#![allow(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::CString;
+use std::io;
+use std::path::Path;
+
+#[cfg(any(target_os = "linux", test))]
+fn c_string(label: &str, value: &str) -> io::Result<CString> {
+    CString::new(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} contains an interior NUL byte"),
+        )
+    })
+}
+
+/// Mount `source` on `target` with filesystem type `fstype`.
+///
+/// `data` is the optional comma-separated mount option string.
+#[cfg(target_os = "linux")]
+pub fn mount(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: u64,
+    data: Option<&str>,
+) -> io::Result<()> {
+    let c_source = c_string("mount source", source)?;
+    let c_target = c_string("mount target", target)?;
+    let c_fstype = c_string("mount fstype", fstype)?;
+    let c_data = match data {
+        Some(value) => Some(c_string("mount data", value)?),
+        None => None,
+    };
+    let data_ptr = c_data
+        .as_ref()
+        .map_or(std::ptr::null(), |value| value.as_ptr().cast());
+    // SAFETY: all three C strings and the optional data string are valid,
+    // NUL-terminated, and live for the duration of the call. The kernel copies
+    // the strings and does not keep the pointers after mount(2) returns.
+    let rc = unsafe {
+        libc::mount(
+            c_source.as_ptr(),
+            c_target.as_ptr(),
+            c_fstype.as_ptr(),
+            flags as libc::c_ulong,
+            data_ptr,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Non-Linux stub: mounting is only available in the Linux VM.
+#[cfg(not(target_os = "linux"))]
+pub fn mount(
+    _source: &str,
+    _target: &str,
+    _fstype: &str,
+    _flags: u64,
+    _data: Option<&str>,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "mount is only available on Linux",
+    ))
+}
+
+/// Set the kernel host name.
+#[cfg(target_os = "linux")]
+pub fn sethostname(name: &str) -> io::Result<()> {
+    let c_name = c_string("hostname", name)?;
+    // SAFETY: c_name is a valid C string that lives through the call; the
+    // length covers exactly the bytes before the trailing NUL.
+    let rc = unsafe { libc::sethostname(c_name.as_ptr(), name.len()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Non-Linux stub: sethostname is only available on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn sethostname(_name: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "sethostname is only available on Linux",
+    ))
+}
+
+/// Load one kernel module file with `finit_module(2)`.
+///
+/// Parameters are passed as an empty string for normal modules.
+#[cfg(target_os = "linux")]
+pub fn load_module(path: &Path, parameters: &str) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::File::open(path)?;
+    let c_params = c_string("module parameters", parameters)?;
+    // SAFETY: `file` owns a valid open read-only descriptor for the duration
+    // of the call, and `c_params` is a valid NUL-terminated string. The kernel
+    // reads the module image from the descriptor and copies the parameters
+    // string; it does not retain either pointer after the syscall returns.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_finit_module,
+            file.as_raw_fd(),
+            c_params.as_ptr(),
+            0 as libc::c_int,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Non-Linux stub: module loading is only available on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn load_module(_path: &Path, _parameters: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "module loading is only available on Linux",
+    ))
+}
+
+/// Flush dirty file data to storage (Linux `sync(2)`).
+#[cfg(target_os = "linux")]
+pub fn sync_filesystems() {
+    // SAFETY: sync(2) takes no pointers and has no memory-safety preconditions.
+    unsafe {
+        libc::sync();
+    }
+}
+
+/// Re-read the partition table of a block device (Linux `BLKRRPART`).
+#[cfg(target_os = "linux")]
+pub fn reread_partition_table(path: &str) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::File::open(path)?;
+    // SAFETY: `file` owns a valid open block-device descriptor. BLKRRPART
+    // takes no pointer argument and only asks the kernel to re-read the
+    // partition table from that device; the fd stays open for the call.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKRRPART as _, 0 as libc::c_int) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Non-Linux stub: partition table re-read is Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub fn reread_partition_table(_path: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "reread_partition_table is only available on Linux",
+    ))
+}
+
+/// Non-Linux stub: no filesystem sync is needed on the host.
+#[cfg(not(target_os = "linux"))]
+pub fn sync_filesystems() {}
+
+#[cfg(target_os = "linux")]
+const BLKRRPART: libc::c_ulong = 0x125F;
+
+/// Result of applying the desktop-session sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxStatus {
+    /// Landlock ABI version reported by the running kernel.
+    pub landlock_abi: u32,
+}
+
+/// Apply the desktop-session sandbox before the session opens devices or
+/// builds the desktop: `PR_SET_NO_NEW_PRIVS`, a Landlock filesystem policy,
+/// and a seccomp-bpf denylist.
+///
+/// The policy only grants read/execute access to the root filesystem,
+/// read/write/ioctl access to `/dev` (device nodes stay protected by their
+/// ownership and mode), and read/write access to `/home/rusty` and `/tmp`.
+/// The seccomp filter rejects privileged and dangerous syscalls with `EPERM`
+/// (and returns `ENOSYS` for `clone3` so libc falls back to `clone`).
+#[cfg(target_os = "linux")]
+pub fn harden_session() -> io::Result<SandboxStatus> {
+    // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1) takes scalar arguments and has no
+    // pointer preconditions. It must be set before Landlock and seccomp.
+    let rc = unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let landlock_abi = apply_landlock()?;
+    install_session_seccomp()?;
+    Ok(SandboxStatus { landlock_abi })
+}
+
+/// Non-Linux stub: the desktop session sandbox is Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub fn harden_session() -> io::Result<SandboxStatus> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "session sandbox is only available on Linux",
+    ))
+}
+
+/// Apply an additional, stricter Landlock layer for a Terminal app profile.
+/// The session seccomp filter is inherited; this layer denies raw display and
+/// input device access while keeping the shell, home, `/tmp`, and restore
+/// backups readable. Call after `harden_session`.
+#[cfg(target_os = "linux")]
+pub fn harden_terminal_app() -> io::Result<SandboxStatus> {
+    // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1) takes scalar arguments and has no
+    // pointer preconditions. It is already set by the session; setting it
+    // again is harmless and keeps the helper safe if invoked alone.
+    let rc = unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let abi = landlock_abi()?;
+    // Optional rules (for example `/home/.rustyos-backups` before the first
+    // reset backup exists) are omitted when their path is absent. Required
+    // session paths are always present; only Terminal's extra read rule is
+    // optional.
+    let rules = landlock_terminal_rules(abi)
+        .into_iter()
+        .filter(|(path, _)| std::path::Path::new(path).exists())
+        .collect();
+    apply_landlock_rules(abi, rules)?;
+    Ok(SandboxStatus { landlock_abi: abi })
+}
+
+/// Non-Linux stub: the app sandbox is Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub fn harden_terminal_app() -> io::Result<SandboxStatus> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "app sandbox is only available on Linux",
+    ))
+}
+
+/// Apply and self-check the display/input broker sandbox. The broker is the
+/// only process that keeps access to `/dev`; it runs as uid 1001 and talks to
+/// the desktop over `/run/rustyos` sockets and a shared frame file.
+#[cfg(target_os = "linux")]
+pub fn harden_broker() -> io::Result<SandboxStatus> {
+    // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1) takes scalar arguments and has no
+    // pointer preconditions. It must be set before Landlock and seccomp.
+    let rc = unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let abi = landlock_abi()?;
+    let rules = landlock_broker_rules(abi)
+        .into_iter()
+        .filter(|(path, _)| std::path::Path::new(path).exists())
+        .collect();
+    apply_landlock_rules(abi, rules)?;
+    install_session_seccomp()?;
+    Ok(SandboxStatus { landlock_abi: abi })
+}
+
+/// Non-Linux stub: the broker sandbox is Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub fn harden_broker() -> io::Result<SandboxStatus> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "broker sandbox is only available on Linux",
+    ))
+}
+
+/// Apply and self-check a named per-app Landlock profile on top of the
+/// session policy. Supported profiles: `terminal`, `files`, `notes`,
+/// `settings`, `calculator`, and `gallery`. Returns `None` for an unknown
+/// profile.
+#[cfg(target_os = "linux")]
+pub fn harden_app(profile: &str) -> io::Result<Option<SandboxStatus>> {
+    // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1) takes scalar arguments and has no
+    // pointer preconditions. The session already set it; setting it again is
+    // harmless and keeps the helper safe if invoked alone.
+    let rc = unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let abi = landlock_abi()?;
+    let Some(rules) = landlock_app_rules(profile, abi) else {
+        return Ok(None);
+    };
+    let rules = rules
+        .into_iter()
+        .filter(|(path, _)| std::path::Path::new(path).exists())
+        .collect();
+    apply_landlock_rules(abi, rules)?;
+    Ok(Some(SandboxStatus { landlock_abi: abi }))
+}
+
+/// Non-Linux stub: the app sandbox is Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub fn harden_app(_profile: &str) -> io::Result<Option<SandboxStatus>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "app sandbox is only available on Linux",
+    ))
+}
+
+/// Effective UID of the peer connected over a Unix domain socket
+/// (`SO_PEERCRED`). Returns a Linux `EPERM`/`ENOTSUP` error as `io::Error`.
+#[cfg(target_os = "linux")]
+pub fn unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is a valid writable ucred and `len` points to its size;
+    // getsockopt(SO_PEERCRED) writes at most that many bytes into `cred`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(cred.uid)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Non-Linux stub: Unix peer credentials are Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub fn unix_peer_uid(_stream: &std::ffi::c_void) -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "peer credentials are only available on Linux",
+    ))
+}
+
+/// Probe that the seccomp filter blocks `unshare(0)`. Before the filter this
+/// syscall succeeds; with the sandbox it returns `EPERM`.
+#[cfg(target_os = "linux")]
+pub fn probe_seccomp_denied() -> io::Result<()> {
+    // SAFETY: unshare(0) takes a scalar flags value and no pointers. With
+    // flags == 0 it has no side effects beyond the permission check.
+    let rc = unsafe { libc::syscall(SYS_UNSHARE, 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Non-Linux stub: there is no seccomp filter on the host.
+#[cfg(not(target_os = "linux"))]
+pub fn probe_seccomp_denied() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "seccomp probe is only available on Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+#[cfg(target_os = "linux")]
+const PR_SET_SECCOMP: libc::c_int = 22;
+#[cfg(target_os = "linux")]
+const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+#[cfg(target_os = "linux")]
+const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+#[cfg(target_os = "linux")]
+const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+#[cfg(target_os = "linux")]
+const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+#[cfg(target_os = "linux")]
+const SYS_UNSHARE: libc::c_long = 272;
+#[cfg(target_os = "linux")]
+const LANDLOCK_CREATE_RULESET_VERSION: libc::c_long = 1 << 0;
+#[cfg(target_os = "linux")]
+const LANDLOCK_RULE_PATH_BENEATH: libc::c_long = 1;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_HANDLED_ABI1: u64 = (1 << 13) - 1;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+
+// Shared Landlock/seccomp helpers are also compiled for host unit tests.
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+
+/// Landlock filesystem access bits handled for the given ABI version. Bits
+/// the running kernel does not know are left unhandled by Landlock.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_handled_access(abi: u32) -> u64 {
+    let mut handled = LANDLOCK_HANDLED_ABI1;
+    if abi >= 2 {
+        handled |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if abi >= 3 {
+        handled |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    if abi >= 5 {
+        handled |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+    }
+    handled
+}
+
+/// Full read/write filesystem rights used for the user home and `/tmp` rules.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_writable_access(abi: u32) -> u64 {
+    let handled = landlock_handled_access(abi);
+    let mut writable = LANDLOCK_ACCESS_FS_EXECUTE
+        | LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_READ_DIR
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_MAKE_SOCK
+        | LANDLOCK_ACCESS_FS_MAKE_FIFO
+        | LANDLOCK_ACCESS_FS_MAKE_SYM;
+    if handled & LANDLOCK_ACCESS_FS_REFER != 0 {
+        writable |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if handled & LANDLOCK_ACCESS_FS_TRUNCATE != 0 {
+        writable |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    writable
+}
+
+/// Landlock path rules for the desktop session: read-only root, read/write
+/// user home and `/tmp`, and read/write access to the broker channel
+/// directory `/run/rustyos`. The session has no `/dev` grant; only the broker
+/// process keeps display and input device access. Creating device nodes and
+/// writing anywhere else remain denied by Landlock.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_rules(abi: u32) -> Vec<(&'static str, u64)> {
+    let read_only =
+        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let writable = landlock_writable_access(abi);
+    let channel =
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    vec![
+        ("/", read_only),
+        // The session has no broad /dev grant, but /dev/null stays usable for
+        // shell redirection and for stacking the per-app profiles.
+        (
+            "/dev/null",
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+        ),
+        ("/home/rusty", writable),
+        ("/tmp", writable),
+        ("/run/rustyos", channel),
+    ]
+}
+
+/// Landlock path rules for the display/input broker. It keeps the device
+/// access removed from the session and can write only its channel directory.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_broker_rules(abi: u32) -> Vec<(&'static str, u64)> {
+    let handled = landlock_handled_access(abi);
+    let read_only =
+        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let mut device =
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    if handled & LANDLOCK_ACCESS_FS_IOCTL_DEV != 0 {
+        device |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+    }
+    let mut channel = LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_READ_DIR
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_MAKE_SOCK;
+    if handled & LANDLOCK_ACCESS_FS_TRUNCATE != 0 {
+        channel |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    vec![
+        ("/", read_only),
+        ("/dev", device),
+        ("/run/rustyos", channel),
+    ]
+}
+
+/// Stricter Landlock rules for the Terminal app profile: executable files
+/// under `/` may run, `/init` is readable and executable for the
+/// `rustyos-restore`/`rustyos-install` aliases, and only the listed
+/// directories are readable. Raw `/dev` nodes other than `/dev/null` are not
+/// accessible. Local and off-disk reset backups are readable so
+/// `rustyos-restore` continues to work inside Terminal.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_terminal_rules(abi: u32) -> Vec<(&'static str, u64)> {
+    let read_only =
+        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let read_dir = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let writable = landlock_writable_access(abi);
+    vec![
+        ("/", LANDLOCK_ACCESS_FS_EXECUTE),
+        // `/bin/rustyos-restore` and `/bin/rustyos-install` are symlinks to
+        // `/init`; grant the init binary directly so restore/install tools run
+        // inside Terminal while other root-level files stay non-executable.
+        (
+            "/init",
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE,
+        ),
+        ("/bin", read_only),
+        ("/sbin", read_only),
+        ("/usr", read_only),
+        ("/lib", read_only),
+        ("/etc", read_dir),
+        ("/proc", read_dir),
+        ("/sys", read_dir),
+        ("/home/rusty", writable),
+        ("/tmp", writable),
+        ("/home/.rustyos-backups", read_dir),
+        ("/mnt/backup/rustyos-backups", read_dir),
+        (
+            "/dev/null",
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+        ),
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn app_read_only_tools() -> u64 {
+    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+}
+
+/// Profile rules for the Files app helper: read-only root for navigation,
+/// create/read/write only under `/home/rusty`, and `/dev/null` only.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_files_rules(abi: u32) -> Vec<(&'static str, u64)> {
+    let read_dir = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let writable = landlock_writable_access(abi);
+    vec![
+        // The root itself is listable for navigation, but files are readable
+        // only under the explicit trees below; `/dev/zero` and other raw
+        // device nodes stay unreachable.
+        ("/", LANDLOCK_ACCESS_FS_READ_DIR),
+        (
+            "/init",
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE,
+        ),
+        ("/bin", app_read_only_tools()),
+        ("/sbin", app_read_only_tools()),
+        ("/usr", app_read_only_tools()),
+        ("/lib", app_read_only_tools()),
+        ("/etc", read_dir),
+        ("/proc", read_dir),
+        ("/sys", read_dir),
+        ("/home/rusty", writable),
+        (
+            "/dev/null",
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+        ),
+    ]
+}
+
+/// Profile rules for the Notes app helper: tools and `/home/rusty` are
+/// readable, but writes go only to Documents and Projects.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_notes_rules(abi: u32) -> Vec<(&'static str, u64)> {
+    let read_dir = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let writable = landlock_writable_access(abi);
+    vec![
+        ("/", LANDLOCK_ACCESS_FS_EXECUTE),
+        (
+            "/init",
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE,
+        ),
+        ("/bin", app_read_only_tools()),
+        ("/sbin", app_read_only_tools()),
+        ("/usr", app_read_only_tools()),
+        ("/lib", app_read_only_tools()),
+        ("/etc", read_dir),
+        ("/proc", read_dir),
+        ("/sys", read_dir),
+        ("/home/rusty", read_dir),
+        ("/home/rusty/Documents", writable),
+        ("/home/rusty/Projects", writable),
+        (
+            "/dev/null",
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+        ),
+    ]
+}
+
+/// Profile rules for the Settings app helper: only the RustyOS config
+/// directory is writable.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_settings_rules(abi: u32) -> Vec<(&'static str, u64)> {
+    let read_dir = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let writable = landlock_writable_access(abi);
+    vec![
+        ("/", LANDLOCK_ACCESS_FS_EXECUTE),
+        (
+            "/init",
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE,
+        ),
+        ("/bin", app_read_only_tools()),
+        ("/sbin", app_read_only_tools()),
+        ("/usr", app_read_only_tools()),
+        ("/lib", app_read_only_tools()),
+        ("/etc", read_dir),
+        ("/proc", read_dir),
+        ("/sys", read_dir),
+        ("/home/rusty", read_dir),
+        ("/home/rusty/.config/rustyos", writable),
+        (
+            "/dev/null",
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+        ),
+    ]
+}
+
+/// Profile rules for Calculator and Gallery: read-only tools, no writable
+/// user paths except `/dev/null`.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_readonly_app_rules(_abi: u32) -> Vec<(&'static str, u64)> {
+    let read_dir = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    vec![
+        ("/", LANDLOCK_ACCESS_FS_EXECUTE),
+        (
+            "/init",
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE,
+        ),
+        ("/bin", app_read_only_tools()),
+        ("/sbin", app_read_only_tools()),
+        ("/usr", app_read_only_tools()),
+        ("/lib", app_read_only_tools()),
+        ("/etc", read_dir),
+        ("/proc", read_dir),
+        ("/sys", read_dir),
+        (
+            "/dev/null",
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+        ),
+    ]
+}
+
+/// Resolve a per-app Landlock profile name to its rules.
+#[cfg(any(target_os = "linux", test))]
+pub fn landlock_app_rules(profile: &str, abi: u32) -> Option<Vec<(&'static str, u64)>> {
+    match profile {
+        "terminal" => Some(landlock_terminal_rules(abi)),
+        "files" => Some(landlock_files_rules(abi)),
+        "notes" => Some(landlock_notes_rules(abi)),
+        "settings" => Some(landlock_settings_rules(abi)),
+        "calculator" | "gallery" => Some(landlock_readonly_app_rules(abi)),
+        _ => None,
+    }
+}
+
+/// One classic BPF instruction for the seccomp filter (`struct sock_filter`).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct BpfInstruction {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+const BPF_LD_W_ABS: u16 = 0x20;
+#[cfg(any(target_os = "linux", test))]
+const BPF_JMP_JEQ_K: u16 = 0x15;
+#[cfg(any(target_os = "linux", test))]
+const BPF_ALU_AND_K: u16 = 0x54;
+#[cfg(any(target_os = "linux", test))]
+const BPF_RET_K: u16 = 0x06;
+#[cfg(any(target_os = "linux", test))]
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+#[cfg(any(target_os = "linux", test))]
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+#[cfg(any(target_os = "linux", test))]
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+#[cfg(any(target_os = "linux", test))]
+const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+#[cfg(any(target_os = "linux", test))]
+const SYSCALL_EPERM: u32 = 1;
+#[cfg(any(target_os = "linux", test))]
+const SYSCALL_ENOSYS: u32 = 38;
+#[cfg(any(target_os = "linux", test))]
+const SYS_CLONE: u32 = 56;
+#[cfg(any(target_os = "linux", test))]
+const SYS_CLONE3: u32 = 435;
+/// `CLONE_NEW*` namespace flags that the session may not pass to `clone`.
+#[cfg(any(target_os = "linux", test))]
+const CLONE_NAMESPACE_FLAGS: u32 = 0x7E02_0000;
+
+/// Syscalls refused by the session seccomp filter (x86-64 syscall numbers).
+/// The filter is a denylist so normal BusyBox shell commands and Rust thread
+/// creation keep working; Landlock restricts filesystem access separately.
+#[cfg(any(target_os = "linux", test))]
+const SESSION_DENIED_SYSCALLS: &[u32] = &[
+    101, // ptrace
+    103, // syslog
+    135, // personality
+    154, // modify_ldt
+    155, // pivot_root
+    159, // adjtimex
+    161, // chroot
+    163, // acct
+    164, // settimeofday
+    165, // mount
+    166, // umount2
+    167, // swapon
+    168, // swapoff
+    169, // reboot
+    170, // sethostname
+    171, // setdomainname
+    172, // iopl
+    173, // ioperm
+    174, // create_module
+    175, // init_module
+    176, // delete_module
+    177, // get_kernel_syms
+    178, // query_module
+    179, // quotactl
+    180, // nfsservctl
+    212, // lookup_dcookie
+    227, // clock_settime
+    246, // kexec_load
+    248, // add_key
+    249, // request_key
+    250, // keyctl
+    272, // unshare
+    298, // perf_event_open
+    300, // fanotify_init
+    301, // fanotify_mark
+    304, // open_by_handle_at
+    305, // clock_adjtime
+    308, // setns
+    310, // process_vm_readv
+    311, // process_vm_writev
+    312, // kcmp
+    313, // finit_module
+    320, // kexec_file_load
+    321, // bpf
+    323, // userfaultfd
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    438, // pidfd_getfd
+    442, // mount_setattr
+    443, // quotactl_fd
+    447, // memfd_secret
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn bpf_stmt(code: u16, k: u32) -> BpfInstruction {
+    BpfInstruction {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> BpfInstruction {
+    BpfInstruction { code, jt, jf, k }
+}
+
+/// Build the seccomp-bpf program: check the architecture, return `EPERM` for
+/// denied syscalls, return `ENOSYS` for `clone3`, reject namespace flags on
+/// `clone`, and allow everything else.
+#[cfg(any(target_os = "linux", test))]
+fn session_seccomp_filter() -> Vec<BpfInstruction> {
+    // struct seccomp_data { int nr; __u32 arch; ... }: arch is at offset 4.
+    let mut filter = vec![
+        bpf_stmt(BPF_LD_W_ABS, 4),
+        bpf_jump(BPF_JMP_JEQ_K, AUDIT_ARCH_X86_64, 1, 0),
+        bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+        bpf_stmt(BPF_LD_W_ABS, 0),
+    ];
+    for &nr in SESSION_DENIED_SYSCALLS {
+        filter.push(bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1));
+        filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM));
+    }
+    // clone3 takes a pointer to clone_args, which seccomp cannot inspect.
+    // Refuse it with ENOSYS so libc falls back to clone, whose flags are
+    // checked below.
+    filter.push(bpf_jump(BPF_JMP_JEQ_K, SYS_CLONE3, 0, 1));
+    filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_ENOSYS));
+    // clone(flags, ...): args[0] is at offset 16; reject namespace flags.
+    filter.push(bpf_jump(BPF_JMP_JEQ_K, SYS_CLONE, 0, 4));
+    filter.push(bpf_stmt(BPF_LD_W_ABS, 16));
+    filter.push(bpf_stmt(BPF_ALU_AND_K, CLONE_NAMESPACE_FLAGS));
+    filter.push(bpf_jump(BPF_JMP_JEQ_K, 0, 1, 0));
+    filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM));
+    filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    filter
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const BpfInstruction,
+}
+
+#[cfg(target_os = "linux")]
+fn landlock_add_path_rule(ruleset_fd: i32, path: &str, allowed_access: u64) -> io::Result<()> {
+    let c_path = c_string("landlock path", path)?;
+    // SAFETY: c_path is a valid NUL-terminated string; open(2) only reads it
+    // during the call and returns an owned descriptor or -1.
+    let path_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if path_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // struct landlock_path_beneath_attr is packed: __u64 allowed_access,
+    // __s32 parent_fd (12 bytes). Build the bytes explicitly to avoid layout
+    // assumptions.
+    let mut attr = [0u8; 12];
+    attr[0..8].copy_from_slice(&allowed_access.to_le_bytes());
+    attr[8..12].copy_from_slice(&path_fd.to_le_bytes());
+    // SAFETY: path_fd is an open O_PATH descriptor for the duration of the
+    // call, and attr is a valid 12-byte packed landlock_path_beneath_attr.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            attr.as_ptr(),
+            0 as libc::c_int,
+        )
+    };
+    let result = if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: path_fd was returned by open(2) above and is not used again.
+    let _ = unsafe { libc::close(path_fd) };
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn landlock_abi() -> io::Result<u32> {
+    // SAFETY: a null attribute pointer with size 0 and VERSION flag asks the
+    // kernel for the supported Landlock ABI; no memory is dereferenced.
+    let abi_raw = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            0 as libc::c_long,
+            0 as libc::c_long,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if abi_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let abi = u32::try_from(abi_raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Landlock ABI"))?;
+    if abi < 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Landlock ABI is zero",
+        ));
+    }
+    Ok(abi)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_landlock_rules(abi: u32, rules: Vec<(&'static str, u64)>) -> io::Result<()> {
+    let handled = landlock_handled_access(abi);
+    let attr = handled.to_le_bytes();
+    // SAFETY: attr is a valid 8-byte landlock_ruleset_attr containing only
+    // handled_access_fs; the kernel copies it and returns a ruleset fd.
+    let fd_raw = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            attr.as_ptr(),
+            attr.len() as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
+    if fd_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ruleset_fd = i32::try_from(fd_raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Landlock ruleset fd"))?;
+
+    let mut rules_result = Ok(());
+    for (path, allowed) in rules {
+        if let Err(error) = landlock_add_path_rule(ruleset_fd, path, allowed) {
+            rules_result = Err(error);
+            break;
+        }
+    }
+    if rules_result.is_ok() {
+        // SAFETY: ruleset_fd is an open Landlock ruleset with our rules, and
+        // PR_SET_NO_NEW_PRIVS is already set, so restrict_self may enforce it.
+        let rc =
+            unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0 as libc::c_long) };
+        if rc < 0 {
+            rules_result = Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: ruleset_fd was returned by landlock_create_ruleset(2) above and
+    // is not used after this close.
+    let _ = unsafe { libc::close(ruleset_fd) };
+    rules_result
+}
+
+#[cfg(target_os = "linux")]
+fn apply_landlock() -> io::Result<u32> {
+    let abi = landlock_abi()?;
+    apply_landlock_rules(abi, landlock_rules(abi))?;
+    Ok(abi)
+}
+
+#[cfg(target_os = "linux")]
+fn install_session_seccomp() -> io::Result<()> {
+    let filter = session_seccomp_filter();
+    let len = u16::try_from(filter.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "seccomp filter too large"))?;
+    let prog = SockFprog {
+        len,
+        filter: filter.as_ptr(),
+    };
+    // SAFETY: prog points to a valid BPF instruction array that lives through
+    // the prctl call; the kernel copies the filter and retains no pointer.
+    let rc = unsafe {
+        libc::prctl(
+            PR_SET_SECCOMP,
+            SECCOMP_MODE_FILTER,
+            &prog as *const SockFprog as libc::c_ulong,
+        )
+    };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nul_bytes_are_rejected_before_the_syscall() {
+        assert!(c_string("value", "has\0nul").is_err());
+        assert!(c_string("value", "plain").is_ok());
+    }
+
+    #[test]
+    fn landlock_handled_bits_follow_the_abi() {
+        assert_eq!(landlock_handled_access(1), 0x1fff);
+        assert_eq!(landlock_handled_access(2), 0x3fff);
+        assert_eq!(landlock_handled_access(3), 0x7fff);
+        assert_eq!(landlock_handled_access(4), 0x7fff);
+        assert_eq!(landlock_handled_access(5), 0xffff);
+        assert_eq!(landlock_handled_access(6), 0xffff);
+    }
+
+    #[test]
+    fn landlock_rules_keep_root_read_only_and_limit_writes() {
+        let rules = landlock_rules(6);
+        let rule = |path: &str| rules.iter().find(|(p, _)| *p == path).expect("rule").1;
+        assert_eq!(
+            rule("/"),
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+        );
+        assert_eq!(rule("/") & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert!(
+            rules.iter().all(|(path, _)| *path != "/dev"),
+            "session must not keep broad /dev access when the broker owns devices"
+        );
+        assert_eq!(
+            rule("/dev/null"),
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE
+        );
+        for path in ["/home/rusty", "/tmp"] {
+            let access = rule(path);
+            assert_ne!(access & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+            assert_ne!(access & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+            assert_ne!(access & LANDLOCK_ACCESS_FS_REFER, 0);
+            assert_eq!(access & (1 << 6), 0, "device creation stays denied");
+            assert_eq!(access & (1 << 11), 0, "block device creation stays denied");
+        }
+        let channel = rule("/run/rustyos");
+        assert_ne!(channel & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert_eq!(channel & LANDLOCK_ACCESS_FS_MAKE_REG, 0);
+        // Older ABIs do not know REFER/TRUNCATE/IOCTL_DEV; rules omit them.
+        let old = landlock_rules(1);
+        let root = old.iter().find(|(p, _)| *p == "/").expect("root").1;
+        assert_eq!(root & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        let home = old
+            .iter()
+            .find(|(p, _)| *p == "/home/rusty")
+            .expect("home")
+            .1;
+        assert_eq!(
+            home & (LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_TRUNCATE),
+            0
+        );
+    }
+
+    #[test]
+    fn broker_rules_keep_device_access_and_channel_only() {
+        let rules = landlock_broker_rules(6);
+        let rule = |path: &str| rules.iter().find(|(p, _)| *p == path).expect("rule").1;
+        assert_ne!(rule("/dev") & LANDLOCK_ACCESS_FS_IOCTL_DEV, 0);
+        assert_ne!(rule("/dev") & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert_ne!(rule("/run/rustyos") & LANDLOCK_ACCESS_FS_MAKE_SOCK, 0);
+        assert_eq!(
+            rule("/"),
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+        );
+        assert!(rules.iter().all(|(path, _)| *path != "/home/rusty"));
+    }
+
+    #[test]
+    fn terminal_app_rules_deny_raw_devices_but_keep_home_and_restore() {
+        let rules = landlock_terminal_rules(6);
+        let rule = |path: &str| rules.iter().find(|(p, _)| *p == path).map(|(_, a)| *a);
+        assert!(
+            rule("/dev").is_none(),
+            "terminal must not get broad /dev access"
+        );
+        assert_eq!(
+            rule("/dev/null"),
+            Some(LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
+        );
+        assert_eq!(rule("/"), Some(LANDLOCK_ACCESS_FS_EXECUTE));
+        assert_eq!(
+            rule("/init"),
+            Some(LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE)
+        );
+        let home = rule("/home/rusty").expect("home rule");
+        assert_ne!(home & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        let backups = rule("/home/.rustyos-backups").expect("backup read rule");
+        assert_ne!(backups & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+        assert_eq!(backups & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        let offdisk = rule("/mnt/backup/rustyos-backups").expect("offdisk read rule");
+        assert_ne!(offdisk & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+        assert_eq!(offdisk & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+    }
+
+    #[test]
+    fn app_profiles_limit_writes_by_app() {
+        let rule = |profile: &str, path: &str| {
+            landlock_app_rules(profile, 6)
+                .expect("profile")
+                .into_iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, access)| access)
+        };
+        // Files can write home but not /tmp or devices, and root navigation
+        // does not grant read access to raw device nodes such as /dev/zero.
+        assert!(rule("files", "/home/rusty").unwrap() & LANDLOCK_ACCESS_FS_WRITE_FILE != 0);
+        assert!(rule("files", "/tmp").is_none());
+        assert!(rule("files", "/dev").is_none());
+        assert_eq!(rule("files", "/"), Some(LANDLOCK_ACCESS_FS_READ_DIR));
+        for profile in ["notes", "settings", "calculator", "gallery"] {
+            assert_eq!(
+                rule(profile, "/"),
+                Some(LANDLOCK_ACCESS_FS_EXECUTE),
+                "{profile} root rule must not grant read access to /dev/zero"
+            );
+        }
+        assert_eq!(
+            rule("files", "/dev/null"),
+            Some(LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
+        );
+        // Notes can write Documents and Projects, not home root or /tmp.
+        assert!(
+            rule("notes", "/home/rusty/Documents").unwrap() & LANDLOCK_ACCESS_FS_WRITE_FILE != 0
+        );
+        assert!(
+            rule("notes", "/home/rusty/Projects").unwrap() & LANDLOCK_ACCESS_FS_WRITE_FILE != 0
+        );
+        assert_eq!(
+            rule("notes", "/home/rusty").unwrap() & LANDLOCK_ACCESS_FS_WRITE_FILE,
+            0
+        );
+        assert!(rule("notes", "/tmp").is_none());
+        // Settings writes only its config directory.
+        assert!(
+            rule("settings", "/home/rusty/.config/rustyos").unwrap()
+                & LANDLOCK_ACCESS_FS_WRITE_FILE
+                != 0
+        );
+        assert_eq!(
+            rule("settings", "/home/rusty").unwrap() & LANDLOCK_ACCESS_FS_WRITE_FILE,
+            0
+        );
+        // Calculator and Gallery are read-only.
+        for profile in ["calculator", "gallery"] {
+            let rules = landlock_app_rules(profile, 6).expect("profile");
+            assert!(rules
+                .iter()
+                .all(|(p, access)| *p == "/dev/null"
+                    || (access & LANDLOCK_ACCESS_FS_WRITE_FILE) == 0));
+        }
+        assert!(landlock_app_rules("unknown", 6).is_none());
+    }
+
+    #[test]
+    fn seccomp_filter_checks_arch_and_denies_dangerous_syscalls() {
+        let filter = session_seccomp_filter();
+        assert_eq!(std::mem::size_of::<BpfInstruction>(), 8);
+        assert!(filter.len() < u16::MAX as usize);
+        assert_eq!(filter[0], bpf_stmt(BPF_LD_W_ABS, 4));
+        assert_eq!(filter[1], bpf_jump(BPF_JMP_JEQ_K, AUDIT_ARCH_X86_64, 1, 0));
+        assert_eq!(filter[2], bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
+        assert_eq!(filter[3], bpf_stmt(BPF_LD_W_ABS, 0));
+        for nr in [101u32, 165, 169, 175, 272, 313, 321, 425, 442, 447] {
+            assert!(SESSION_DENIED_SYSCALLS.contains(&nr));
+            let pos = filter
+                .windows(2)
+                .position(|pair| {
+                    pair[0] == bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1)
+                        && pair[1] == bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM)
+                })
+                .unwrap_or_else(|| panic!("missing deny pair for syscall {nr}"));
+            assert!(pos > 3);
+        }
+        let tail = &filter[filter.len() - 8..];
+        assert_eq!(tail[0], bpf_jump(BPF_JMP_JEQ_K, SYS_CLONE3, 0, 1));
+        assert_eq!(
+            tail[1],
+            bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_ENOSYS)
+        );
+        assert_eq!(tail[2], bpf_jump(BPF_JMP_JEQ_K, SYS_CLONE, 0, 4));
+        assert_eq!(tail[3], bpf_stmt(BPF_LD_W_ABS, 16));
+        assert_eq!(tail[4], bpf_stmt(BPF_ALU_AND_K, CLONE_NAMESPACE_FLAGS));
+        assert_eq!(tail[5], bpf_jump(BPF_JMP_JEQ_K, 0, 1, 0));
+        assert_eq!(
+            tail[6],
+            bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM)
+        );
+        assert_eq!(tail[7], bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_stubs_report_unsupported() {
+        assert_eq!(
+            mount("proc", "/proc", "proc", 0, None)
+                .expect_err("must fail")
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            sethostname("rustyos").expect_err("must fail").kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            load_module(Path::new("x.ko"), "")
+                .expect_err("must fail")
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            reread_partition_table("/dev/vda")
+                .expect_err("must fail")
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        sync_filesystems();
+        assert_eq!(
+            harden_session().expect_err("must fail").kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            harden_terminal_app().expect_err("must fail").kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            harden_broker().expect_err("must fail").kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            harden_app("files").expect_err("must fail").kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            probe_seccomp_denied().expect_err("must fail").kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+}

@@ -1,0 +1,275 @@
+# Security Policy — 0.2 Desktop Preview
+
+RustyOS 0.2 is a development preview and has not been deployed. This file
+records the current security model and limitations; it is not a production
+security claim.
+
+## 0.2 scope
+
+- The image is a live BIOS- and UEFI-bootable x86-64 ISO tested only in QEMU. It has no network
+  configuration and no package manager. An optional 64 MiB
+  MBR-partitioned FAT16 data image (`rustyos-data.img`, partition type
+  `0x0E` at LBA 2048, larger sizes configurable 8..=1024 MiB) attached as
+  virtio-blk `/dev/vda` is mounted from `/dev/vda1` read/write as `/home`
+  for persistence. Init falls back to `/dev/vda` for legacy superfloppy
+  images. A blank ext4 install target can be made with
+  `rustyos-image-builder data --layout ext4 --size-mib <n>`; boot option
+  `rustyos.install=1` validates that the target is a block device, writes an
+  MBR only for a blank target (all-zero first sector) and requires
+  `BLKRRPART` to succeed, reuses an existing RustyOS layout (`0x83` at LBA
+  2048), refuses foreign partition tables, formats `/dev/vda1` with `mke2fs`,
+  runs `e2fsck`, and mounts ext4 with Unix permissions. Normal ext4 boots also
+  run `e2fsck -p` (with `-y` fallback) before mounting; a failed fsck skips
+  the read-write mount, logs `RUSTYOS_HOME_EXT4_SKIPPED`, and falls back to a
+  RAM `/home` so data is not mounted read-write after an uncorrected error.
+  Without a disk, or with `rustyos.persistence=off`, `/home` is a RAM tmpfs.
+  `/home/.rustyos-auth` is seeded as mode `0644` for the lock screen: it is
+  root-owned on ext4/tmpfs, while the vfat mount option `uid=1000` presents
+  it as uid 1000 on the FAT16 data disk.
+- `rustyos-init` runs as root PID 1 in an initramfs and acts as a small boot
+  supervisor. It mounts `proc`, `sysfs`, `devtmpfs`, `devpts`, and tmpfs
+  `/tmp` (mode `1777`) with direct `mount(2)` calls (through the marked
+  `rustyos-sys` FFI crate), sets the hostname with `sethostname(2)`, mounts
+  the data disk partition or tmpfs for `/home`, and loads the bundled
+  `virtio-gpu`, the display fallback drivers (`bochs`, `cirrus-qemu`,
+  `vboxvideo`, `vmwgfx`, `hyperv_drm`, `qxl`, `simpledrm`), `virtio_input`,
+  `evdev`, `psmouse`, xHCI/EHCI/OHCI/UHCI, `usbhid`, `hid-generic`,
+  `virtio_blk`, `vfat`, and `nls_*` modules with `finit_module(2)` in
+  `modules.dep` order (BusyBox `modprobe` fallback; display drivers for
+  absent hardware are skipped on `ENODEV`).
+- For the default desktop, PID 1 grants device access (`root:rusty`, mode
+  `0660`) to `/dev/dri/card0`, `/dev/dri/renderD128`, `/dev/fb0`, and
+  `/dev/input/event*`, creates `/run/rustyos` (`0770`, `root:rusty`), and
+  starts a display/input broker as uid 1001 gid 1000 before the session. The
+  broker applies its own Landlock + seccomp policy limited to `/dev` and
+  `/run/rustyos`, probes `/proc/self/comm`, `unshare(0)`, and a write outside
+  its policy (all blocked), and opens the framebuffer and input devices. PID 1
+  then spawns a separate session process using
+  `CommandExt::uid(1000)`/`gid(1000)`; the session connects to the broker over
+  `/run/rustyos/display.sock` and `input.sock` (checked with `SO_PEERCRED` for
+  uid 1000), writes RGBA frames to `/run/rustyos/frame.bin`, and sends
+  checksummed `FRAME` requests. The broker verifies the geometry and checksum,
+  copies the frame into the framebuffer, and presents it. PID 1 waits for the
+  session's exit code (`10` PowerOff, `11` Reboot, `12` no display, `13`
+  failed self-test, `14` sandbox failure) and syncs plus powers off/reboots.
+  The desktop shell, window manager, and settings run as non-root `rusty`
+  (uid/gid 1000) in that session; input arrives through the broker.
+- The session applies a kernel-enforced sandbox before building the desktop
+  or opening the broker channel: it sets `PR_SET_NO_NEW_PRIVS`, enforces a
+  Landlock filesystem policy (read/execute on `/`; read/write on
+  `/run/rustyos` and `/dev/null`; read/write/execute plus create, remove,
+  rename, and truncate on `/home/rusty` and `/tmp`; there is no broad `/dev`
+  rule, and creating device nodes and writing elsewhere are denied), and
+  installs a seccomp-bpf denylist. The filter kills non-x86-64
+  syscall ABI attempts, returns `EPERM` for privileged or dangerous syscalls
+  (mount family, module load/unload, reboot/kexec, ptrace/process-vm,
+  keyring, bpf, perf, userfaultfd, io_uring, new mount API, namespace
+  syscalls, hostname/time changes, and similar), returns `ENOSYS` for
+  `clone3`, and returns `EPERM` for namespace flags passed to `clone`. The
+  session logs `RUSTYOS_SANDBOX applied=landlock+seccomp ...`, probes a write
+  open of `/proc/self/comm` (DAC-allowed, Landlock-denied) and `unshare(0)`
+  (seccomp-denied), and fails closed with exit code `14` if hardening or the
+  probes fail. The normal desktop starts on a lock screen; the fresh-image
+  password is `rusty`, stored only as a salted iterated SHA-256 hash in
+  `/home/.rustyos-auth` (4096 rounds). The lock hides the desktop and consumes
+  input; it is a UI gate, not a secure login service. The hash file is
+  readable by uid 1000 and the guest console is trusted; passwords are not
+  logged. `rustyos.lock=0` skips the lock screen for debug/automated boots.
+  Terminal commands inherit the session policy and run through
+  `rustyos-init --app-sandbox terminal`, which adds a stricter Landlock layer
+  for uid 1000: execute under `/`, read/execute on `/init` (for the
+  `rustyos-restore` and `rustyos-install` aliases), `/bin`, `/sbin`, `/usr`,
+  `/lib`, read-only on `/etc`, `/proc`, `/sys` and `/home/.rustyos-backups`,
+  read/write on `/home/rusty`, `/tmp`, and `/dev/null` only; both
+  `/home/.rustyos-backups` and `/mnt/backup/rustyos-backups` are readable.
+  Raw device nodes (`/dev/zero`, `/dev/dri/card0`, `/dev/input/event*`) are
+  denied to Terminal commands and to the session, which has no `/dev` rule;
+  only the broker opens them. `/dev/zero` is probed blocked (a non-permission
+  error fails the probe) and the helper status is logged as
+  `RUSTYOS_APP_SANDBOX`. The same helper supports additive `files`, `notes`,
+  `settings`, `calculator`, and `gallery` profiles: Files may write only
+  `/home/rusty`, Notes only `Documents`/`Projects`, Settings only
+  `.config/rustyos`, and Calculator/Gallery are read-only; all keep
+  `/dev/null` and deny raw `/dev`. Files listing/read/mkdir, Notes save,
+  Settings save, and trash-folder creation run through helper ops
+  (`--list/--read/--mkdir/--write`); Calculator/Gallery profiles are exercised
+  by the self-test only. Smoke tests verify `/dev/zero` and `/dev/dri/card0`
+  denial, `/dev/null` access, Notes/Settings saves, Files listing, and
+  `rustyos-restore list` exit 0 through helpers; `echo x > /proc/self/comm`
+  exits 1.
+- The built-in **Terminal** app checks its effective UID from
+  `/proc/self/status`. In the default non-root session it runs
+  `/bin/busybox sh -c <cmd>` directly as `rusty`; BusyBox
+  `su -s /bin/sh rusty -c <cmd>` remains only as a fallback when launched
+  privileged. `/etc/passwd` and `/etc/group` define `rusty` (uid/gid 1000)
+  with an empty password in `/etc/shadow`; `root` is locked. Terminal still
+  has no command allow-list or mount namespace, and each per-app Landlock
+  profile is additive to the session layer, not a separate VFS namespace or
+  separate process. The session-wide Landlock + seccomp policy is a kernel
+  boundary around the desktop session; the per-app profiles narrow file
+  access for helper operations, but the shell process, app UI, uid 1000,
+  `/home/rusty`, and `/tmp` remain shared. The broker is a single client loop
+  that shares gid 1000 and device DAC group access (`root:rusty` `0660`) with
+  the session user; the session blocks raw device opens through Landlock, not
+  device ownership. There is no mount namespace, login manager with multiple
+  users, or service supervision, and the frame channel is a full-frame file
+  copy, not shared-memory zero-copy. The seccomp list is a denylist, not a
+  minimal allowlist. Do not expose the VM console or input devices to
+  untrusted users.
+- `rustyos.desktop=off` starts a BusyBox rescue shell as root with
+  `busybox setsid busybox cttyhack busybox sh -i` and a direct `sh -i` spawn
+  fallback, skipping persistence modules and `/home`. `rustyos.recovery=1`
+  loads persistence modules, runs `e2fsck` when the disk is ext4, mounts
+  `/home`, logs `RUSTYOS_RECOVERY_READY mode=rescue`, and starts the same
+  root shell. Both are explicit root debug/rescue escape hatches; use them
+  only on a trusted console. Root install commands (`rustyos-install`) are
+  intended for the recovery shell or `rustyos.install=1`.
+- Input is read and display output is driven only by the uid 1001 broker: it
+  reads `/dev/input/event*` through `rustyos-linux-input` and presents
+  through `framebuffer` (DRM/KMS `/dev/dri/card0` with double-buffered page
+  flips, `DIRTYFB` fallback, and `/dev/fb0` fallback). These three crates (`rustyos-sys`, `framebuffer`,
+  `rustyos-linux-input`) are marked FFI boundaries and allow `unsafe`; every
+  unsafe block has a `// SAFETY:` comment. All other crates and binary targets
+  use `#![forbid(unsafe_code)]`.
+- Notes and Files read/write UTF-8 text under `/home/rusty`. On the data disk
+  the filesystem is plain MBR-partitioned FAT16 mounted with
+  `uid=1000,gid=1000,umask=022,shortname=mixed,iocharset=utf8`; FAT16 still
+  has no Unix permissions, journaling, encryption, or fsck repair. The ext4
+  install path adds journaling and native Unix permissions, with `e2fsck`
+  before mount, but neither filesystem is encrypted. The calculator uses a
+  safe expression parser, not code evaluation. Terminal
+  line input is capped at 240 characters; the Launcher query at 40.
+- `rustyos.reset=1` on the kernel command line first copies `/home/rusty`
+  to `/home/.rustyos-backups/reset-<uptime_ms>` (a sibling directory on the
+  same `/home` mount), syncs the filesystem, and logs `RUSTYOS_HOME_BACKUP`
+  with the file and byte counts; it then removes `/home/rusty` contents
+  before seeding defaults and logs `RUSTYOS_HOME_RESET removed=<n>
+  backup=<path|none>`. If the backup fails (including a read error), the
+  reset is skipped, files stay in place, and it logs `backup=skipped`. The
+  backup is on the same unencrypted FAT16 disk, is readable by the session
+  but not writable under the Landlock policy, and reset requires control of
+  the boot command line/console. The guest command `rustyos-restore` (installed
+  as `/bin/rustyos-restore`, also `rustyos-init restore`) lists backups with
+  `list` and restores the newest (`latest` or no argument) or a named
+  `reset-<ms>` backup into `/home/rusty` (ADR 0010). It accepts only real
+  backup directories under `/home/.rustyos-backups` (rejecting traversal,
+  symlinks, and non-reset names), stages the backup and a rollback copy of
+  the current home in private `0700` directories under `/tmp`, replaces home
+  contents, restores the rollback copy if a remove/copy fails, removes the
+  temporary directories, and logs `RUSTYOS_HOME_RESTORE` or
+  `RUSTYOS_HOME_RESTORE_FAILED`. It needs no root privilege, does not write
+  the backup directory (and works from Terminal's app profile because that
+  layer allows reading existing backups), and refuses to run when
+  `/etc/rustyos-release` is absent (host builds). Restore replaces all current
+  home contents, not a merge, and requires `/tmp` space for both copies.
+  A second virtio-blk disk (`/dev/vdb`) can hold a plain ext4 backup disk
+  mounted at `/mnt/backup` (`rustyos.backup_install=1` formats a blank target,
+  reuses a RustyOS layout, never reformats a partition that already holds
+  ext4 (`status=existing`), and refuses foreign tables; `e2fsck` runs before
+  mount; `rustyos.install=1` also keeps an existing ext4 `/dev/vda1`). Backup
+  trees are chowned to uid/gid 1000 on Unix so a uid 1000 restore can read
+  private ext4 files; Landlock keeps both backup roots read-only. Reset and
+  pre-upgrade backups are mirrored to
+  `/mnt/backup/rustyos-backups`; `rustyos.backup_keep=<n>` (1..=100, default
+  3) prunes the oldest valid backups on both roots, and
+  `rustyos-restore [--offdisk] prune [n]` and `delete reset-<ms>` exist but
+  are root-only because the session and app profiles keep both backup roots
+  read-only. `rustyos.restore=<latest|reset-<ms>>` (with `local:`/`offdisk:`
+  prefixes) restores before the desktop, logs `RUSTYOS_BOOT_RESTORE`, and
+  writes the home schema v2 marker `/home/rusty/.rustyos-schema`; a missing
+  marker on a non-reset, non-restore boot backs up existing home content
+  before logging `RUSTYOS_HOME_UPGRADE`. This is a marker and safety copy, not
+  a migration engine. Settings adds **Restore Latest Backup**, which runs
+  `rustyos-restore latest` and then `rustyos-restore --offdisk latest` if the
+  local restore fails, logging `RUSTYOS_RESTORE_UI`; it is built and rendered
+  but was not clicked in QEMU. **Reset Appearance** only restores default
+  appearance values and writes `settings.toml`. Both filesystems, the backup
+  disk, and the auth file remain unencrypted, and there is no encryption key
+  management.
+- The build fetches third-party inputs over HTTPS from pinned URLs and
+  refuses files whose SHA-256 differs from the pinned digest. Inputs are not
+  vendored in the source tree. Twelve assets are pinned: kernel,
+  `initramfs-virt`, BusyBox APK, Limine archive, `linux-virt` APK
+  (`evdev`/`psmouse` and DRM/persistence modules), and seven Alpine 3.25
+  `e2fsprogs` 1.47.4-r0 APKs (`mke2fs`, `e2fsck`, libraries, musl loader)
+  extracted into the initramfs. `rustyos-data.img` is generated locally by
+  RustyOS code as a blank MBR/FAT16 image; `data --layout ext4` generates a
+  blank MBR/ext4 install target instead. `image/build-iso.sh` never overwrites
+  an existing data image. `rustyos-image-builder check` validates a FAT16
+  data image read-only.
+- The QEMU scripts open local TCP ports on `127.0.0.1` for serial, QMP, and
+  monitor use, send input only to their own VM, copy the data disk to a
+  temporary directory, and delete temporary directories after each run.
+  `tests/qemu-boot-modes.mjs` builds temporary ISOs, asserts the sandbox
+  logs/probes, reset backup log, and restore-command self-test (`RUSTYOS_HOME_RESTORE`,
+  no staging leftovers, backup intact), and logs results under `artifacts/`.
+  `tests/qemu-smoke.mjs` additionally types a Landlock-denied write in
+  Terminal and requires exit code 1.
+
+## Known gaps
+
+- No signed boot chain, measured boot, update signing, or encrypted storage.
+- The lock screen is a single-user UI gate, not a login manager: there are no
+  user accounts, authentication service, or per-user sessions. The password
+  hash file is readable by uid 1000, the console is trusted, and there is no
+  rate limiting or lockout. `rustyos.lock=0` disables it.
+- No mount namespace, separate per-app processes, multi-user login service,
+  or service supervision. The desktop session and Terminal run as non-root
+  `rusty` under session-wide Landlock + seccomp and share uid,
+  `/home/rusty`, and `/tmp`; per-app Landlock profiles are additive helper
+  operations, not separate processes, and Calculator/Gallery have no file
+  work routed through them. The uid 1001 broker owns display/input devices,
+  shares gid 1000 and `root:rusty` `0660` device DAC access, and exposes
+  checksummed full-frame file transfers plus input over Unix sockets. The
+  session has no broad `/dev` rule (only `/dev/null` and `/run/rustyos`). The
+  seccomp filter is a denylist; `rustyos.desktop=off` remains a root rescue
+  shell and `rustyos.recovery=1` is a root rescue shell with `/home` mounted.
+- Neither FAT16 nor ext4 storage, nor the plain ext4 backup disk, is
+  encrypted, and there is no key management. The ext4 install path supplies
+  journaling, fsck before mount, and Unix permissions on `/home`;
+  `rustyos.install=1` and `rustyos.backup_install=1` format their targets and
+  root recovery commands can format a disk; they never overwrite a foreign
+  partition table, and a failed ext4 fsck leaves `/home` unmounted
+  read-write (RAM fallback, recover with `rustyos.recovery=1` and manual
+  `e2fsck`). A corrupted ext4 filesystem may still lose data or fail to
+  repair; `e2fsck -y` can make destructive repairs. `rustyos.reset=1` copies
+  `/home/rusty` to `/home/.rustyos-backups` before deleting it, mirrors the
+  backup to `/mnt/backup/rustyos-backups` only when the backup disk is
+  mounted, and `rustyos-restore`/`rustyos.restore=` can put a backup back; a
+  failed backup skips reset. Prune/delete are root-only, restore replaces all
+  current home contents, and the schema marker is not a migration engine. A
+  blank ext4 target has no default partition layout beyond one Linux
+  partition, no bootloader install, no swap, no full system installer, and
+  the backup disk is fixed to `/dev/vdb`. `rustyos.desktop=off` skips
+  persistence modules and does not mount `/home`; use `rustyos.recovery=1`
+  to mount `/home` in a root rescue shell.
+- B-004 remains open: double-buffered DRM page flips with vblank completion
+  events and a `DIRTYFB` fallback exist and are verified on QEMU virtio-gpu,
+  standard VGA, Cirrus, and QXL under TCG; VirtualBox 7.2.24 VMSVGA and
+  VBoxSVGA reached the lock screen and unlocked desktop under legacy BIOS and
+  UEFI (64 MB VRAM, 3D off) and with legacy BIOS (16 MB VRAM, 3D on).
+  Display driver modules for VMware, Hyper-V, and generic UEFI framebuffers
+  are present but those hypervisors were not tested here. There is no
+  Wayland protocol stack, GPU shader pipeline, XWayland, damage tracking, or
+  real-hardware/KVM GPU verification. B-005 remains open because this
+  workspace has no git remote and the GitHub CI workflow has not run.
+- No fuzzing or audit of the ISO 9660/initramfs parsers, MBR/FAT16 generator
+  and checker, DRM ioctl wrapper, or evdev decoder; image-building code
+  consumes pinned, trusted inputs rather than untrusted images. Input event
+  parsing handles device data with bounds checks and fixed-size records but
+  has not had adversarial hardware testing. The DRM/KMS ABI structures are
+  checked against the Linux 6.12 UAPI layout and exercised in QEMU only.
+- Kernel and BusyBox are pinned upstream binaries; their advisories are
+  tracked through the pinned Alpine release, not yet through a RustyOS kernel
+  fork.
+- Console access is trusted: anyone with input access can use the
+  single-user lock screen (default password `rusty` on a fresh image) or
+  request the root rescue shell through the boot command line. The lock
+  screen does not protect against offline disk access or a hostile uid 1000
+  process.
+
+## Reporting
+
+When the repository is published, report vulnerabilities privately through
+the repository's security advisory channel rather than a public issue. Until
+then, this workspace is a local prototype only.

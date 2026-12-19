@@ -1,0 +1,17 @@
+[package]
+name = "rustyos-shell"
+description = "RustyOS interactive desktop shell, window manager, and built-in apps (software rendered)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustyos-desktop-preview"
+path = "src/bin/preview.rs"
+
+[dependencies]
+design-tokens.workspace = true
+glass-render.workspace = true
+sha2.workspace = true

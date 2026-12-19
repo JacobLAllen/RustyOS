@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-boot:
+    name: Format, lint, test, ISO, QEMU smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain and musl target
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy for the Linux musl target (includes PID 1 init code)
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-unknown-linux-musl -- -D warnings
+
+      - name: Unit and golden-image tests
+        run: cargo test --workspace --locked
+
+      - name: Headless compositor first frame
+        run: |
+          mkdir -p artifacts
+          cargo run --release --locked -p rustyos-compositor -- \
+            --headless --out artifacts/first-frame.png \
+            --splash-out artifacts/splash.png --json | tee artifacts/headless-frame.json
+          grep -q '"checksum":"75aaf4e937aba352"' artifacts/headless-frame.json
+
+      - name: Software render benchmark
+        run: cargo run --release --locked -p rustyos-bench -- --frames 30 --json
+
+      - name: Install QEMU, OVMF, and ISO inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf libarchive-tools
+
+      - name: Build bootable ISO (one command)
+        run: bash image/build-iso.sh
+
+      - name: Inspect ISO summary and contents
+        run: |
+          cat test.json
+          bsdtar -tf test.iso
+
+      - name: QEMU desktop smoke test (QMP input, screenshots, shutdown confirm)
+        run: |
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            export QEMU_ACCEL=kvm
+          fi
+          for f in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd \
+                   /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+            if [ -f "$f" ]; then export OVMF_CODE="$f"; break; fi
+          done
+          for f in /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd \
+                   /usr/share/edk2/x64/OVMF_VARS.4m.fd; do
+            if [ -f "$f" ]; then export OVMF_VARS="$f"; break; fi
+          done
+          node tests/qemu-smoke.mjs
+
+      - name: QEMU legacy BIOS boot test (no OVMF)
+        run: |
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            export QEMU_ACCEL=kvm
+          fi
+          node tests/qemu-bios-boot.mjs
+
+  licenses:
+    name: Licenses, bans, advisories, sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
