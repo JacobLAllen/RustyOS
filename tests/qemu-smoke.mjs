@@ -15,7 +15,7 @@
 //   OVMF_CODE   UEFI firmware code image (auto-detected when omitted)
 //   OVMF_VARS   optional UEFI variable store template (copied to temp)
 //   ISO         ISO path (default: test.iso)
-//   TIMEOUT_MS  total boot timeout (default: 240000)
+//   TIMEOUT_MS  total boot timeout (default: 360000)
 //
 // Requires Node.js 18+ (no npm packages).
 
@@ -33,7 +33,7 @@ const iso = path.resolve(process.env.ISO || path.join(repo, 'test.iso'));
 const qemuBin = process.env.QEMU_BIN || 'qemu-system-x86_64';
 const qemuL = process.env.QEMU_L || '';
 const qemuAccel = (process.env.QEMU_ACCEL || '').trim();
-const timeoutMs = Number(process.env.TIMEOUT_MS || 240000);
+const timeoutMs = Number(process.env.TIMEOUT_MS || 360000);
 const artifactsDir = path.join(repo, 'artifacts');
 const WIDTH = 1280;
 const HEIGHT = 800;
@@ -194,12 +194,14 @@ function workspace() {
   return { x: 10, y: top, w: WIDTH - 20, h: bottom - top };
 }
 
+const DOCK_APP_COUNT = 9;
+
 function dockCenter(index) {
-  // Eight apps plus Trash: 9 icons, 7 gaps between app icons, divider zone.
-  const dockW = DOCK_PADDING_X * 2 + DOCK_ICON * 9 + DOCK_GAP * 7 + 16;
+  // Nine apps plus Trash: 10 icons, 8 gaps between app icons, divider zone.
+  const dockW = DOCK_PADDING_X * 2 + DOCK_ICON * (DOCK_APP_COUNT + 1) + DOCK_GAP * (DOCK_APP_COUNT - 1) + 16;
   const dockX = (WIDTH - dockW) / 2;
   const dockY = HEIGHT - DOCK_BOTTOM_MARGIN - DOCK_HEIGHT;
-  if (index >= 8) return { x: dockX + dockW - DOCK_PADDING_X - DOCK_ICON / 2, y: dockY + 31 };
+  if (index >= DOCK_APP_COUNT) return { x: dockX + dockW - DOCK_PADDING_X - DOCK_ICON / 2, y: dockY + 31 };
   return { x: dockX + DOCK_PADDING_X + DOCK_ICON / 2 + index * (DOCK_ICON + DOCK_GAP), y: dockY + 31 };
 }
 
@@ -214,6 +216,7 @@ function nextWindowRect(kind, cascade) {
     gallery: [760, 580],
     calendar: [760, 600],
     activity: [760, 560],
+    installer: [860, 600],
   };
   const [w, h] = sizes[kind];
   const ws = workspace();
@@ -261,6 +264,25 @@ function galleryCards(rect) {
     w: cellW,
     h: cellH,
   }));
+}
+
+function installerLayout(rect) {
+  const inner = content(rect);
+  const pad = 20;
+  const tabs = [0, 1, 2].map((i) => ({ x: inner.x + pad + i * 110, y: inner.y + 16, w: 110, h: 34 }));
+  const refresh = { x: inner.x + inner.w - pad - 88, y: inner.y + 17, w: 88, h: 32 };
+  const top = inner.y + 66;
+  const status = { x: inner.x + pad, y: inner.y + inner.h - 52, w: inner.w - 2 * pad, h: 36 };
+  const mainW = inner.w - 2 * pad;
+  const mainH = Math.max(100, status.y - 12 - top);
+  const leftW = Math.min(Math.max(mainW * 0.38, 230), 320, Math.max(80, mainW - 180));
+  const list = { x: inner.x + pad, y: top, w: leftW, h: mainH };
+  const detailsX = list.x + leftW + 16;
+  const details = { x: detailsX, y: top, w: inner.x + inner.w - pad - detailsX, h: mainH };
+  const primary = { x: details.x + 16, y: details.y + details.h - 46, w: 112, h: 34 };
+  const secondary = { x: primary.x + 122, y: primary.y, w: 118, h: 34 };
+  const rowCenter = (i) => ({ x: list.x + 60, y: list.y + 4 + i * 50 + 23 });
+  return { tabs, refresh, list, details, primary, secondary, status, rowCenter };
 }
 
 function filesControls(rect) {
@@ -626,6 +648,7 @@ async function main() {
     const dockGallery = dock(5);
     const dockCalendar = dock(6);
     const dockActivity = dock(7);
+    const dockInstaller = dock(8);
 
     // The guest renders in software under TCG, so a full redraw with several
     // open windows can take a couple of seconds. Wait for each state to reach
@@ -682,7 +705,23 @@ async function main() {
     await typeText('rustyos-restore list');
     await sendKey(['ret']);
     await waitMarker('RUSTYOS_TERMINAL_EXIT code=0 cmd="rustyos-restore list"', 10000);
-    console.log('session: uid=1000; lock screen unlock; Landlock+seccomp active; Terminal app layer denies /dev/zero and /dev/dri/card0; terminal writes /home/rusty and /dev/null, not /etc or /proc/self/comm; rustyos-restore list runs in Terminal');
+    // rustyos-run CLI: detect the seeded package, install, launch, list, remove.
+    // typeText maps lowercase keys only, so let the shell expand the file name.
+    const sample = '/home/rusty/*/*.tar.gz';
+    for (const [command, timeout] of [
+      [`rustyos-run info ${sample}`, 10000],
+      ['rustyos-run scan', 10000],
+      [`rustyos-run install ${sample}`, 15000],
+      ['rustyos-run run hello-rustyos', 20000],
+      ['rustyos-run list', 10000],
+      ['rustyos-run remove hello-rustyos', 10000],
+      ['/init compat runtimes', 10000],
+    ]) {
+      await typeText(command);
+      await sendKey(['ret']);
+      await waitMarker(`RUSTYOS_TERMINAL_EXIT code=0 cmd="${command}"`, timeout);
+    }
+    console.log('session: uid=1000; lock screen unlock; Landlock+seccomp active; Terminal app layer denies /dev/zero and /dev/dri/card0; terminal writes /home/rusty and /dev/null, not /etc or /proc/self/comm; rustyos-restore list and rustyos-run info/install/run/list/remove run in Terminal');
     await settle(FRAME_SETTLE_MS);
     await screendump('vm-terminal');
 
@@ -834,7 +873,82 @@ async function main() {
     await waitMarker('RUSTYOS_APP_OPEN app=activity', 15000);
     await settle(FRAME_SETTLE_MS);
     await screendump('vm-activity');
-    console.log('new apps: Calendar and Activity Monitor opened from the Dock');
+
+    // ---------- App Installer: install and run the seeded Linux app ----------
+    await click(dockInstaller.x, dockInstaller.y);
+    await waitMarker('RUSTYOS_APP_OPEN app=installer', 15000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-installer-available');
+    const installerRect = nextWindowRect('installer', 8);
+    const installer = installerLayout(installerRect);
+    let installerButton = center(installer.primary);
+    const removeInstalled = async (id) => {
+      // Remove asks for a second click to confirm.
+      installerButton = center(installer.secondary);
+      await click(installerButton.x, installerButton.y, 350);
+      await sleep(1200);
+      await click(installerButton.x, installerButton.y, 350);
+      await waitMarker(`RUSTYOS_INSTALLER_REMOVE id=${id} ok=true`, 15000);
+      await settle(FRAME_SETTLE_MS);
+    };
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker(
+      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-1.0-linux.tar.gz" ok=true id=hello-rustyos',
+      25000,
+    );
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-installer-installed');
+    // The app is now on the Installed tab and selected; Run uses the same button.
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos backend=native exit=0 ok=true', 30000);
+    if (!cleanSerial().includes('output="Hello from RustyOS!"')) {
+      fail('App Installer did not capture output from the installed Linux app');
+    }
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-installer-run');
+    await removeInstalled('hello-rustyos');
+    await screendump('vm-installer-removed');
+
+    // xz-compressed Debian package: Available rows are sorted as tar.gz, deb, exe.
+    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
+    const xzRow = installer.rowCenter(1);
+    await click(xzRow.x, xzRow.y, 350);
+    installerButton = center(installer.primary);
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker(
+      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-XZ-1.0-linux.deb" ok=true id=hello-rustyos-xz',
+      25000,
+    );
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos-xz backend=native exit=0 ok=true', 30000);
+    if (!cleanSerial().includes('output="Hello from RustyOS XZ!"')) {
+      fail('App Installer did not capture output from the xz-compressed Debian package');
+    }
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-installer-xz-run');
+    await removeInstalled('hello-rustyos-xz');
+
+    // 64-bit Windows .exe: first Wine launch creates the prefix under TCG.
+    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
+    const exeRow = installer.rowCenter(2);
+    await click(exeRow.x, exeRow.y, 350);
+    installerButton = center(installer.primary);
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker(
+      'RUSTYOS_INSTALLER action=install file="Hello-Windows.exe" ok=true id=hello-windows',
+      25000,
+    );
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker(
+      'RUSTYOS_INSTALLER_RUN id=hello-windows backend=wine exit=0 ok=true timed_out=false output="Hello from Windows on Wine!"',
+      180000,
+    );
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-installer-wine-run');
+    await removeInstalled('hello-windows');
+    await screendump('vm-installer-wine-removed');
+    console.log('installer: installed, ran, and removed the seeded Linux app, the xz Debian package, and the Windows .exe with Wine');
+    console.log('new apps: Calendar, Activity Monitor, and App Installer opened from the Dock');
 
     // ---------- Control Center: toggle Reduce Transparency ----------
     // Use the menu-bar control center reported by the shell; toggle center is
@@ -989,7 +1103,7 @@ async function main() {
       const maxPresent = Math.max(...framesSeen.map((f) => f.present));
       console.log(`frames presented: ${framesSeen.length} (max render ${maxRender} ms, max present ${maxPresent} ms)`);
     }
-    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, control center toggle, screenshot saved, shutdown confirm');
+    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, App Installer installed and ran the seeded Linux app, control center toggle, screenshot saved, shutdown confirm');
     console.log('PASS: QEMU desktop smoke test');
   } catch (error) {
     markersDone = true;

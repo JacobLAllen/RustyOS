@@ -242,6 +242,101 @@ impl Canvas {
         }
     }
 
+    /// Composite a layer with scaling and opacity. `src_anchor` (in layer
+    /// pixels) maps to `dst_anchor` (in this canvas), and `sx`/`sy` scale the
+    /// layer around those anchors. Sampling uses bilinear filtering so scaled
+    /// window and popover motion stays smooth.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_layer_scaled(
+        &mut self,
+        layer: &Canvas,
+        src_anchor: (f32, f32),
+        dst_anchor: (f32, f32),
+        sx: f32,
+        sy: f32,
+        alpha: f32,
+    ) {
+        if layer.width == 0
+            || layer.height == 0
+            || sx <= 0.0
+            || sy <= 0.0
+            || alpha <= 0.0
+            || self.width == 0
+            || self.height == 0
+        {
+            return;
+        }
+        let alpha = alpha.min(1.0);
+        let dst_left = dst_anchor.0 - src_anchor.0 * sx;
+        let dst_top = dst_anchor.1 - src_anchor.1 * sy;
+        let dst_right = dst_left + layer.width as f32 * sx;
+        let dst_bottom = dst_top + layer.height as f32 * sy;
+        let x0 = dst_left.floor().max(0.0) as i32;
+        let y0 = dst_top.floor().max(0.0) as i32;
+        let x1 = dst_right.ceil().min(self.width as f32) as i32;
+        let y1 = dst_bottom.ceil().min(self.height as f32) as i32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let lw = layer.width as i32;
+        let lh = layer.height as i32;
+        let stride = layer.width as usize * 4;
+        let max_u = lw - 1;
+        let max_v = lh - 1;
+        let sample = |ix: i32, iy: i32| -> [f32; 4] {
+            let i = iy as usize * stride + ix as usize * 4;
+            let a = layer.data[i + 3] as f32 / 255.0;
+            [
+                layer.data[i] as f32 * a,
+                layer.data[i + 1] as f32 * a,
+                layer.data[i + 2] as f32 * a,
+                a,
+            ]
+        };
+        for y in y0..y1 {
+            let v = ((y as f32 + 0.5 - dst_top) / sy - 0.5).clamp(0.0, max_v as f32);
+            let v0 = v.floor() as i32;
+            let v1 = (v0 + 1).min(max_v);
+            let fy = v - v0 as f32;
+            for x in x0..x1 {
+                let u = ((x as f32 + 0.5 - dst_left) / sx - 0.5).clamp(0.0, max_u as f32);
+                let u0 = u.floor() as i32;
+                let u1 = (u0 + 1).min(max_u);
+                let fx = u - u0 as f32;
+                let p00 = sample(u0, v0);
+                let p10 = sample(u1, v0);
+                let p01 = sample(u0, v1);
+                let p11 = sample(u1, v1);
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let a = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+                if a <= 0.002 {
+                    continue;
+                }
+                let r = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) / a;
+                let g = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) / a;
+                let b = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) / a;
+                let out_a = (a * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                if out_a == 0 {
+                    continue;
+                }
+                self.blend_coverage(
+                    x,
+                    y,
+                    Color::rgba(
+                        r.round().clamp(0.0, 255.0) as u8,
+                        g.round().clamp(0.0, 255.0) as u8,
+                        b.round().clamp(0.0, 255.0) as u8,
+                        out_a,
+                    ),
+                    1.0,
+                );
+            }
+        }
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }
@@ -1382,6 +1477,20 @@ mod tests {
         target.blit_layer(&layer, -1, 0);
         assert!(target.pixel(0, 0).r > 100 && target.pixel(0, 0).b > 80);
         assert_eq!(target.pixel(3, 0), Color::hex(0x0000FF));
+    }
+
+    #[test]
+    fn scaled_blit_centers_scales_and_fades() {
+        let mut layer = Canvas::new_layer(8, 8);
+        layer.fill_rect(RectF::new(2.0, 2.0, 4.0, 4.0), Color::WHITE);
+        let mut target = Canvas::new(16, 16, Color::hex(0x000000));
+        target.blit_layer_scaled(&layer, (4.0, 4.0), (8.0, 8.0), 2.0, 2.0, 1.0);
+        assert_eq!(target.pixel(8, 8), Color::WHITE);
+        assert_eq!(target.pixel(0, 0), Color::hex(0x000000));
+        let mut faded = Canvas::new(16, 16, Color::hex(0x000000));
+        faded.blit_layer_scaled(&layer, (4.0, 4.0), (8.0, 8.0), 1.0, 1.0, 0.5);
+        let center = faded.pixel(8, 8);
+        assert!(center.r > 100 && center.r < 160, "center={center:?}");
     }
 
     #[test]

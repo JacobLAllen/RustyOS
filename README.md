@@ -17,7 +17,7 @@
   <img alt="Display: DRM/KMS page flips" src="https://img.shields.io/badge/display-DRM%2FKMS-22c55e?style=for-the-badge">
 </p>
 
-**RustyOS 0.2.0 — Interactive Desktop Preview** is a Linux-based desktop prototype with an original, Liquid Glass-inspired interface written in Rust. The desktop is drawn by a Rust CPU software renderer and presented through double-buffered DRM/KMS page flips. It is **not** Wayland, and it has no GPU shaders, backdrop refraction, X11, Electron, web, GTK, Qt, or Wine layers.
+**RustyOS 0.2.0 — Interactive Desktop Preview** is a Linux-based desktop prototype with an original, Liquid Glass-inspired interface written in Rust. The desktop is drawn by a Rust CPU software renderer and presented through double-buffered DRM/KMS page flips. It is **not** Wayland, and it has no GPU shaders, backdrop refraction, X11, Electron, web, GTK, Qt, or bundled Darling or Android runtimes. Windows 64-bit console `.exe` apps run with a bundled Wine runtime; there is no display server or font library for Wine.
 
 The [architecture guide](docs/architecture.md) explains the boot, session, display, and rendering design. The [security model](SECURITY.md) lists the sandbox and its limits.
 
@@ -28,10 +28,10 @@ The [architecture guide](docs/architecture.md) explains the boot, session, displ
 | **Display** | Rust CPU software renderer; DRM/KMS double-buffered page flips, `SETCRTC`+`DIRTYFB` fallback, `/dev/fb0` fbdev fallback |
 | **Input** | evdev keyboard and mouse/touchpad devices |
 | **Session model** | Root PID 1 supervisor, uid 1001 display/input broker, uid 1000 desktop and Terminal under Landlock + seccomp |
-| **Storage** | 64 MiB FAT16 `/home` disk, or ext4 install target; reset backups, restore command, optional off-disk backup |
-| **Built-in apps** | Files, Terminal, Notes, Calculator, Settings, Wallpaper Gallery, Calendar, Activity Monitor, Trash |
+| **Storage** | 64 MiB FAT16 `/home` disk, or ext4 install target; reset backups, restore command, optional off-disk backup; Wine prefixes live in `/tmp` tmpfs |
+| **Built-in apps** | Files, Terminal, Notes, Calculator, Settings, Wallpaper Gallery, Calendar, Activity Monitor, App Installer, Trash |
 | **Tested on** | QEMU 11.1.0 (TCG; UEFI and BIOS; virtio-gpu, standard VGA, Cirrus, QXL) and VirtualBox 7.2.24 (VMSVGA, VBoxSVGA; BIOS and UEFI) |
-| **Not included** | GPU shaders, backdrop refraction, Wayland, X11, networking and a browser, audio, a package manager, separate app processes, mount namespaces, multi-user login, real-hardware GPU support |
+| **Not included** | GPU shaders, backdrop refraction, Wayland, X11, networking and a browser, audio, bundled Darling/Android runtimes, 32-bit Windows apps, Wine GUI display and fonts, separate app processes, mount namespaces, multi-user login, real-hardware GPU support |
 
 ## Screenshots
 
@@ -110,6 +110,13 @@ Real 1280×800 captures from RustyOS running in QEMU with UEFI firmware and virt
       <sub><b>Shut down confirmation</b> — warns about unsaved notes or no data disk, then powers off the VM cleanly.</sub>
     </td>
   </tr>
+  <tr>
+    <td colspan="2">
+      <img src="docs/screenshots/installer.png" alt="App Installer window running the installed Hello RustyOS Linux app in the light theme" width="100%">
+      <br>
+      <sub><b>App Installer</b> — installs Linux apps and packages under <code>~/Applications</code>, runs them under the compat sandbox profile, and shows runtime adapters for Windows, macOS, and Android packages.</sub>
+    </td>
+  </tr>
 </table>
 
 ### Boot and lock screen
@@ -152,19 +159,20 @@ The test scripts save fresh screenshots, serial logs, and VirtualBox captures un
 
 | Feature | What it does |
 |:--|:--|
-| 🪟 **Window manager** | Open, focus, move, resize, zoom, tile left or right, minimize, and close windows. Rounded glass-style windows with shadows and sheen. |
+| 🪟 **Window manager** | Open, focus, move, resize, zoom, tile left or right, minimize, and close windows. macOS-style chrome: rounded glass windows, centered titles, and traffic lights that turn gray on inactive windows. Spring open and zoom/tile motion, fading close and minimize ghosts, Dock hover magnification and launch bounce, and popover scale/fade in; Reduce Motion turns animation off. |
 | 🎨 **Live appearance** | Dark Glass, Light Glass, and Classic themes; selectable accent colors; four procedural wallpapers; Reduce Transparency; Low/Medium/High brightness and Night Light. |
 | 🗓️ **Everyday tools** | Calendar month view, Activity Monitor with live CPU, memory, uptime, load, and process data from `/proc`, real PNG screenshots saved to `Pictures`, and Notes clipboard shortcuts. |
-| ♿ **Accessibility** | Reduce Motion, Increase Contrast, Larger Pointer, 24-hour clock, and show-date toggle. |
+| 📦 **App Installer** | Installs and runs static Linux apps, `.deb`, `.rpm`, Alpine `.apk`, and `.tar`/`.tar.gz` packages under `~/Applications`; runs 64-bit Windows `.exe` apps with a bundled Wine runtime and stages `.msi`, macOS `.dmg`, and Android `.apk` for pluggable adapters. CLI: `rustyos-run`. |
+| ♿ **Accessibility** | Reduce Motion (disables window, Dock, and popover animations and pointer press scaling), Increase Contrast, Larger Pointer, 24-hour clock, and show-date toggle. |
 | 🔒 **Lock screen** | Salted iterated SHA-256 login. The cover hides the desktop, wrong passwords are denied, and the password is never logged. |
 | 💾 **Persistence** | A data disk mounts at `/home`. Notes and settings survive reboot. Reset backs up first; restore can use local or off-disk backups. |
 | 🛡️ **Sandbox** | Root PID 1 supervisor, uid 1001 display/input broker, and uid 1000 desktop session. Landlock + seccomp stay active, with extra per-app helper profiles. |
-| 📦 **One-command build** | Pinned kernel, initramfs, BusyBox, Limine, display drivers, and e2fsprogs inputs with SHA-256 checks build `test.iso` and a blank data disk. |
+| 📦 **One-command build** | Pinned kernel, initramfs, BusyBox, Limine, display drivers, e2fsprogs, xz, and Wine inputs with SHA-256 checks build `test.iso` and a blank data disk. |
 
 ### Desktop tour
 
 - **Desktop icons**: Home, Documents, and Trash open in Files.
-- **Dock**: Files, Terminal, Notes, Calculator, Settings, Wallpaper Gallery, Calendar, Activity Monitor, and Trash. Hover shows a label; click opens or focuses the app.
+- **Dock**: Files, Terminal, Notes, Calculator, Settings, Wallpaper Gallery, Calendar, Activity Monitor, App Installer, and Trash. Icons magnify smoothly on hover with a label, bounce when an app opens, and show a running dot.
 - **Menu bar**: RustyOS menu (About This System, System Settings, Wallpaper Gallery, Lock Screen, Restart, Shut Down), active app menu with tile left/right, Launcher search, Control Center (including **Take Screenshot** to `Pictures/Screenshot-<unix>.png`), and clock.
 - **Windows**: drag the title bar to move; drag the bottom-right grip to resize; traffic-light buttons close, minimize, and zoom.
 - **Lock again**: **RustyOS → Lock Screen** re-locks the desktop.
@@ -173,15 +181,27 @@ The test scripts save fresh screenshots, serial logs, and VirtualBox captures un
 
 | App | What you can do |
 |:--|:--|
-| 🗂️ **Files** | Browse `/home/rusty`, enter folders, create folders and files, rename the selected entry, move it to Trash, and open text files in Notes. Listing, reads, writes, renames, and folder creation use the `files` helper profile. |
+| 🗂️ **Files** | Finder-style toolbar with a segmented location group, rounded path field, and accent-highlighted selected rows. Browse `/home/rusty`, enter folders, create folders and files, rename the selected entry, move it to Trash, and open text files in Notes. Listing, reads, writes, renames, and folder creation use the `files` helper profile. |
 | 💻 **Terminal** | Run real BusyBox `sh` as `rusty` with prompt `rusty@rustyos:<cwd> $`. Try `id`, `uname -r`, `ls /home/rusty`, or `echo hello`. Up/Down recalls command history. It cannot write `/etc/passwd`, `/proc/self/comm`, or paths outside `/home/rusty` and `/tmp`; raw `/dev` nodes such as `/dev/zero` and `/dev/dri/card0` are denied while `/dev/null` is allowed. |
-| 📝 **Notes** | Type, then click Save or press Ctrl+S. Ctrl+A selects all; Ctrl+C, Ctrl+X, and Ctrl+V copy, cut, and paste through the desktop clipboard. Saves run through the `notes` helper profile (`Documents` and `Projects` only). The welcome note is `/home/rusty/Documents/Welcome.txt`. |
-| 🧮 **Calculator** | Use the keyboard (`6*7`, Enter) or on-screen buttons. |
-| ⚙️ **Settings** | Six pages: Appearance, Desktop, Display, Accessibility, Date & Time, and System. Changes apply live and save through the `settings` helper profile. **Reset Appearance** restores only theme, accent, transparency, and wallpaper. **Restore Latest Backup** runs the real restore command (local first, then off-disk). |
+| 📝 **Notes** | Lined-paper editor with a yellow note marker. Type, then click Save or press Ctrl+S. Ctrl+A selects all; Ctrl+C, Ctrl+X, and Ctrl+V copy, cut, and paste through the desktop clipboard. Saves run through the `notes` helper profile (`Documents` and `Projects` only). The welcome note is `/home/rusty/Documents/Welcome.txt`. |
+| 🧮 **Calculator** | macOS-style dark calculator with a right-aligned display and circular keys, including orange operators. Use the keyboard (`6*7`, Enter) or on-screen buttons. |
+| ⚙️ **Settings** | Six pages behind a segmented page control: Appearance, Desktop, Display, Accessibility, Date & Time, and System. Changes apply live and save through the `settings` helper profile. **Reset Appearance** restores only theme, accent, transparency, and wallpaper. **Restore Latest Backup** runs the real restore command (local first, then off-disk). |
 | 🖼️ **Wallpaper Gallery** | Four original procedural wallpapers: Aurora, Dune, Tide, and Orchid. |
 | 🗓️ **Calendar** | Month grid with previous/next month arrows, Today, and clickable days; opens on the session date. |
 | 📊 **Activity Monitor** | Reads live CPU busy percentage, memory use, load average, uptime, and process count and resident memory from `/proc`, with a Refresh button. |
+| 📦 **App Installer** | **Available** scans `~/Downloads`, `~/Desktop`, and home for packages and shows format, size, required runtime, and notes; **Install** installs or updates under `/home/rusty/Applications/<id>/` with a `rustyos-app.conf` manifest; **Installed** shows the entry, runtime, and output; **Run** launches the selected app and captures stdout/stderr; **Remove** needs a second click to confirm; **Runtimes** shows Linux (built-in) and Windows (Wine) as Ready and Darling and Android (Waydroid/ADB) as Missing. |
 | 🗑️ **Trash** | Opens the Trash folder in Files from the Dock; Files moves deleted entries to `/home/rusty/.local/share/Trash/files`. |
+
+### App Installer and compatibility
+
+The App Installer installs packages into `/home/rusty/Applications/<id>/` and remembers each app in `rustyos-app.conf` (`id`, `name`, `version`, `format`, `backend`, source hash, `exec`, arguments, and notes). A fresh home ships `Hello-RustyOS-1.0-linux.tar.gz`, the xz Debian package `Hello-RustyOS-XZ-1.0-linux.deb`, and `Hello-Windows.exe` in `/home/rusty/Downloads/`.
+
+- **Linux apps and packages:** static x86-64 ELF files, shell apps, `.deb`, `.rpm`, Alpine `.apk` (concatenated gzip members), `.tar`, and `.tar.gz`. Native preflight rejects non-x86-64 ELF, dynamic ELF whose `PT_INTERP` linker is missing (the initramfs has no glibc loader; only the musl loader used by its own tools is present), and scripts with a missing interpreter. `.deb`, `.rpm`, and Alpine packages extract files only: maintainer scripts and dependency resolution are not run. Compression support: `.deb` payloads gzip, xz, zstd (`.zst`/`.zstd`), and uncompressed; RPM payloads gzip, xz, zstd, and uncompressed; Alpine `.apk` uses multi-member gzip. AppImage is detected and rejected because SquashFS/FUSE is not available. Gzip and zstd decode in Rust (`flate2`, `ruzstd`; zstd output is capped at 128 MiB); xz uses the bundled Alpine `xz` 5.8.5 tool and `liblzma` in the initramfs. The QEMU smoke test installs and runs the seeded xz Debian package; zstd `.deb` and `.rpm` fixtures are covered by host unit tests.
+- **Windows `.exe` and `.msi`:** the PE header (x86-64 only; 32-bit images are rejected at install and launch) or OLE/MSI signature is checked and the payload is staged. A bundled 64-bit Wine 11.21 runtime (Alpine v3.25 packages in the initramfs) runs x86-64 console `.exe` apps with a 120-second timeout. Launch uses a per-app `WINEPREFIX` in `/tmp/rustyos-wine/<id>` (the 64 MiB `/home` disk is too small for a prefix; it is recreated each boot and removed with the app), `WINEDEBUG=-all`, `WINEDLLOVERRIDES="mscoree,mshtml=;explorer.exe=d"`, `WINEARCH=win64`, and an empty `DISPLAY`. The runtime is found in `~/.local/share/rustyos/runtimes/wine/bin/` or standard system paths first, and falls back to the bundled `/usr/bin/wine`; `.msi` files run through `wine msiexec /i` (staging and command wiring only, not verified in QEMU). FreeType, a display server, and 32-bit Windows components are not bundled: Wine may print font-library warnings and GUI apps do not open windows. The QEMU smoke test installs and runs the seeded `Hello-Windows.exe` (`Hello from Windows on Wine!`, exit 0).
+- **macOS `.dmg`:** the UDIF `koly` trailer is validated (UDIF version 1–4, 512-byte trailer, data-fork/map offsets; the UDIF checksum is not verified) and the image is staged. Launch needs a Darling adapter at `~/.local/share/rustyos/runtimes/darling/bin/darling` (or a system path); it is invoked with the staged payload path.
+- **Android `.apk`:** ZIP and binary `AndroidManifest.xml` parsing reads the package name, version, label (plain strings; `@string/...` resource references fall back to the file name), and permissions; the APK is staged with its app entry. Launch needs Waydroid or ADB under `~/.local/share/rustyos/runtimes/android/bin/` (or system paths): Waydroid runs `app install <apk>` then `app launch <package>`; ADB runs `install -r <apk>` then `shell monkey -p <package> -c android.intent.category.LAUNCHER 1`.
+- **Runtimes and limits:** the Runtimes tab and `rustyos-run runtimes` show Linux and Windows (Wine) as Ready; Darling and Android are Missing with the expected path, so macOS and Android apps are validated and staged only. Packages are capped at 96 MiB; extraction allows up to 128 MiB, 4,096 files, and 8,192 archive entries, and decompressed zstd and xz payloads are capped at 128 MiB (the `xz` child is killed at the limit). Absolute paths, `..`, and relative symlinks escaping the payload are rejected; absolute symlinks are skipped. Native launches stop after 12 seconds, Wine launches after 120 seconds (first Wine start in QEMU takes about 35 seconds), and output is capped at 64 KiB; Run/Install run synchronously and pause the UI while they work. There is no display server or network support, so GUI apps and dependency-heavy packages will not run.
+- **Launch and CLI:** installed apps and runtime adapters launch through `/init --app-sandbox compat` (Terminal Landlock rules: `/home/rusty` and `/tmp` writable, raw `/dev` blocked except `/dev/null`). The same commands work as `rustyos-run <list|scan|info|install|run|remove|runtimes>`, `/init compat ...`, or `rustyos-init compat ...`.
 
 ## Architecture at a glance
 
@@ -223,7 +243,7 @@ flowchart LR
 - **Root PID 1 supervisor (`rustyos-init`)**: handles mounts, modules, splash, device grants, and starts the broker and session.
 - **Display and input broker (uid 1001, gid 1000)**: the only process with raw `/dev/dri/card0` access. It runs under its own Landlock + seccomp policy with a shared frame file and Unix sockets in `/run/rustyos`.
 - **Desktop session (uid 1000, `rusty`)**: `rustyos-shell` and Terminal run with session-wide Landlock + seccomp (`PR_SET_NO_NEW_PRIVS`; `/dev/null` and `/run/rustyos` allowed, raw `/dev` blocked). It exits with code 14 if sandbox probes fail.
-- **Per-app helpers**: Terminal, Files, Notes, Settings, Calculator, and Gallery profiles add a second Landlock layer. Terminal can write only `/home/rusty` and `/tmp`; raw `/dev` nodes are denied except `/dev/null`.
+- **Per-app helpers**: Terminal, Files, Notes, Settings, Calculator, and Gallery profiles add a second Landlock layer. Terminal can write only `/home/rusty` and `/tmp`; raw `/dev` nodes are denied except `/dev/null`. Installed apps and runtime adapters launch through the `compat` profile, which uses the same Landlock rules as Terminal.
 - **Lock screen**: reads `/home/.rustyos-auth` (salted iterated SHA-256). An opaque dark cover hides the desktop; wrong passwords are denied and the password is never logged.
 
 The model is process separation plus Landlock and seccomp. It has no mount namespaces, separate app processes, multi-user login service, or service supervision. See [SECURITY.md](SECURITY.md) and [docs/architecture.md](docs/architecture.md).
@@ -251,7 +271,7 @@ cd RustyOS
 bash image/build-iso.sh
 ```
 
-On first use, the script downloads 12 pinned inputs into `build/cache/`, checks every SHA-256 digest, and writes:
+On first use, the script downloads 23 pinned inputs into `build/cache/`, checks every SHA-256 digest, and writes:
 
 - `test.iso` — BIOS- and UEFI-bootable desktop preview image
 - `test.json` — sizes, digests, and pinned kernel release
@@ -302,23 +322,24 @@ flowchart LR
 | VirtualBox 7.2.24, frame 2 render | 46.04 ms | 9.19 ms |
 | VirtualBox 7.2.24, frame 2 present | 48.03 ms | 5.01 ms |
 
-Measured on the verification host on 2026-12-19. The VirtualBox columns compare the earlier ISO with the final audit-fixed ISO (BIOS, VMSVGA, 64 MB VRAM, 3D off). Host probe numbers use three open windows. Final QEMU smoke (TCG): first frame 247.92 ms render and 170.48 ms present; max render 259.65 ms, max present 170.48 ms. These are software-rendered results, not GPU or real-hardware claims.
+Measured on the verification host on 2026-12-19 (VirtualBox columns); QEMU smoke numbers are from 2026-12-20. The VirtualBox columns compare the earlier ISO with the final audit-fixed ISO (BIOS, VMSVGA, 64 MB VRAM, 3D off). Host probe numbers use three open windows. QEMU desktop smoke on the 2026-12-20 ISO (TCG): first frame 165.48 ms render and 94.76 ms present; max render 222 ms, max present 94.76 ms. These are software-rendered results, not GPU or real-hardware claims.
 
 > [!NOTE]
-> The 5-second boot target is not met on the verification host. With pure TCG software emulation (no KVM or WHPX), desktop-ready took 13–21 s. The latest smoke run took 15,675 ms. See [docs/blockers.md](docs/blockers.md), B-001.
+> The 5-second boot target is not met on the verification host. With pure TCG software emulation (no KVM or WHPX), desktop-ready took 13–22 s. The latest smoke run took 22,019 ms; its initramfs is larger because it carries the bundled Wine runtime. See [docs/blockers.md](docs/blockers.md), B-001.
 
 ## Verification
 
 | Check | Result |
 |:--|:--|
-| QEMU desktop smoke test (`tests/qemu-smoke.mjs`) | ✅ **PASS** on the final `test.iso` with the clean kernel command line: lock screen, sandbox, broker + page flip, Terminal app sandbox, saves, real input, drag/resize, apps, theme/wallpaper, Files, Calendar, Activity Monitor, Control Center screenshot to `Pictures`, confirmation dialog, clean exit, and persistence reboot. |
-| Built-in self-tests in QEMU | ✅ `rustyos.test=1` passed **12/12** checks with `RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true` on DRM + FAT16 disk and on fbdev + RAM; checks include Files create/rename/Trash, Calendar month navigation, Activity Monitor refresh, and screenshot PNG save. |
-| QEMU legacy BIOS boot (`tests/qemu-bios-boot.mjs`) | ✅ **PASS** with SeaBIOS, default VGA, PS/2 input, and a data disk; no kernel panic; non-black lock-screen screenshot. |
-| VirtualBox 7.2.24 display check | ✅ **PASS** on the final `test.iso` (VMSVGA, BIOS, 64 MB VRAM, 3D off) and on earlier BIOS/UEFI × VMSVGA/VBoxSVGA runs; all unlocked with `rusty`. |
-| Actual `RustyOS` VM check | ✅ **PASS** (8,379 MB RAM, 5 vCPUs, VMSVGA, 128 MB VRAM, 3D off): headless boot of the final `test.iso`, lock screen, unlock with `rusty`, desktop at 1280×800; powered off after the check. |
-| Display fallbacks | ✅ QEMU UEFI standard VGA, Cirrus (800×600), and QXL (1024×768) reached desktop-ready with the DRM page-flip path. |
-| Format, lint, and unit tests | ✅ `cargo fmt --all --check`, host and musl clippy with `-D warnings`, and 177 workspace tests passed. 12/12 asset digests verified. Two Unix-only init tests compile under musl clippy but do not run on the Windows host. |
-| Boot-mode matrix (`tests/qemu-boot-modes.mjs`) | ⚠️ 21/21 modes passed earlier with the 8-check self-test. The matrix expectations now require 12/12 checks. A full rerun was blocked by Windows Defender on temporary ISOs; the 12-check self-test was verified directly in QEMU on DRM + disk and fbdev + RAM. This is a host antivirus block, not a test failure. |
+| QEMU desktop smoke test (`tests/qemu-smoke.mjs`) | ✅ **PASS** on the final `test.iso` (SHA-256 `4dd98933…`) with the clean kernel command line: lock screen, sandbox, broker + page flip, Terminal app sandbox, `rustyos-run` CLI and `/init compat runtimes`, saves, real input, drag/resize, apps, theme/wallpaper, Files, Calendar, Activity Monitor, App Installer installed/ran/removed the seeded Linux tar.gz, xz Debian package, and Windows `.exe` (bundled Wine), Control Center screenshot to `Pictures`, confirmation dialog, clean exit, and persistence reboot (22,019 ms desktop-ready; 21,529 ms reboot; three new installer screenshots viewed in this pass). |
+| App Installer and compatibility engine | ✅ Host: 20 compatibility engine unit tests pass (format detection, ELF/PE/RPM/Android binary-manifest parsers, path and symlink safeguards, safe extraction, zstd `.deb`/`.rpm` fixtures, seeded xz `.deb` and 64-bit `.exe` validation, `.deb`/RPM/multi-member Alpine installs including the real pinned BusyBox `.apk`, `.exe`/`.msi`/`.dmg` staging, runtime discovery, linker preflight, manifest-id/directory match, demo package). QEMU: the App Installer installed, ran, and removed `Hello-RustyOS-1.0-linux.tar.gz` (`Hello from RustyOS!`, exit 0), `Hello-RustyOS-XZ-1.0-linux.deb` (`Hello from RustyOS XZ!`, exit 0), and `Hello-Windows.exe` via bundled Wine (`Hello from Windows on Wine!`, exit 0). zstd payloads are covered by host tests only. Real MSI, Darling, and Waydroid/ADB launches were **not tested**: no MSI fixture or Darling/Android runtime is available here; 32-bit `.exe` files are rejected. |
+| Built-in self-tests in QEMU | ✅ `rustyos.test=1` passed **12/12** checks on an earlier installer ISO with `RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true` on DRM + FAT16 disk (`uptime_ms=13060`, six-profile app-sandbox self-test ok); checks include Files create/rename/Trash, Calendar month navigation, Activity Monitor refresh, and screenshot PNG save. Earlier builds also passed on fbdev + RAM. Not rerun for the 2026-12-20 Wine/xz build. |
+| QEMU legacy BIOS boot (`tests/qemu-bios-boot.mjs`) | ✅ **PASS** on an earlier build with SeaBIOS, default VGA, PS/2 input, and a data disk; no kernel panic; non-black lock-screen screenshot. Not rerun for the installer build. |
+| VirtualBox 7.2.24 display check | ✅ **PASS** on an earlier `test.iso` build (VMSVGA, BIOS, 64 MB VRAM, 3D off) and on earlier BIOS/UEFI × VMSVGA/VBoxSVGA runs; all unlocked with `rusty`. Not rerun for the installer build. |
+| Actual `RustyOS` VM check | ✅ **PASS** on an earlier build (8,379 MB RAM, 5 vCPUs, VMSVGA, 128 MB VRAM, 3D off): headless boot, lock screen, unlock with `rusty`, desktop at 1280×800. Not rerun for the installer build. |
+| Display fallbacks | ✅ QEMU UEFI standard VGA, Cirrus (800×600), and QXL (1024×768) reached desktop-ready with the DRM page-flip path on earlier builds. |
+| Format, lint, and unit tests | ✅ `cargo fmt --all --check`, host and musl clippy with `-D warnings`, and 207 workspace tests passed (including 20 compatibility engine tests plus installer layout/state tests). 23/23 asset digests verified. Two Unix-only init tests compile under musl clippy but do not run on the Windows host. |
+| Boot-mode matrix (`tests/qemu-boot-modes.mjs`) | ⚠️ 21/21 modes passed earlier with the 8-check self-test. The matrix expectations require 12/12 checks. A full rerun is blocked by Windows Defender on temporary ISOs; the 12-check self-test was verified directly in QEMU on DRM + disk (and on fbdev + RAM on an earlier build). This is a host antivirus block, not a test failure. |
 | 5-second boot target | ❌ **Not met** under pure TCG (blocker B-001); no KVM/WHPX host was available. |
 | Real hardware / remote CI | ⚠️ **Not tested** here. QEMU and VirtualBox only. The CI workflow is defined in `.github/workflows/ci.yml`. |
 
@@ -335,8 +356,8 @@ crates/
   framebuffer/       DRM/KMS double-buffered dumb-buffer page flips + dirtyfb/fbdev fallback FFI
   linux-input/       Linux evdev input FFI
   sys/               minimal mount/sethostname/finit_module/sync/Landlock/seccomp wrappers
-  shell/             desktop state, window manager, menus, overlays, lock screen/auth, apps, preview CLI
-  init/              rustyos-init: root PID 1 supervisor, uid 1001 display/input broker, sandboxed session
+  shell/             desktop state, window manager, menus, overlays, lock screen/auth, apps, compatibility engine (compat/), preview CLI
+  init/              rustyos-init: root PID 1 supervisor, uid 1001 display/input broker, sandboxed session, rustyos-run CLI
   image-builder/     pinned assets, MBR/FAT16 + ext4 target generator/check, initramfs/cpio, ISO9660/El Torito
   bench/             software render benchmark harness
 boot/limine/         Limine configuration

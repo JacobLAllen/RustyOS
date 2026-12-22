@@ -21,6 +21,7 @@ pub enum AppIcon {
     Gallery,
     Activity,
     Calendar,
+    Installer,
     Trash,
 }
 
@@ -37,6 +38,7 @@ impl AppIcon {
             AppIcon::Gallery => theme.icons.photos,
             AppIcon::Activity => theme.icons.activity,
             AppIcon::Calendar => theme.icons.calendar,
+            AppIcon::Installer => theme.icons.installer,
             AppIcon::Trash => theme.icons.trash,
         }
     }
@@ -377,6 +379,36 @@ fn draw_app_glyph(
                 }
             }
         }
+        AppIcon::Installer => {
+            // Package tray with a downward install arrow.
+            let tray = RectF::new(cx - s * 0.25, cy + s * 0.02, s * 0.5, s * 0.26);
+            canvas.stroke_round_rect(tray, s * 0.06, s * 0.055, ink);
+            canvas.draw_line(cx, cy - s * 0.27, cx, cy + s * 0.08, s * 0.055, ink);
+            canvas.draw_line(
+                cx - s * 0.12,
+                cy - s * 0.05,
+                cx,
+                cy + s * 0.08,
+                s * 0.055,
+                ink,
+            );
+            canvas.draw_line(
+                cx + s * 0.12,
+                cy - s * 0.05,
+                cx,
+                cy + s * 0.08,
+                s * 0.055,
+                ink,
+            );
+            canvas.draw_line(
+                cx - s * 0.11,
+                cy + s * 0.19,
+                cx + s * 0.11,
+                cy + s * 0.19,
+                s * 0.04,
+                ink,
+            );
+        }
         AppIcon::Trash => {
             let t = s * 0.048;
             canvas.draw_line(
@@ -681,6 +713,7 @@ mod tests {
             AppIcon::Gallery,
             AppIcon::Activity,
             AppIcon::Calendar,
+            AppIcon::Installer,
             AppIcon::Trash,
         ] {
             let mut c = Canvas::new(80, 80, theme.palette.desktop);

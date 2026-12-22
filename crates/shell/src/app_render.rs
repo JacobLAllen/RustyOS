@@ -1,17 +1,18 @@
 //! Rendering for each built-in app inside a window layer.
 
 use design_tokens::theme::Accent;
-use design_tokens::{Color, Theme};
+use design_tokens::{Color, Material, Theme};
 use glass_render::icons::{draw_glyph, Glyph};
 use glass_render::{Canvas, FontWeight, Fonts, RectF};
 
 use crate::apps::{
-    format_uptime, AppState, CalendarState, FilesState, MonitorState, NotesState, SettingsState,
+    format_uptime, AppState, CalendarState, FilesState, InstallerState, InstallerTab, MonitorState,
+    NotesState, SettingsState,
 };
 use crate::clock;
 use crate::layout::{
-    calc_layout, calendar_layout, files_layout, gallery_layout, monitor_layout, notes_layout,
-    settings_layout, terminal_rect, CALC_KEYS,
+    calc_layout, calendar_layout, files_layout, gallery_layout, installer_layout, monitor_layout,
+    notes_layout, settings_layout, terminal_rect, CALC_KEYS,
 };
 use crate::settings::{
     accent_id, Brightness, SessionSettings, SettingsPage, ThemePreset, WallpaperStyle,
@@ -52,6 +53,7 @@ pub fn render_app(
             render_calendar(canvas, inner, calendar, settings, theme, fonts)
         }
         AppState::Activity(monitor) => render_activity(canvas, inner, monitor, theme, fonts),
+        AppState::Installer(installer) => render_installer(canvas, inner, installer, theme, fonts),
     }
 }
 
@@ -66,24 +68,49 @@ fn render_files(
     let p = &theme.palette;
     let il = files_layout(inner);
     let cy = inner.y + 21.0;
-    // Toolbar buttons.
+    // Toolbar: a macOS-style segmented location group and rounded path field.
     let button_fill = p.fill_subtle.mix(p.fill, 0.45);
-    for rect in [il.home, il.documents, il.root, il.new_folder] {
-        canvas.fill_round_rect_gradient(
-            rect,
-            7.0,
-            button_fill.lighten(0.03),
-            button_fill.darken(0.02),
+    let segment = RectF::new(il.home.x, il.home.y, il.root.right() - il.home.x, il.home.h);
+    canvas.fill_round_rect_gradient(
+        segment,
+        8.0,
+        button_fill.lighten(0.04),
+        button_fill.darken(0.025),
+    );
+    canvas.stroke_round_rect(segment.inset(0.5), 7.5, 1.0, p.separator);
+    for rect in [il.documents, il.root] {
+        canvas.fill_rect(
+            RectF::new(rect.x - 3.0, rect.y + 5.0, 1.0, rect.h - 10.0),
+            p.separator.with_alpha(140),
         );
-        canvas.stroke_round_rect(rect.inset(0.5), 6.5, 1.0, p.separator);
     }
     canvas.fill_round_rect_gradient(
+        il.new_folder,
+        8.0,
+        p.accent_soft.mix(p.fill, 0.25).lighten(0.03),
+        p.accent_soft.mix(p.fill, 0.25).darken(0.02),
+    );
+    canvas.stroke_round_rect(
+        il.new_folder.inset(0.5),
+        7.5,
+        1.0,
+        p.accent_border.with_alpha(110),
+    );
+    canvas.fill_round_rect_gradient(
         il.up,
-        7.0,
-        button_fill.lighten(0.03),
+        8.0,
+        button_fill.lighten(0.04),
         button_fill.darken(0.02),
     );
-    canvas.stroke_round_rect(il.up.inset(0.5), 6.5, 1.0, p.separator);
+    canvas.stroke_round_rect(il.up.inset(0.5), 7.5, 1.0, p.separator);
+    let path_fill = p.fill_subtle.mix(p.fill, 0.4);
+    canvas.fill_round_rect_gradient(
+        il.path,
+        8.0,
+        path_fill.lighten(0.02),
+        path_fill.darken(0.02),
+    );
+    canvas.stroke_round_rect(il.path.inset(0.5), 7.5, 1.0, p.separator);
     draw_glyph(
         canvas,
         Glyph::ArrowUp,
@@ -131,14 +158,20 @@ fn render_files(
     );
 
     let path_text = state.cwd.to_string_lossy().to_string();
-    let path_shown = truncate_to_width(fonts, FontWeight::Medium, &path_text, 12.0, il.path.w);
+    let path_shown = truncate_to_width(
+        fonts,
+        FontWeight::Medium,
+        &path_text,
+        11.5,
+        il.path.w - 20.0,
+    );
     fonts.draw_middle(
         canvas,
         FontWeight::Medium,
         &path_shown,
-        il.path.x,
+        il.path.x + 10.0,
         cy,
-        12.0,
+        11.5,
         p.text_secondary,
     );
 
@@ -173,7 +206,8 @@ fn render_files(
         let entry = &state.entries[*entry_index];
         let row_y = il.list.y + index as f32 * il.row_height;
         let row_cy = row_y + il.row_height * 0.5;
-        if state.selected.as_deref() == Some(entry.name.as_str()) {
+        let selected = state.selected.as_deref() == Some(entry.name.as_str());
+        if selected {
             canvas.fill_round_rect(
                 RectF::new(
                     il.list.x + 4.0,
@@ -182,10 +216,16 @@ fn render_files(
                     il.row_height - 2.0,
                 ),
                 6.0,
-                p.selection.with_alpha(p.selection.a.max(72)),
+                p.selection.with_alpha(if theme.uses_opaque_surfaces() {
+                    215
+                } else {
+                    190
+                }),
             );
         }
-        let icon_color = if entry.is_dir {
+        let icon_color = if selected {
+            p.text_on_accent
+        } else if entry.is_dir {
             p.accent.lighten(0.25)
         } else {
             p.text_tertiary
@@ -205,7 +245,11 @@ fn render_files(
             il.list.x + 38.0,
             row_cy,
             12.5,
-            p.text_primary,
+            if selected {
+                p.text_on_accent
+            } else {
+                p.text_primary
+            },
         );
         let detail = if entry.is_dir {
             "Folder".to_string()
@@ -219,16 +263,11 @@ fn render_files(
             il.list.right() - 10.0,
             row_cy + 4.0,
             11.0,
-            p.text_tertiary,
-        );
-        canvas.fill_rect(
-            RectF::new(
-                il.list.x + 8.0,
-                row_y + il.row_height - 1.0,
-                il.list.w - 16.0,
-                1.0,
-            ),
-            p.separator.with_alpha(14),
+            if selected {
+                p.text_on_accent.with_alpha(205)
+            } else {
+                p.text_tertiary
+            },
         );
     }
     if visible.len() > state.scroll + capacity {
@@ -465,14 +504,29 @@ fn render_notes(
     let p = &theme.palette;
     let nl = notes_layout(inner);
     let header_cy = inner.y + 21.0;
+    // Small yellow note marker, like the Notes app icon.
+    canvas.fill_circle_gradient(
+        inner.x + 19.0,
+        header_cy,
+        5.0,
+        Color::hex(0xFFE066),
+        Color::hex(0xE9B824),
+    );
+    canvas.stroke_circle(
+        inner.x + 19.0,
+        header_cy,
+        5.0,
+        1.0,
+        Color::BLACK.with_alpha(30),
+    );
     let label = format!("File: {}", state.file_label());
-    let label_max = (nl.save.x - 12.0 - (inner.x + 16.0) - 90.0).max(40.0);
+    let label_max = (nl.save.x - 12.0 - (inner.x + 30.0) - 90.0).max(40.0);
     let label = truncate_to_width(fonts, FontWeight::Medium, &label, 12.0, label_max);
     fonts.draw_middle(
         canvas,
         FontWeight::Medium,
         &label,
-        inner.x + 16.0,
+        inner.x + 30.0,
         header_cy,
         12.0,
         p.text_primary,
@@ -493,9 +547,9 @@ fn render_notes(
     );
 
     let area = nl.text_area;
-    draw_card(canvas, area, 10.0, theme);
+    draw_card(canvas, area, 12.0, theme);
     if state.select_all && !state.chars.is_empty() {
-        canvas.fill_round_rect(area.inset(1.0), 9.0, p.selection.with_alpha(130));
+        canvas.fill_round_rect(area.inset(1.0), 11.0, p.selection.with_alpha(130));
     }
     let pad = 14.0;
     let text_x = area.x + pad;
@@ -505,6 +559,19 @@ fn render_notes(
     let px = 13.0;
     let lines = wrap_chars(&state.chars, fonts, px, max_width);
     let visible = (((area.h - pad * 2.0) / line_h).floor() as usize).max(1);
+    // Faint ruled paper lines, like the macOS Notes editor.
+    let rule_color = if theme.uses_opaque_surfaces() {
+        p.separator.with_alpha(120)
+    } else {
+        p.separator.with_alpha(28)
+    };
+    for row in 0..visible {
+        let rule_y = text_top + row as f32 * line_h + line_h - 4.0;
+        canvas.fill_rect(
+            RectF::new(area.x + 10.0, rule_y, area.w - 20.0, 1.0),
+            rule_color,
+        );
+    }
     let cursor = state.cursor.min(state.chars.len());
     let caret_line = lines
         .iter()
@@ -555,50 +622,53 @@ fn render_notes(
     }
 }
 
+/// macOS-style calculator: dark body, right-aligned display, and circular keys
+/// with orange operators. Hit rectangles stay in `calc_layout`.
 fn render_calculator(
     canvas: &mut Canvas,
     inner: RectF,
     state: &crate::apps::CalculatorState,
-    theme: &Theme,
+    _theme: &Theme,
     fonts: &Fonts,
 ) {
-    let p = &theme.palette;
     let cl = calc_layout(inner);
-    let opaque = theme.uses_opaque_surfaces();
-    let display_fill = p.window_bg.with_alpha(if opaque { 255 } else { 170 });
-    canvas.fill_round_rect_gradient(
-        cl.display,
-        12.0,
-        display_fill.lighten(0.03),
-        display_fill.darken(0.03),
+    let body = inner.inset(4.0);
+    canvas.fill_round_rect_gradient(body, 12.0, Color::hex(0x262628), Color::hex(0x141416));
+    canvas.stroke_round_rect(body.inset(0.5), 11.5, 1.0, Color::WHITE.with_alpha(20));
+    canvas.fill_round_rect_gradient(cl.display, 12.0, Color::hex(0x111113), Color::hex(0x0A0A0C));
+    canvas.stroke_round_rect(
+        cl.display.inset(0.5),
+        11.5,
+        1.0,
+        Color::WHITE.with_alpha(16),
     );
-    canvas.stroke_round_rect(cl.display.inset(0.5), 11.5, 1.0, p.separator);
+
     let value = state.display();
     let font_size = if value.chars().count() > 12 {
         20.0
     } else if value.chars().count() > 9 {
-        25.0
+        26.0
     } else {
-        32.0
+        34.0
     };
     let shown = truncate_to_width(
         fonts,
         FontWeight::Medium,
         &value,
         font_size,
-        cl.display.w - 28.0,
+        cl.display.w - 32.0,
     );
     fonts.draw_right(
         canvas,
         FontWeight::Medium,
         &shown,
-        cl.display.right() - 14.0,
-        cl.display.y + 64.0,
+        cl.display.right() - 18.0,
+        cl.display.y + 76.0,
         font_size,
         if state.error.is_some() {
-            p.danger
+            Color::hex(0xFF6B6B)
         } else {
-            p.text_primary
+            Color::WHITE
         },
     );
     let secondary = state.secondary();
@@ -608,68 +678,52 @@ fn render_calculator(
             FontWeight::Regular,
             &secondary,
             11.0,
-            cl.display.w - 28.0,
+            cl.display.w - 32.0,
         );
         fonts.draw_right(
             canvas,
             FontWeight::Regular,
             &secondary,
-            cl.display.right() - 14.0,
-            cl.display.bottom() - 12.0,
+            cl.display.right() - 18.0,
+            cl.display.y + 26.0,
             11.0,
             if state.error.is_some() {
-                p.danger
+                Color::hex(0xFF8A8A)
             } else {
-                p.text_tertiary
+                Color::hex(0xA1A1A6)
             },
         );
     }
 
+    let operator_fill = Color::hex(0xFF9F0A);
+    let function_fill = Color::hex(0xA5A5A5);
+    let digit_fill = Color::hex(0x505054);
     for (row, row_buttons) in cl.buttons.iter().enumerate() {
         for (col, rect) in row_buttons.iter().enumerate() {
             let label = CALC_KEYS[row][col];
-            let radius = 10.0;
-            let (fill, ink, stroke) = if label == "=" {
-                (
-                    p.accent.with_alpha(255),
-                    p.text_on_accent,
-                    p.accent.lighten(0.3).with_alpha(170),
-                )
-            } else if matches!(label, "+" | "-" | "*" | "/" | "%") {
-                (
-                    p.accent_soft.mix(p.fill, 0.35),
-                    p.text_primary,
-                    p.accent_border.with_alpha(90),
-                )
-            } else if matches!(label, "AC" | "DEL" | "+/-") {
-                (
-                    p.fill.mix(p.fill_subtle, 0.3),
-                    if label == "AC" {
-                        p.danger
-                    } else {
-                        p.text_secondary
-                    },
-                    p.separator,
-                )
+            let is_operator = matches!(label, "+" | "-" | "*" | "/" | "%" | "=");
+            let is_function = matches!(label, "AC" | "DEL");
+            let (fill, ink) = if is_operator {
+                (operator_fill, Color::WHITE)
+            } else if is_function {
+                (function_fill, Color::hex(0x1C1C1E))
             } else {
-                (
-                    p.fill_subtle.mix(p.fill, 0.35),
-                    p.text_primary,
-                    p.separator.with_alpha(40),
-                )
+                (digit_fill, Color::WHITE)
             };
-            canvas.fill_round_rect_gradient(*rect, radius, fill.lighten(0.035), fill.darken(0.035));
-            canvas.stroke_round_rect(rect.inset(0.5), radius - 0.5, 1.0, stroke);
-            let font_size = if label == "+/-" { 12.5 } else { 15.0 };
-            fonts.draw_center_middle(
-                canvas,
-                FontWeight::Medium,
-                label,
-                rect.center_x(),
-                rect.center_y(),
-                font_size,
-                ink,
-            );
+            let cx = rect.center_x();
+            let cy = rect.center_y();
+            let radius = (rect.w.min(rect.h) * 0.5 - 2.0).max(12.0);
+            canvas.fill_circle_gradient(cx, cy, radius, fill.lighten(0.07), fill.darken(0.06));
+            canvas.stroke_circle(cx, cy, radius, 1.0, Color::BLACK.with_alpha(40));
+            let font_size = if label == "+/-" { 13.5 } else { 20.0 };
+            let font_size = if is_function {
+                13.5
+            } else if is_operator {
+                font_size + 2.0
+            } else {
+                font_size
+            };
+            fonts.draw_center_middle(canvas, FontWeight::Medium, label, cx, cy, font_size, ink);
         }
     }
 }
@@ -762,15 +816,65 @@ fn render_settings(
         20.0,
         p.text_primary,
     );
+    // macOS-style segmented page control.
+    let tab_track = RectF::new(
+        sl.tabs[0].x - 4.0,
+        sl.tabs[0].y - 3.0,
+        sl.tabs[5].right() - sl.tabs[0].x + 8.0,
+        sl.tabs[0].h + 6.0,
+    );
+    let opaque_settings = theme.uses_opaque_surfaces();
+    let track_fill = if opaque_settings {
+        theme.surface(Material::GlassClear).effective_fill(true)
+    } else {
+        p.fill_subtle.mix(p.fill_strong, 0.45)
+    };
+    canvas.fill_round_rect_gradient(
+        tab_track,
+        10.0,
+        track_fill.lighten(0.03),
+        track_fill.darken(0.025),
+    );
+    canvas.stroke_round_rect(tab_track.inset(0.5), 9.5, 1.0, p.separator);
     for (index, page) in SettingsPage::ALL.iter().enumerate() {
-        draw_button(
+        let tab = sl.tabs[index];
+        let active = state.page == *page;
+        if active {
+            let pill = tab.inset(2.0);
+            let top = if opaque_settings {
+                p.window_bg.with_alpha(255).lighten(0.04)
+            } else {
+                p.accent.with_alpha(78)
+            };
+            let bottom = top.darken(0.04);
+            canvas.fill_round_rect_gradient(pill, 8.0, top, bottom);
+            canvas.stroke_round_rect(
+                pill.inset(0.5),
+                7.5,
+                1.0,
+                if opaque_settings {
+                    p.separator
+                } else {
+                    p.accent_border.with_alpha(130)
+                },
+            );
+        }
+        fonts.draw_center_middle(
             canvas,
-            sl.tabs[index],
+            if active {
+                FontWeight::SemiBold
+            } else {
+                FontWeight::Medium
+            },
             page.label(),
-            state.page == *page,
-            theme,
-            fonts,
+            tab.center_x(),
+            tab.center_y(),
             10.5,
+            if active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            },
         );
     }
     draw_card(canvas, sl.card, 14.0, theme);
@@ -1951,4 +2055,813 @@ fn render_gallery(
             },
         );
     }
+}
+
+// ---------- App Installer ----------
+
+fn installer_wrap(
+    fonts: &Fonts,
+    text: &str,
+    px: f32,
+    max_width: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if max_lines == 0 {
+        return lines;
+    }
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if fonts.width(FontWeight::Regular, &candidate, px) <= max_width {
+                current = candidate;
+            } else {
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                    if lines.len() >= max_lines {
+                        return lines;
+                    }
+                }
+                current = word.to_string();
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+        }
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn installer_paragraph(
+    canvas: &mut Canvas,
+    fonts: &Fonts,
+    text: &str,
+    x: f32,
+    mut y: f32,
+    max_width: f32,
+    max_lines: usize,
+    px: f32,
+    weight: FontWeight,
+    color: Color,
+) -> f32 {
+    for line in installer_wrap(fonts, text, px, max_width, max_lines) {
+        let line = truncate_to_width(fonts, weight, &line, px, max_width);
+        fonts.draw(canvas, weight, &line, x, y, px, color);
+        y += px * 1.42;
+    }
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn installer_info_row(
+    canvas: &mut Canvas,
+    fonts: &Fonts,
+    label: &str,
+    value: &str,
+    x: f32,
+    y: f32,
+    width: f32,
+    theme: &Theme,
+) -> f32 {
+    let p = &theme.palette;
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        label,
+        x,
+        y,
+        9.5,
+        p.text_tertiary,
+    );
+    let value = truncate_tail_to_width(fonts, FontWeight::Regular, value, 11.0, width);
+    fonts.draw(
+        canvas,
+        FontWeight::Regular,
+        &value,
+        x,
+        y + 16.0,
+        11.0,
+        p.text_secondary,
+    );
+    y + 36.0
+}
+
+fn render_installer(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &InstallerState,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    use crate::compat::{format_size, Backend};
+    let p = &theme.palette;
+    let il = installer_layout(inner);
+
+    // Segmented tabs.
+    let strip = RectF::new(
+        il.tabs[0].x,
+        il.tabs[0].y,
+        il.tabs[2].right() - il.tabs[0].x,
+        il.tabs[0].h,
+    );
+    canvas.fill_round_rect(strip, 10.0, p.fill_subtle.mix(p.fill, 0.4));
+    canvas.stroke_round_rect(strip.inset(0.5), 9.5, 1.0, p.separator);
+    for (index, tab) in InstallerTab::ALL.iter().enumerate() {
+        let rect = il.tabs[index];
+        let active = state.tab == *tab;
+        if active {
+            canvas.fill_round_rect(rect.inset(3.0), 8.0, p.accent);
+        }
+        fonts.draw_center_middle(
+            canvas,
+            if active {
+                FontWeight::SemiBold
+            } else {
+                FontWeight::Medium
+            },
+            tab.label(),
+            rect.center_x(),
+            rect.center_y(),
+            11.5,
+            if active {
+                p.text_on_accent
+            } else {
+                p.text_secondary
+            },
+        );
+    }
+    draw_button(canvas, il.refresh, "Refresh", false, theme, fonts, 11.5);
+    draw_card(canvas, il.list, 12.0, theme);
+    draw_card(canvas, il.details, 12.0, theme);
+    draw_card(canvas, il.status, 9.0, theme);
+
+    // List rows.
+    let visible = il.visible_rows();
+    let row_count = state.row_count();
+    let selected_index = state.selected_index();
+    let max_scroll = row_count.saturating_sub(visible);
+    let scroll = state.scroll.min(max_scroll);
+    if row_count == 0 {
+        let (title, detail) = match state.tab {
+            InstallerTab::Available => (
+                "No packages found",
+                "Put .exe, .msi, .dmg, .apk, .deb, .rpm, .tar.gz, or Linux apps in ~/Downloads or ~/Desktop, then Refresh.",
+            ),
+            InstallerTab::Installed => (
+                "No installed apps",
+                "Select a package in Available and choose Install.",
+            ),
+            InstallerTab::Runtimes => ("No runtimes", "Press Refresh to rescan."),
+        };
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::SemiBold,
+            title,
+            il.list.center_x(),
+            il.list.y + il.list.h * 0.4,
+            13.0,
+            p.text_secondary,
+        );
+        installer_paragraph(
+            canvas,
+            fonts,
+            detail,
+            il.list.x + 18.0,
+            il.list.y + il.list.h * 0.4 + 24.0,
+            il.list.w - 36.0,
+            4,
+            10.5,
+            FontWeight::Regular,
+            p.text_tertiary,
+        );
+    } else {
+        for visible_index in 0..visible {
+            let index = scroll + visible_index;
+            if index >= row_count {
+                break;
+            }
+            let row = il.row_rect(visible_index);
+            let selected = selected_index == Some(index) && state.tab != InstallerTab::Runtimes;
+            if selected {
+                canvas.fill_round_rect(row, 8.0, p.accent_soft.mix(p.fill, 0.15));
+                canvas.stroke_round_rect(row.inset(0.5), 7.5, 1.0, p.accent_border.with_alpha(140));
+            }
+            match state.tab {
+                InstallerTab::Available => {
+                    if let Some(probe) = state.packages.get(index) {
+                        let chip = RectF::new(row.right() - 68.0, row.y + 8.0, 58.0, 18.0);
+                        canvas.fill_round_rect(chip, 6.0, p.fill_subtle.mix(p.fill, 0.4));
+                        canvas.stroke_round_rect(chip.inset(0.5), 5.5, 1.0, p.separator);
+                        let chip_text = truncate_to_width(
+                            fonts,
+                            FontWeight::Medium,
+                            probe.format.short_label(),
+                            8.5,
+                            chip.w - 10.0,
+                        );
+                        fonts.draw_center_middle(
+                            canvas,
+                            FontWeight::Medium,
+                            &chip_text,
+                            chip.center_x(),
+                            chip.center_y(),
+                            8.5,
+                            p.text_secondary,
+                        );
+                        let title = truncate_to_width(
+                            fonts,
+                            FontWeight::SemiBold,
+                            &probe.file_name,
+                            12.0,
+                            (row.w - 24.0 - 66.0).max(40.0),
+                        );
+                        fonts.draw(
+                            canvas,
+                            FontWeight::SemiBold,
+                            &title,
+                            row.x + 12.0,
+                            row.y + 21.0,
+                            12.0,
+                            p.text_primary,
+                        );
+                        let subtitle =
+                            format!("{} · {}", format_size(probe.size_bytes), probe.summary);
+                        let subtitle = truncate_to_width(
+                            fonts,
+                            FontWeight::Regular,
+                            &subtitle,
+                            10.0,
+                            (row.w - 24.0).max(40.0),
+                        );
+                        fonts.draw(
+                            canvas,
+                            FontWeight::Regular,
+                            &subtitle,
+                            row.x + 12.0,
+                            row.y + 38.0,
+                            10.0,
+                            if selected {
+                                p.text_secondary
+                            } else {
+                                p.text_tertiary
+                            },
+                        );
+                    }
+                }
+                InstallerTab::Installed => {
+                    if let Some(app) = state.installed.get(index) {
+                        let chip = RectF::new(row.right() - 68.0, row.y + 8.0, 58.0, 18.0);
+                        canvas.fill_round_rect(chip, 6.0, p.fill_subtle.mix(p.fill, 0.4));
+                        canvas.stroke_round_rect(chip.inset(0.5), 5.5, 1.0, p.separator);
+                        let chip_text = truncate_to_width(
+                            fonts,
+                            FontWeight::Medium,
+                            app.format.short_label(),
+                            8.5,
+                            chip.w - 10.0,
+                        );
+                        fonts.draw_center_middle(
+                            canvas,
+                            FontWeight::Medium,
+                            &chip_text,
+                            chip.center_x(),
+                            chip.center_y(),
+                            8.5,
+                            p.text_secondary,
+                        );
+                        let title = truncate_to_width(
+                            fonts,
+                            FontWeight::SemiBold,
+                            &app.name,
+                            12.0,
+                            (row.w - 24.0 - 66.0).max(40.0),
+                        );
+                        fonts.draw(
+                            canvas,
+                            FontWeight::SemiBold,
+                            &title,
+                            row.x + 12.0,
+                            row.y + 21.0,
+                            12.0,
+                            p.text_primary,
+                        );
+                        let mut parts = Vec::new();
+                        if !app.version.is_empty() {
+                            parts.push(format!("v{}", app.version));
+                        }
+                        parts.push(app.backend.label().to_string());
+                        let subtitle = truncate_to_width(
+                            fonts,
+                            FontWeight::Regular,
+                            &parts.join(" · "),
+                            10.0,
+                            (row.w - 24.0).max(40.0),
+                        );
+                        fonts.draw(
+                            canvas,
+                            FontWeight::Regular,
+                            &subtitle,
+                            row.x + 12.0,
+                            row.y + 38.0,
+                            10.0,
+                            if selected {
+                                p.text_secondary
+                            } else {
+                                p.text_tertiary
+                            },
+                        );
+                    }
+                }
+                InstallerTab::Runtimes => {
+                    if let Some(status) = state.runtimes.get(index) {
+                        let title = truncate_to_width(
+                            fonts,
+                            FontWeight::SemiBold,
+                            status.backend.label(),
+                            12.0,
+                            (row.w - 88.0).max(60.0),
+                        );
+                        fonts.draw(
+                            canvas,
+                            FontWeight::SemiBold,
+                            &title,
+                            row.x + 12.0,
+                            row.y + 21.0,
+                            12.0,
+                            p.text_primary,
+                        );
+                        let badge = if status.available { "Ready" } else { "Missing" };
+                        let badge_w = fonts.width(FontWeight::SemiBold, badge, 10.0);
+                        fonts.draw(
+                            canvas,
+                            FontWeight::SemiBold,
+                            badge,
+                            row.right() - 12.0 - badge_w,
+                            row.y + 21.0,
+                            10.0,
+                            if status.available {
+                                p.success
+                            } else {
+                                p.warning
+                            },
+                        );
+                        let detail = status
+                            .executable
+                            .as_ref()
+                            .map(|path| path.to_string_lossy().to_string())
+                            .unwrap_or_else(|| status.hint.clone());
+                        let detail = truncate_to_width(
+                            fonts,
+                            FontWeight::Regular,
+                            &detail,
+                            10.0,
+                            (row.w - 24.0).max(40.0),
+                        );
+                        fonts.draw(
+                            canvas,
+                            FontWeight::Regular,
+                            &detail,
+                            row.x + 12.0,
+                            row.y + 38.0,
+                            10.0,
+                            p.text_tertiary,
+                        );
+                    }
+                }
+            }
+        }
+        if row_count > visible {
+            let track = RectF::new(
+                il.list.right() - 6.5,
+                il.list.y + 10.0,
+                3.0,
+                il.list.h - 20.0,
+            );
+            canvas.fill_round_rect(track, 1.5, p.fill_subtle);
+            let thumb_h = (visible as f32 / row_count as f32 * track.h).max(18.0);
+            let travel = (track.h - thumb_h).max(0.0);
+            let thumb_y = track.y + travel * (scroll as f32 / max_scroll.max(1) as f32);
+            canvas.fill_round_rect(
+                RectF::new(track.x, thumb_y, track.w, thumb_h),
+                1.5,
+                p.scrollbar,
+            );
+        }
+    }
+
+    // Details panel.
+    let dx = il.details.x + 16.0;
+    let dw = (il.details.w - 32.0).max(60.0);
+    let limit_y = il.details.bottom() - 58.0;
+    let mut y = il.details.y + 30.0;
+    match state.tab {
+        InstallerTab::Available => {
+            if let Some(probe) = state.selected_package() {
+                let title =
+                    truncate_to_width(fonts, FontWeight::SemiBold, &probe.file_name, 16.0, dw);
+                fonts.draw(
+                    canvas,
+                    FontWeight::SemiBold,
+                    &title,
+                    dx,
+                    y,
+                    16.0,
+                    p.text_primary,
+                );
+                y += 20.0;
+                let subtitle = format!(
+                    "{} · {}",
+                    probe.format.label(),
+                    format_size(probe.size_bytes)
+                );
+                let subtitle = truncate_to_width(fonts, FontWeight::Regular, &subtitle, 11.0, dw);
+                fonts.draw(
+                    canvas,
+                    FontWeight::Regular,
+                    &subtitle,
+                    dx,
+                    y,
+                    11.0,
+                    p.text_tertiary,
+                );
+                y += 18.0;
+                canvas.fill_rect(RectF::new(dx, y, dw, 1.0), p.separator);
+                y += 22.0;
+                let runtime_ready = probe.backend == Backend::Native
+                    || state
+                        .runtimes
+                        .iter()
+                        .find(|runtime| runtime.backend == probe.backend)
+                        .is_some_and(|runtime| runtime.available);
+                let runtime_text = format!(
+                    "{} — {}",
+                    probe.backend.label(),
+                    if runtime_ready {
+                        "Ready"
+                    } else {
+                        "Not installed"
+                    }
+                );
+                y = installer_info_row(canvas, fonts, "RUNTIME", &runtime_text, dx, y, dw, theme);
+                let source = probe.path.to_string_lossy().to_string();
+                y = installer_info_row(canvas, fonts, "FILE", &source, dx, y, dw, theme);
+                let plan = match probe.format {
+                    crate::compat::PackageFormat::LinuxElf => {
+                        "Copies the binary into ~/Applications and runs it natively."
+                    }
+                    crate::compat::PackageFormat::LinuxDeb
+                    | crate::compat::PackageFormat::LinuxRpm
+                    | crate::compat::PackageFormat::LinuxApk
+                    | crate::compat::PackageFormat::LinuxTarGz
+                    | crate::compat::PackageFormat::LinuxTar => {
+                        "Extracts app files into ~/Applications and finds a .desktop or runnable entry."
+                    }
+                    crate::compat::PackageFormat::WindowsExe
+                    | crate::compat::PackageFormat::WindowsMsi => {
+                        "Stages the payload for Wine, then launches it in its own app folder."
+                    }
+                    crate::compat::PackageFormat::MacDmg => {
+                        "Stages the disk image for a Darling runtime adapter."
+                    }
+                    crate::compat::PackageFormat::AndroidApk => {
+                        "Reads AndroidManifest.xml and stages the APK for Waydroid or ADB."
+                    }
+                    _ => "This format is detected for information only.",
+                };
+                y = installer_paragraph(
+                    canvas,
+                    fonts,
+                    plan,
+                    dx,
+                    y,
+                    dw,
+                    2,
+                    10.5,
+                    FontWeight::Regular,
+                    p.text_secondary,
+                );
+                for note in probe.notes.iter().take(3) {
+                    if y > limit_y - 14.0 {
+                        break;
+                    }
+                    y = installer_paragraph(
+                        canvas,
+                        fonts,
+                        note,
+                        dx,
+                        y,
+                        dw,
+                        2,
+                        10.0,
+                        FontWeight::Regular,
+                        p.text_tertiary,
+                    );
+                }
+                if !state.output.is_empty() && y < limit_y - 16.0 {
+                    y += 6.0;
+                    render_installer_output(
+                        canvas,
+                        fonts,
+                        &state.output,
+                        dx,
+                        y,
+                        dw,
+                        limit_y,
+                        theme,
+                    );
+                }
+            } else {
+                fonts.draw_center_middle(
+                    canvas,
+                    FontWeight::Medium,
+                    "Select a package to inspect",
+                    il.details.center_x(),
+                    il.details.y + il.details.h * 0.45,
+                    12.5,
+                    p.text_secondary,
+                );
+            }
+        }
+        InstallerTab::Installed => {
+            if let Some(app) = state.selected_installed() {
+                let title = truncate_to_width(fonts, FontWeight::SemiBold, &app.name, 16.0, dw);
+                fonts.draw(
+                    canvas,
+                    FontWeight::SemiBold,
+                    &title,
+                    dx,
+                    y,
+                    16.0,
+                    p.text_primary,
+                );
+                y += 20.0;
+                let mut subtitle = if app.version.is_empty() {
+                    app.format.label().to_string()
+                } else {
+                    format!("{} · v{}", app.format.label(), app.version)
+                };
+                subtitle.push_str(&format!(" · {}", app.id));
+                let subtitle = truncate_to_width(fonts, FontWeight::Regular, &subtitle, 11.0, dw);
+                fonts.draw(
+                    canvas,
+                    FontWeight::Regular,
+                    &subtitle,
+                    dx,
+                    y,
+                    11.0,
+                    p.text_tertiary,
+                );
+                y += 18.0;
+                canvas.fill_rect(RectF::new(dx, y, dw, 1.0), p.separator);
+                y += 22.0;
+                let runtime_ready = app.backend == Backend::Native
+                    || state
+                        .runtimes
+                        .iter()
+                        .find(|runtime| runtime.backend == app.backend)
+                        .is_some_and(|runtime| runtime.available);
+                let runtime_text = format!(
+                    "{} — {}",
+                    app.backend.label(),
+                    runtime_ready_status(runtime_ready)
+                );
+                y = installer_info_row(canvas, fonts, "RUNTIME", &runtime_text, dx, y, dw, theme);
+                if !app.package.is_empty() {
+                    y = installer_info_row(
+                        canvas,
+                        fonts,
+                        "PACKAGE",
+                        &app.package,
+                        dx,
+                        y,
+                        dw,
+                        theme,
+                    );
+                }
+                let entry_text = match &app.exec {
+                    Some(exec) => format!("~/Applications/{}/files/{exec}", app.id),
+                    None => format!("Staged payload: {}", app.source_name),
+                };
+                y = installer_info_row(canvas, fonts, "ENTRY", &entry_text, dx, y, dw, theme);
+                for note in app.notes.iter().take(3) {
+                    if y > limit_y - 14.0 {
+                        break;
+                    }
+                    y = installer_paragraph(
+                        canvas,
+                        fonts,
+                        note,
+                        dx,
+                        y,
+                        dw,
+                        2,
+                        10.0,
+                        FontWeight::Regular,
+                        p.text_tertiary,
+                    );
+                }
+                if y < limit_y - 16.0 {
+                    y += 4.0;
+                    render_installer_output(
+                        canvas,
+                        fonts,
+                        &state.output,
+                        dx,
+                        y,
+                        dw,
+                        limit_y,
+                        theme,
+                    );
+                }
+            } else {
+                fonts.draw_center_middle(
+                    canvas,
+                    FontWeight::Medium,
+                    "No app selected",
+                    il.details.center_x(),
+                    il.details.y + il.details.h * 0.45,
+                    12.5,
+                    p.text_secondary,
+                );
+            }
+        }
+        InstallerTab::Runtimes => {
+            fonts.draw(
+                canvas,
+                FontWeight::SemiBold,
+                "Launch runtimes",
+                dx,
+                y,
+                16.0,
+                p.text_primary,
+            );
+            y += 24.0;
+            y = installer_paragraph(
+                canvas,
+                fonts,
+                "Linux apps run natively. Windows, macOS, and Android packages use runtime adapters. Put a runtime under ~/.local/share/rustyos/runtimes/<engine>/bin/ and press Rescan.",
+                dx,
+                y,
+                dw,
+                4,
+                10.5,
+                FontWeight::Regular,
+                p.text_secondary,
+            );
+            y += 8.0;
+            for status in &state.runtimes {
+                if y > limit_y - 34.0 {
+                    break;
+                }
+                let label = format!(
+                    "{} — {}",
+                    status.backend.label(),
+                    if status.available { "Ready" } else { "Missing" }
+                );
+                let label = truncate_to_width(fonts, FontWeight::SemiBold, &label, 11.5, dw);
+                fonts.draw(
+                    canvas,
+                    FontWeight::SemiBold,
+                    &label,
+                    dx,
+                    y,
+                    11.5,
+                    if status.available {
+                        p.success
+                    } else {
+                        p.text_secondary
+                    },
+                );
+                y += 16.0;
+                let detail = status
+                    .executable
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .unwrap_or_else(|| status.hint.clone());
+                y = installer_paragraph(
+                    canvas,
+                    fonts,
+                    &detail,
+                    dx,
+                    y,
+                    dw,
+                    2,
+                    10.0,
+                    FontWeight::Regular,
+                    p.text_tertiary,
+                );
+                y += 4.0;
+            }
+        }
+    }
+
+    // Action buttons.
+    match state.tab {
+        InstallerTab::Available => draw_button(
+            canvas,
+            il.primary,
+            "Install",
+            state.selected_package().is_some(),
+            theme,
+            fonts,
+            11.5,
+        ),
+        InstallerTab::Installed => {
+            let has_app = state.selected_installed().is_some();
+            draw_button(canvas, il.primary, "Run", has_app, theme, fonts, 11.5);
+            let confirming = state
+                .selected_installed()
+                .is_some_and(|app| state.confirm_remove.as_deref() == Some(app.id.as_str()));
+            draw_button(
+                canvas,
+                il.secondary,
+                if confirming { "Confirm" } else { "Remove" },
+                confirming,
+                theme,
+                fonts,
+                11.0,
+            );
+        }
+        InstallerTab::Runtimes => {
+            draw_button(canvas, il.primary, "Rescan", true, theme, fonts, 11.5)
+        }
+    }
+
+    // Status bar.
+    canvas.fill_circle(il.status.x + 16.0, il.status.center_y(), 4.0, p.accent);
+    let status = truncate_to_width(
+        fonts,
+        FontWeight::Medium,
+        &state.status,
+        11.5,
+        (il.status.w - 44.0).max(40.0),
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::Medium,
+        &status,
+        il.status.x + 28.0,
+        il.status.center_y() + 4.0,
+        11.5,
+        p.text_secondary,
+    );
+}
+
+fn runtime_ready_status(ready: bool) -> &'static str {
+    if ready {
+        "Ready"
+    } else {
+        "Not installed"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_installer_output(
+    canvas: &mut Canvas,
+    fonts: &Fonts,
+    output: &[String],
+    x: f32,
+    mut y: f32,
+    width: f32,
+    limit_y: f32,
+    theme: &Theme,
+) -> f32 {
+    let p = &theme.palette;
+    canvas.fill_rect(RectF::new(x, y - 8.0, width, 1.0), p.separator);
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        "OUTPUT",
+        x,
+        y + 8.0,
+        9.5,
+        p.text_tertiary,
+    );
+    y += 26.0;
+    for line in output {
+        if y > limit_y {
+            break;
+        }
+        let line = truncate_to_width(fonts, FontWeight::Regular, line, 10.5, width);
+        fonts.draw(
+            canvas,
+            FontWeight::Regular,
+            &line,
+            x,
+            y,
+            10.5,
+            p.text_secondary,
+        );
+        y += 15.5;
+    }
+    y
 }

@@ -13,5 +13,8 @@ path = "src/bin/preview.rs"
 
 [dependencies]
 design-tokens.workspace = true
+flate2.workspace = true
 glass-render.workspace = true
+ruzstd.workspace = true
 sha2.workspace = true
+tar.workspace = true

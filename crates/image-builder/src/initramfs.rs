@@ -253,8 +253,10 @@ fn validate_x86_64_elf(data: &[u8], label: &str) -> Result<(), String> {
 }
 
 fn add_parent_dirs(dirs: &mut BTreeSet<String>, path: &str) {
+    // Only parent directories: the last path component is a file or symlink.
+    let parts: Vec<&str> = path.split('/').collect();
     let mut current = String::new();
-    for part in path.split('/') {
+    for part in &parts[..parts.len().saturating_sub(1)] {
         if !current.is_empty() {
             current.push('/');
         }
@@ -270,6 +272,21 @@ fn add_parent_dirs(dirs: &mut BTreeSet<String>, path: &str) {
 fn extract_apk_files(
     apk_gz: &[u8],
     wanted: &[&str],
+    files: &mut Vec<CpioEntry>,
+    dirs: &mut BTreeSet<String>,
+) -> Result<usize, String> {
+    extract_apk_files_mode(apk_gz, wanted, true, &[], files, dirs)
+}
+
+/// Extract selected APK entries. With `flatten_usr` the leading `usr/` is
+/// dropped (the compact layout used by e2fsprogs); Wine needs the standard
+/// `/usr/...` paths that its loader and shared libraries expect. Entries whose
+/// file name is in `skip_names` are ignored.
+fn extract_apk_files_mode(
+    apk_gz: &[u8],
+    wanted: &[&str],
+    flatten_usr: bool,
+    skip_names: &[&str],
     files: &mut Vec<CpioEntry>,
     dirs: &mut BTreeSet<String>,
 ) -> Result<usize, String> {
@@ -298,8 +315,16 @@ fn extract_apk_files(
         if kind.is_dir() {
             continue;
         }
-        let target = if let Some(prefix) = path.strip_prefix("usr/") {
-            prefix.to_string()
+        let leaf = path.rsplit('/').next().unwrap_or(&path);
+        if skip_names.contains(&leaf) {
+            continue;
+        }
+        let target = if flatten_usr {
+            if let Some(prefix) = path.strip_prefix("usr/") {
+                prefix.to_string()
+            } else {
+                path.clone()
+            }
         } else {
             path.clone()
         };
@@ -324,6 +349,107 @@ fn extract_apk_files(
         }
     }
     Ok(extracted)
+}
+
+/// Unix-side Wine modules that need large optional libraries (sound, video,
+/// USB, printing, OpenCL, Kerberos) not included in the initramfs. Wine loads
+/// them only for those features, so omitting them is safe for console apps.
+const WINE_UNIX_SKIP: [&str; 12] = [
+    "gphoto2.so",
+    "kerberos.so",
+    "opencl.so",
+    "sane.so",
+    "winealsa.so",
+    "winebus.so",
+    "winegstreamer.so",
+    "winepulse.so",
+    "wineusb.so",
+    "winewayland.so",
+    "winscard.so",
+    "wpcap.so",
+];
+
+/// Add the Alpine xz tool and liblzma for xz-compressed package payloads.
+/// `xz_apks[0]` is the xz package with `/usr/bin/xz`; the next package is
+/// xz-libs with `liblzma.so.5` and its target.
+fn extract_xz_runtime(
+    xz_apks: &[&[u8]],
+    files: &mut Vec<CpioEntry>,
+    dirs: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let xz = xz_apks
+        .first()
+        .ok_or_else(|| "missing xz package".to_string())?;
+    extract_apk_files_mode(xz, &["usr/bin/xz"], false, &[], files, dirs)?;
+    for apk in xz_apks.iter().skip(1) {
+        extract_apk_files_mode(
+            apk,
+            &["usr/lib/liblzma.so.5", "usr/lib/liblzma.so.5.8.5"],
+            false,
+            &[],
+            files,
+            dirs,
+        )?;
+    }
+    let names: BTreeSet<&str> = files.iter().map(|entry| entry.name.as_str()).collect();
+    if !names.contains("usr/bin/xz") {
+        return Err("xz runtime is missing usr/bin/xz".to_string());
+    }
+    if xz_apks.len() > 1 {
+        for required in ["usr/lib/liblzma.so.5", "usr/lib/liblzma.so.5.8.5"] {
+            if !names.contains(required) {
+                return Err(format!("xz runtime is missing {required}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add the 64-bit Wine runtime files to the initramfs. `wine_apks[0]` is the
+/// Alpine `wine` package; the remaining APKs supply shared libraries in
+/// `/usr/lib`. The 32-bit Windows builtins are not extracted.
+fn extract_wine_runtime(
+    wine_apks: &[&[u8]],
+    files: &mut Vec<CpioEntry>,
+    dirs: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let wine_apk = wine_apks
+        .first()
+        .ok_or_else(|| "missing Wine package".to_string())?;
+    extract_apk_files_mode(
+        wine_apk,
+        &[
+            "usr/bin",
+            "usr/lib/wine/x86_64-unix",
+            "usr/lib/wine/x86_64-windows",
+            "usr/share/wine",
+        ],
+        false,
+        &WINE_UNIX_SKIP,
+        files,
+        dirs,
+    )?;
+    for apk in wine_apks.iter().skip(1) {
+        extract_apk_files_mode(apk, &["usr/lib"], false, &[], files, dirs)?;
+    }
+    let names: BTreeSet<&str> = files.iter().map(|entry| entry.name.as_str()).collect();
+    for required in [
+        "usr/bin/wine",
+        "usr/bin/wineserver",
+        "usr/lib/wine/x86_64-unix/ntdll.so",
+        "usr/lib/wine/x86_64-unix/win32u.so",
+        "usr/lib/wine/x86_64-windows/ntdll.dll",
+        "usr/lib/wine/x86_64-windows/kernel32.dll",
+        "usr/share/wine/wine.inf",
+    ] {
+        if !names.contains(required) {
+            return Err(format!("Wine runtime is missing {required}"));
+        }
+    }
+    if wine_apks.len() > 1 && !names.contains("usr/lib/libgcc_s.so.1") {
+        return Err("Wine runtime is missing usr/lib/libgcc_s.so.1".to_string());
+    }
+    Ok(())
 }
 
 /// Build the RustyOS initramfs.
@@ -360,6 +486,29 @@ pub fn build_initramfs_with_e2fs(
     busybox_apk_gz: &[u8],
     linux_virt_apk_gz: &[u8],
     e2fs_apks: &[&[u8]],
+) -> Result<Vec<u8>, String> {
+    build_initramfs_with_packages(
+        init_bin,
+        base_initramfs_gz,
+        busybox_apk_gz,
+        linux_virt_apk_gz,
+        e2fs_apks,
+        &[],
+        &[],
+    )
+}
+
+/// Build the initramfs with the optional e2fsprogs and musl APKs, the xz tool
+/// (xz package first, then xz-libs), plus the 64-bit Wine runtime (wine
+/// package first, then shared-library APKs).
+pub fn build_initramfs_with_packages(
+    init_bin: &[u8],
+    base_initramfs_gz: &[u8],
+    busybox_apk_gz: &[u8],
+    linux_virt_apk_gz: &[u8],
+    e2fs_apks: &[&[u8]],
+    xz_apks: &[&[u8]],
+    wine_apks: &[&[u8]],
 ) -> Result<Vec<u8>, String> {
     validate_x86_64_elf(init_bin, "rustyos-init")?;
     let busybox = extract_busybox(busybox_apk_gz)?;
@@ -489,6 +638,7 @@ pub fn build_initramfs_with_e2fs(
     files.push(CpioEntry::symlink("bin/sh", "busybox"));
     files.push(CpioEntry::symlink("bin/rustyos-restore", "../init"));
     files.push(CpioEntry::symlink("bin/rustyos-install", "../init"));
+    files.push(CpioEntry::symlink("bin/rustyos-run", "../init"));
 
     if !e2fs_apks.is_empty() {
         // [e2fsprogs, e2fsprogs-libs, libblkid, libuuid, libcom_err, libeconf, musl]
@@ -511,6 +661,12 @@ pub fn build_initramfs_with_e2fs(
                 "e2fsprogs extraction incomplete: only {extracted} files"
             ));
         }
+    }
+    if !xz_apks.is_empty() {
+        extract_xz_runtime(xz_apks, &mut files, &mut dirs)?;
+    }
+    if !wine_apks.is_empty() {
+        extract_wine_runtime(wine_apks, &mut files, &mut dirs)?;
     }
     for applet in [
         "[", "ash", "cat", "chmod", "chown", "clear", "cp", "cut", "date", "df", "dmesg", "du",
@@ -750,6 +906,12 @@ mod tests {
         assert!(names.contains(&"init"));
         assert!(names.contains(&"bin/busybox"));
         assert!(names.contains(&"bin/sh"));
+        let run_tool = parsed
+            .iter()
+            .find(|e| e.name == "bin/rustyos-run")
+            .expect("bin/rustyos-run");
+        assert!(run_tool.is_symlink());
+        assert_eq!(run_tool.data, b"../init");
         let restore = parsed
             .iter()
             .find(|e| e.name == "bin/rustyos-restore")
@@ -826,6 +988,243 @@ mod tests {
         let init_entry = parsed.iter().find(|e| e.name == "init").expect("init");
         assert_eq!(init_entry.data, init);
         assert_eq!(init_entry.mode & 0o777, 0o755);
+    }
+
+    fn fake_wine_apk() -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let entries: [(&str, &[u8]); 7] = [
+                ("usr/bin/wineserver", b"wineserver"),
+                ("usr/lib/wine/x86_64-unix/ntdll.so", b""),
+                ("usr/lib/wine/x86_64-unix/win32u.so", b""),
+                ("usr/lib/wine/x86_64-unix/gphoto2.so", b"skipped"),
+                ("usr/lib/wine/x86_64-windows/ntdll.dll", b"MZntdll"),
+                ("usr/lib/wine/x86_64-windows/kernel32.dll", b"MZkernel32"),
+                ("usr/share/wine/wine.inf", b"[Version]\n"),
+            ];
+            for (path, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, data)
+                    .expect("append wine file");
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder
+                .append_link(&mut header, "usr/bin/wine64", "wine")
+                .expect("append wine symlink");
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "usr/bin/wine", b"wine".as_slice())
+                .expect("append wine loader");
+            // 32-bit Windows builtins and Wine's desktop entry stay out.
+            for path in [
+                "usr/lib/wine/i386-windows/ntdll.dll",
+                "usr/share/applications/wine.desktop",
+            ] {
+                let data = b"skip";
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, data.as_slice())
+                    .expect("append skipped file");
+            }
+            builder.finish().expect("finish wine tar");
+        }
+        gzip(&tar_bytes)
+    }
+
+    fn fake_wine_lib_apk() -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let data = b"libgcc";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "usr/lib/libgcc_s.so.1", data.as_slice())
+                .expect("append libgcc");
+            builder.finish().expect("finish lib tar");
+        }
+        gzip(&tar_bytes)
+    }
+
+    fn minimal_base_initramfs_gz() -> Vec<u8> {
+        let mut dep = String::from("kernel/drivers/gpu/drm/virtio/virtio-gpu.ko:\n");
+        for root in INPUT_MODULES.iter().chain(PERSISTENCE_MODULES.iter()) {
+            dep.push_str(&format!("{root}:\n"));
+        }
+        let mut base = vec![
+            CpioEntry::dir("usr/lib/modules/7.3.9-0-virt"),
+            CpioEntry::file(
+                "usr/lib/modules/7.3.9-0-virt/modules.dep",
+                0o644,
+                dep.into_bytes(),
+            ),
+            CpioEntry::file(
+                "usr/lib/modules/7.3.9-0-virt/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko",
+                0o644,
+                b"gpu".to_vec(),
+            ),
+        ];
+        for root in INPUT_MODULES.iter().chain(PERSISTENCE_MODULES.iter()) {
+            base.push(CpioEntry::file(
+                &format!("usr/lib/modules/7.3.9-0-virt/{root}"),
+                0o644,
+                b"module".to_vec(),
+            ));
+        }
+        write_newc_gz(&base).expect("minimal base initramfs")
+    }
+
+    #[test]
+    fn build_initramfs_includes_64bit_wine_runtime_and_skips_32bit() {
+        let base_gz = minimal_base_initramfs_gz();
+        let init = fake_elf();
+        let busybox = fake_busybox_apk();
+        let kernel_apk = fake_linux_virt_apk();
+        let wine = fake_wine_apk();
+        let lib = fake_wine_lib_apk();
+        let out = build_initramfs_with_packages(
+            &init,
+            &base_gz,
+            &busybox,
+            &kernel_apk,
+            &[],
+            &[],
+            &[&wine, &lib],
+        )
+        .expect("initramfs with wine");
+        let parsed = parse_newc_gz(&out).expect("parse wine initramfs");
+        let names: Vec<&str> = parsed.iter().map(|e| e.name.as_str()).collect();
+        for wanted in [
+            "usr",
+            "usr/bin",
+            "usr/lib",
+            "usr/lib/wine",
+            "usr/lib/wine/x86_64-windows",
+            "usr/bin/wine",
+            "usr/bin/wineserver",
+            "usr/lib/wine/x86_64-unix/ntdll.so",
+            "usr/lib/wine/x86_64-unix/win32u.so",
+            "usr/lib/wine/x86_64-windows/ntdll.dll",
+            "usr/lib/wine/x86_64-windows/kernel32.dll",
+            "usr/share/wine/wine.inf",
+            "usr/lib/libgcc_s.so.1",
+        ] {
+            assert!(names.contains(&wanted), "missing {wanted}");
+        }
+        assert!(!names.iter().any(|name| name.contains("i386-windows")));
+        assert!(!names.iter().any(|name| name.ends_with("gphoto2.so")));
+        assert!(!names.iter().any(|name| name.ends_with("wine.desktop")));
+        let wine64 = parsed
+            .iter()
+            .find(|entry| entry.name == "usr/bin/wine64")
+            .expect("wine64 symlink");
+        assert!(
+            wine64.is_symlink(),
+            "mode={:o} data={:?}",
+            wine64.mode,
+            wine64.data
+        );
+        assert_eq!(wine64.data, b"wine");
+        let loader = parsed
+            .iter()
+            .find(|entry| entry.name == "usr/bin/wine")
+            .expect("wine loader");
+        assert_eq!(loader.mode & 0o777, 0o755);
+    }
+
+    fn fake_xz_apk() -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let data = b"xz-binary";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "usr/bin/xz", data.as_slice())
+                .expect("append xz binary");
+            builder.finish().expect("finish xz tar");
+        }
+        gzip(&tar_bytes)
+    }
+
+    fn fake_xz_libs_apk() -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let data = b"liblzma";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "usr/lib/liblzma.so.5.8.5", data.as_slice())
+                .expect("append liblzma");
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder
+                .append_link(&mut header, "usr/lib/liblzma.so.5", "liblzma.so.5.8.5")
+                .expect("append liblzma symlink");
+            builder.finish().expect("finish xz-libs tar");
+        }
+        gzip(&tar_bytes)
+    }
+
+    #[test]
+    fn build_initramfs_includes_xz_tool_and_liblzma() {
+        let base_gz = minimal_base_initramfs_gz();
+        let init = fake_elf();
+        let busybox = fake_busybox_apk();
+        let kernel_apk = fake_linux_virt_apk();
+        let xz = fake_xz_apk();
+        let xz_libs = fake_xz_libs_apk();
+        let out = build_initramfs_with_packages(
+            &init,
+            &base_gz,
+            &busybox,
+            &kernel_apk,
+            &[],
+            &[&xz, &xz_libs],
+            &[],
+        )
+        .expect("initramfs with xz");
+        let parsed = parse_newc_gz(&out).expect("parse xz initramfs");
+        let xz_entry = parsed
+            .iter()
+            .find(|entry| entry.name == "usr/bin/xz")
+            .expect("usr/bin/xz");
+        assert_eq!(xz_entry.mode & 0o777, 0o755);
+        let lib = parsed
+            .iter()
+            .find(|entry| entry.name == "usr/lib/liblzma.so.5.8.5")
+            .expect("liblzma.so.5.8.5");
+        assert_eq!(lib.data, b"liblzma");
+        let link = parsed
+            .iter()
+            .find(|entry| entry.name == "usr/lib/liblzma.so.5")
+            .expect("liblzma.so.5 symlink");
+        assert!(link.is_symlink(), "mode={:o}", link.mode);
+        assert_eq!(link.data, b"liblzma.so.5.8.5");
     }
 
     #[test]

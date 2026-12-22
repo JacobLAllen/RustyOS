@@ -8,12 +8,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod animation;
 pub mod app_render;
 pub mod app_sandbox;
 pub mod apps;
 pub mod auth;
 pub mod calc;
 pub mod clock;
+pub mod compat;
 pub mod keys;
 pub mod layout;
 pub mod render;
@@ -29,9 +31,13 @@ use design_tokens::theme::Accent;
 use design_tokens::Theme;
 use glass_render::{Canvas, Fonts, RectF};
 
+use crate::animation::{
+    advance, ease_out, ease_out_back, lerp_rect, DOCK_BOUNCE_MS, DOCK_MAGNIFY_MS, GHOST_MS,
+    OVERLAY_MS, WINDOW_MOTION_MS, WINDOW_OPEN_MS,
+};
 use crate::apps::{
     filter_apps, AppKind, AppState, CalculatorState, CalendarState, FilesPromptAction, FilesState,
-    MonitorState, NotesState, SettingsState, TerminalState,
+    InstallerState, InstallerTab, MonitorState, NotesState, SettingsState, TerminalState,
 };
 use crate::keys::{DesktopInput, Key, Modifiers, MouseButton};
 use crate::layout::*;
@@ -121,6 +127,37 @@ struct Window {
     chrome: Option<WindowChrome>,
     layer_dirty: bool,
     chrome_dirty: bool,
+    /// 0..=1 pop-in progress for new and restored windows.
+    open_t: f32,
+    /// Old rectangle while a zoom or tile spring animation runs.
+    motion_from: Option<RectF>,
+    motion_t: f32,
+    /// Frozen layer snapshot shown scaled during a zoom or tile animation.
+    motion_layer: Option<WindowLayer>,
+}
+
+/// Transient closing or minimizing window ghost. It fades and shrinks from
+/// the window center toward a target (a Dock icon for minimize).
+struct GhostWindow {
+    layer: Canvas,
+    src_center: (f32, f32),
+    start_center: (f32, f32),
+    target_center: (f32, f32),
+    end_scale: f32,
+    progress: f32,
+    duration_ms: f32,
+}
+
+/// Which transient overlay is currently on screen, in draw priority order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayKind {
+    None,
+    Confirm,
+    About,
+    SystemMenu,
+    AppMenu,
+    ControlCenter,
+    Launcher,
 }
 
 pub struct Desktop {
@@ -150,6 +187,12 @@ pub struct Desktop {
     confirm: Option<ConfirmKind>,
     hover_system: Option<SystemMenuItem>,
     hover_app: Option<AppMenuItem>,
+    animations_enabled: bool,
+    ghosts: Vec<GhostWindow>,
+    dock_magnify: f32,
+    dock_bounce: Option<(usize, f32)>,
+    overlay_t: f32,
+    overlay_shown: OverlayKind,
     auth: auth::AuthConfig,
     locked: bool,
     lock_input: String,
@@ -189,7 +232,7 @@ impl Desktop {
         let menubar_layer = render::render_menubar_layer(width, &fonts, "Desktop", &clock, &theme);
         let running = [false; DOCK_APP_COUNT];
         let (dock_layer, dock_origin_y) =
-            render::render_dock_layer(width, height, &fonts, &running, None, &theme);
+            render::render_dock_layer(width, height, &fonts, &running, None, 0.0, None, &theme);
         let scene = Canvas::new(width, height, design_tokens::Color::hex(0x050B16));
         let scene_base = Canvas::new(width, height, design_tokens::Color::hex(0x050B16));
         let desktop = Self {
@@ -217,6 +260,12 @@ impl Desktop {
             confirm: None,
             hover_system: None,
             hover_app: None,
+            animations_enabled: false,
+            ghosts: Vec::new(),
+            dock_magnify: 0.0,
+            dock_bounce: None,
+            overlay_t: 1.0,
+            overlay_shown: OverlayKind::None,
             auth,
             locked: false,
             lock_input: String::new(),
@@ -304,6 +353,7 @@ impl Desktop {
         self.confirm = None;
         self.drag = None;
         self.pointer_pressed = false;
+        self.settle_animations();
         self.mark_dirty();
         self.log("RUSTYOS_LOCK_SCREEN shown=true");
     }
@@ -467,6 +517,192 @@ impl Desktop {
         self.mark_dirty();
     }
 
+    // ---------- macOS-style motion ----------
+
+    /// Enable live motion. The init session calls this; host previews and
+    /// unit tests keep animations off unless they opt in, so static frames
+    /// stay deterministic.
+    pub fn enable_animations(&mut self) {
+        self.animations_enabled = true;
+    }
+
+    fn motion_enabled(&self) -> bool {
+        self.animations_enabled && !self.settings.reduce_motion
+    }
+
+    fn overlay_kind(&self) -> OverlayKind {
+        if self.confirm.is_some() {
+            OverlayKind::Confirm
+        } else if self.about_open {
+            OverlayKind::About
+        } else if self.system_menu_open {
+            OverlayKind::SystemMenu
+        } else if self.app_menu_open {
+            OverlayKind::AppMenu
+        } else if self.control_center_open {
+            OverlayKind::ControlCenter
+        } else if self.launcher_open {
+            OverlayKind::Launcher
+        } else {
+            OverlayKind::None
+        }
+    }
+
+    fn sync_overlay_animation(&mut self) {
+        let kind = self.overlay_kind();
+        if kind != self.overlay_shown {
+            self.overlay_shown = kind;
+            self.overlay_t = if kind != OverlayKind::None && self.motion_enabled() {
+                0.0
+            } else {
+                1.0
+            };
+            self.mark_dirty();
+        }
+    }
+
+    fn overlay_anchor(&self) -> (f32, f32) {
+        if self.confirm.is_some() {
+            let cl = render::confirm_dialog_rects(self.width, self.height);
+            (cl.panel.center_x(), cl.panel.center_y())
+        } else if self.about_open {
+            let (panel, _) = render::about_dialog_rects(self.width, self.height);
+            (panel.center_x(), panel.center_y())
+        } else if self.system_menu_open {
+            let (panel, _) = system_menu_layout();
+            (panel.x + 18.0, panel.y + 8.0)
+        } else if self.app_menu_open {
+            (
+                self.app_menu_anchor.x + 18.0,
+                self.app_menu_anchor.bottom() + 8.0,
+            )
+        } else if self.control_center_open {
+            let cl = control_center_layout(self.width);
+            (cl.panel.right() - 12.0, cl.panel.y + 10.0)
+        } else if self.launcher_open {
+            let ll = launcher_layout(self.width, self.height);
+            (ll.panel.center_x(), ll.panel.y + 24.0)
+        } else {
+            (self.width as f32 * 0.5, self.height as f32 * 0.5)
+        }
+    }
+
+    /// True while any animation still needs frames. When false the session
+    /// loop can block on input or the next clock minute again.
+    pub fn is_animating(&self) -> bool {
+        if !self.motion_enabled() {
+            return false;
+        }
+        if self.overlay_kind() != OverlayKind::None && self.overlay_t < 1.0 {
+            return true;
+        }
+        if self.dock_hover.is_some() && self.dock_magnify < 1.0 {
+            return true;
+        }
+        if self.dock_bounce.is_some() || !self.ghosts.is_empty() {
+            return true;
+        }
+        self.windows
+            .iter()
+            .any(|window| window.open_t < 1.0 || window.motion_t < 1.0)
+    }
+
+    /// Snap every active animation to its settled state. Used when Reduce
+    /// Motion turns on or when the screen locks.
+    fn settle_animations(&mut self) {
+        self.ghosts.clear();
+        self.dock_bounce = None;
+        self.dock_magnify = if self.dock_hover.is_some() { 1.0 } else { 0.0 };
+        self.overlay_t = 1.0;
+        self.overlay_shown = self.overlay_kind();
+        for window in &mut self.windows {
+            window.open_t = 1.0;
+            if window.motion_t < 1.0 || window.motion_layer.is_some() {
+                window.motion_from = None;
+                window.motion_t = 1.0;
+                window.motion_layer = None;
+                window.layer_dirty = true;
+                window.chrome_dirty = true;
+            }
+        }
+        self.dock_dirty = true;
+        self.mark_dirty();
+    }
+
+    /// Advance active motion by `dt_ms`. Returns true when pixels changed.
+    /// Call only while `is_animating()` is true.
+    pub fn tick_animations(&mut self, dt_ms: f32) -> bool {
+        if !self.motion_enabled() || dt_ms <= 0.0 {
+            return false;
+        }
+        // Clamp so a slow software frame cannot skip straight to the end
+        // without drawing intermediate motion, yet still settles in a few
+        // frames on emulated hardware.
+        let dt = dt_ms.min(250.0);
+        let mut changed = false;
+        let mut motion_settled = false;
+        for window in &mut self.windows {
+            if advance(&mut window.open_t, dt, WINDOW_OPEN_MS) {
+                changed = true;
+            }
+            if window.motion_t < 1.0 && advance(&mut window.motion_t, dt, WINDOW_MOTION_MS) {
+                changed = true;
+                if window.motion_t >= 1.0 {
+                    window.motion_from = None;
+                    window.motion_layer = None;
+                    window.layer_dirty = true;
+                    window.chrome_dirty = true;
+                    motion_settled = true;
+                }
+            }
+        }
+        for ghost in &mut self.ghosts {
+            if advance(&mut ghost.progress, dt, ghost.duration_ms) {
+                changed = true;
+            }
+        }
+        let ghost_count = self.ghosts.len();
+        self.ghosts.retain(|ghost| ghost.progress < 1.0);
+        if self.ghosts.len() != ghost_count {
+            changed = true;
+        }
+        if self.dock_hover.is_some()
+            && self.dock_magnify < 1.0
+            && advance(&mut self.dock_magnify, dt, DOCK_MAGNIFY_MS)
+        {
+            self.dock_dirty = true;
+            changed = true;
+        }
+        let mut bounce_changed = false;
+        let mut bounce_finished = false;
+        if let Some((_, progress)) = self.dock_bounce.as_mut() {
+            if advance(progress, dt, DOCK_BOUNCE_MS) {
+                bounce_changed = true;
+            }
+            bounce_finished = *progress >= 1.0;
+        }
+        if bounce_changed {
+            self.dock_dirty = true;
+            changed = true;
+        }
+        if bounce_finished {
+            self.dock_bounce = None;
+            changed = true;
+        }
+        if self.overlay_kind() != OverlayKind::None
+            && self.overlay_t < 1.0
+            && advance(&mut self.overlay_t, dt, OVERLAY_MS)
+        {
+            changed = true;
+        }
+        if changed || motion_settled {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
     // ---------- Window management ----------
 
     fn default_size(kind: AppKind) -> (f32, f32, f32, f32) {
@@ -479,6 +715,7 @@ impl Desktop {
             AppKind::Gallery => (760.0, 580.0, 560.0, 440.0),
             AppKind::Calendar => (760.0, 600.0, 560.0, 460.0),
             AppKind::Activity => (760.0, 560.0, 560.0, 420.0),
+            AppKind::Installer => (860.0, 600.0, 680.0, 440.0),
         }
     }
 
@@ -507,6 +744,7 @@ impl Desktop {
             },
             _ => kind.name().to_string(),
         };
+        let animate = self.motion_enabled();
         let window = Window {
             id,
             kind,
@@ -520,6 +758,10 @@ impl Desktop {
             chrome: None,
             layer_dirty: true,
             chrome_dirty: true,
+            open_t: if animate { 0.0 } else { 1.0 },
+            motion_from: None,
+            motion_t: 1.0,
+            motion_layer: None,
         };
         if let Some(old) = self.focused_index() {
             self.windows[old].layer_dirty = true;
@@ -528,6 +770,10 @@ impl Desktop {
         self.focused = Some(id);
         self.windows.push(window);
         self.mark_dock_dirty();
+        if animate && self.settings.show_dock {
+            self.dock_bounce = Some((kind.dock_index(), 0.0));
+            self.dock_dirty = true;
+        }
         self.menubar_dirty = true;
         self.mark_dirty();
         self.log(&format!("RUSTYOS_APP_OPEN app={}", kind.id()));
@@ -550,6 +796,19 @@ impl Desktop {
         if self.focused != Some(id) || was_minimized {
             let mut window = self.windows.remove(index);
             window.minimized = false;
+            if was_minimized {
+                let animate = self.motion_enabled();
+                if animate {
+                    window.open_t = 0.0;
+                    window.motion_from = None;
+                    window.motion_t = 1.0;
+                    window.motion_layer = None;
+                    if self.settings.show_dock {
+                        self.dock_bounce = Some((window.kind.dock_index(), 0.0));
+                        self.dock_dirty = true;
+                    }
+                }
+            }
             window.layer_dirty = true;
             window.chrome_dirty = true;
             self.windows.push(window);
@@ -579,6 +838,25 @@ impl Desktop {
             return;
         };
         let kind = self.windows[index].kind;
+        if self.motion_enabled() && !self.windows[index].minimized {
+            let rect = self.windows[index].rect;
+            if let Some(layer) = self.windows[index].layer.take() {
+                let center = (rect.center_x(), rect.center_y());
+                let src_center = (
+                    layer.canvas.width() as f32 * 0.5,
+                    layer.canvas.height() as f32 * 0.5,
+                );
+                self.ghosts.push(GhostWindow {
+                    layer: layer.canvas,
+                    src_center,
+                    start_center: center,
+                    target_center: (center.0, center.1 + 10.0),
+                    end_scale: 0.94,
+                    progress: 0.0,
+                    duration_ms: GHOST_MS,
+                });
+            }
+        }
         self.windows.remove(index);
         if self.focused == Some(id) {
             self.focused = None;
@@ -606,6 +884,32 @@ impl Desktop {
         let Some(index) = self.window_index(id) else {
             return;
         };
+        if self.motion_enabled() && !self.windows[index].minimized {
+            let rect = self.windows[index].rect;
+            let kind = self.windows[index].kind;
+            if let Some(layer) = self.windows[index].layer.take() {
+                let center = (rect.center_x(), rect.center_y());
+                let src_center = (
+                    layer.canvas.width() as f32 * 0.5,
+                    layer.canvas.height() as f32 * 0.5,
+                );
+                let target = if self.settings.show_dock {
+                    let dock = dock_layout(self.width, self.height);
+                    dock_icon_center(&dock, kind.dock_index())
+                } else {
+                    (self.width as f32 * 0.5, self.height as f32 + 40.0)
+                };
+                self.ghosts.push(GhostWindow {
+                    layer: layer.canvas,
+                    src_center,
+                    start_center: center,
+                    target_center: target,
+                    end_scale: 0.08,
+                    progress: 0.0,
+                    duration_ms: GHOST_MS,
+                });
+            }
+        }
         self.windows[index].minimized = true;
         if self.focused == Some(id) {
             self.focused = None;
@@ -627,9 +931,35 @@ impl Desktop {
         self.mark_dirty();
     }
 
+    /// Move a window rectangle with a spring-like motion from its old size.
+    /// The logical rectangle changes at once for input and tests; when a frame
+    /// snapshot exists, the old layer is scaled to the new rectangle while the
+    /// animation runs, then a fresh layer is built at the new size.
+    fn start_window_motion(window: &mut Window, from: RectF, animate: bool) {
+        let snapshot = if animate {
+            window.motion_layer.take().or_else(|| window.layer.take())
+        } else {
+            window.motion_layer = None;
+            None
+        };
+        if animate && snapshot.is_some() {
+            window.motion_from = Some(from);
+            window.motion_t = 0.0;
+            window.motion_layer = snapshot;
+        } else {
+            window.motion_from = None;
+            window.motion_t = 1.0;
+            window.motion_layer = None;
+        }
+        window.layer_dirty = true;
+        window.chrome_dirty = true;
+    }
+
     fn toggle_zoom(&mut self, index: usize) {
         let ws = workspace_rect(self.width, self.height);
+        let animate = self.motion_enabled();
         let window = &mut self.windows[index];
+        let old_rect = window.rect;
         if let Some(restore) = window.restore_rect.take() {
             window.rect = restore;
         } else {
@@ -641,8 +971,7 @@ impl Desktop {
                 (ws.h - 4.0).max(160.0),
             );
         }
-        window.layer_dirty = true;
-        window.chrome_dirty = true;
+        Self::start_window_motion(window, old_rect, animate);
         self.mark_dirty();
     }
 
@@ -652,7 +981,9 @@ impl Desktop {
         };
         let ws = workspace_rect(self.width, self.height);
         let half = ((ws.w - 8.0) * 0.5).max(180.0);
+        let animate = self.motion_enabled();
         let window = &mut self.windows[index];
+        let old_rect = window.rect;
         if window.restore_rect.is_none() {
             window.restore_rect = Some(window.rect);
         }
@@ -662,8 +993,7 @@ impl Desktop {
             half,
             (ws.h - 4.0).max(160.0),
         );
-        window.layer_dirty = true;
-        window.chrome_dirty = true;
+        Self::start_window_motion(window, old_rect, animate);
         self.mark_dirty();
     }
 
@@ -751,6 +1081,7 @@ impl Desktop {
                 AppState::Calendar(CalendarState::new(unix_secs))
             }
             AppKind::Activity => AppState::Activity(MonitorState::new()),
+            AppKind::Installer => AppState::Installer(InstallerState::new(&self.home)),
         };
         self.push_window(kind, state);
     }
@@ -784,6 +1115,9 @@ impl Desktop {
         {
             self.refresh_clock_label();
         }
+        if !self.motion_enabled() {
+            self.settle_animations();
+        }
         self.persist_settings("RUSTYOS_SETTINGS_SAVED");
     }
 
@@ -809,6 +1143,7 @@ impl Desktop {
         self.settings = SessionSettings::load(&self.settings_path);
         self.theme = self.settings.resolved_theme();
         self.refresh_clock_label();
+        self.settle_animations();
         self.mark_all_layers_dirty();
     }
 
@@ -1260,6 +1595,65 @@ impl Desktop {
                         layer_dirty = true;
                     }
                 }
+                AppState::Installer(installer) => {
+                    let il = installer_layout(content);
+                    if il.refresh.contains(x, y) {
+                        installer.refresh_action(&home);
+                        file_marker = Some("RUSTYOS_INSTALLER action=refresh".to_string());
+                        layer_dirty = true;
+                    } else {
+                        let mut tab_clicked = false;
+                        for (i, tab) in InstallerTab::ALL.iter().enumerate() {
+                            if il.tabs[i].contains(x, y) {
+                                installer.set_tab(*tab);
+                                layer_dirty = true;
+                                tab_clicked = true;
+                                break;
+                            }
+                        }
+                        if !tab_clicked {
+                            if il.list.contains(x, y) {
+                                let visible = il.visible_rows();
+                                let row = (((y - (il.list.y + 4.0)) / il.row_height)
+                                    .floor()
+                                    .max(0.0) as usize)
+                                    .min(visible.saturating_sub(1));
+                                let index = installer.scroll + row;
+                                if index < installer.row_count() {
+                                    match installer.tab {
+                                        InstallerTab::Available => {
+                                            if let Some(probe) = installer.packages.get(index) {
+                                                installer.select_package(probe.path.clone());
+                                            }
+                                        }
+                                        InstallerTab::Installed => {
+                                            if let Some(app) = installer.installed.get(index) {
+                                                installer.select_installed(app.id.clone());
+                                            }
+                                        }
+                                        InstallerTab::Runtimes => {}
+                                    }
+                                    layer_dirty = true;
+                                }
+                            } else if il.primary.contains(x, y) {
+                                file_marker = Some(match installer.tab {
+                                    InstallerTab::Available => installer.install_selected(&home),
+                                    InstallerTab::Installed => installer.run_selected(&home),
+                                    InstallerTab::Runtimes => {
+                                        installer.refresh_action(&home);
+                                        "RUSTYOS_INSTALLER action=refresh".to_string()
+                                    }
+                                });
+                                layer_dirty = true;
+                            } else if installer.tab == InstallerTab::Installed
+                                && il.secondary.contains(x, y)
+                            {
+                                file_marker = installer.remove_selected(&home);
+                                layer_dirty = true;
+                            }
+                        }
+                    }
+                }
                 AppState::Terminal(_) => {}
             }
         }
@@ -1332,6 +1726,9 @@ impl Desktop {
                 let max_y = (ws.bottom() - window.rect.h).max(ws.y);
                 window.rect.x = (x - grab_dx).round().clamp(ws.x, max_x);
                 window.rect.y = (y - grab_dy).round().clamp(ws.y, max_y);
+                window.motion_from = None;
+                window.motion_t = 1.0;
+                window.motion_layer = None;
                 // The cached layer stores its origin. Integer moves reuse the
                 // cached chrome shape and only recompose app content.
                 window.layer_dirty = true;
@@ -1358,6 +1755,9 @@ impl Desktop {
                 let max_h = (ws.bottom() - window.rect.y).max(window.min_size.1);
                 window.rect.w = (start_rect.w + dx).clamp(window.min_size.0, max_w);
                 window.rect.h = (start_rect.h + dy).clamp(window.min_size.1, max_h);
+                window.motion_from = None;
+                window.motion_t = 1.0;
+                window.motion_layer = None;
                 window.layer_dirty = true;
                 window.chrome_dirty = true;
                 self.mark_dirty();
@@ -1385,6 +1785,15 @@ impl Desktop {
         };
         if new_dock_hover != self.dock_hover {
             self.dock_hover = new_dock_hover;
+            self.dock_magnify = if new_dock_hover.is_some() {
+                if self.motion_enabled() {
+                    0.0
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
             self.dock_dirty = true;
             self.mark_dirty();
         }
@@ -1911,7 +2320,8 @@ impl Desktop {
                 AppState::Settings(_)
                 | AppState::Gallery
                 | AppState::Calendar(_)
-                | AppState::Activity(_) => {}
+                | AppState::Activity(_)
+                | AppState::Installer(_) => {}
             }
         }
         if let Some(text) = next_clipboard {
@@ -1952,7 +2362,7 @@ impl Desktop {
             }
             return None;
         }
-        match input {
+        let action = match input {
             DesktopInput::PointerAbs { x, y } => {
                 self.set_pointer(
                     x.clamp(0.0, 1.0) * (self.width.saturating_sub(1)) as f32,
@@ -1989,7 +2399,9 @@ impl Desktop {
                 None
             }
             DesktopInput::Key { key, mods } => self.handle_key(key, mods),
-        }
+        };
+        self.sync_overlay_animation();
+        action
     }
 
     fn handle_wheel(&mut self, delta: i32) {
@@ -2035,6 +2447,23 @@ impl Desktop {
                     };
                     if new_scroll != files.scroll {
                         files.scroll = new_scroll;
+                        window.layer_dirty = true;
+                        self.mark_dirty();
+                    }
+                }
+            } else if let AppState::Installer(installer) = &mut window.state {
+                let il = installer_layout(content);
+                if il.list.contains(x, y) {
+                    let max_scroll = installer.row_count().saturating_sub(il.visible_rows());
+                    let new_scroll = if delta > 0 {
+                        installer
+                            .scroll
+                            .saturating_sub(delta.unsigned_abs() as usize)
+                    } else {
+                        (installer.scroll + delta.unsigned_abs() as usize).min(max_scroll)
+                    };
+                    if new_scroll != installer.scroll {
+                        installer.scroll = new_scroll;
                         window.layer_dirty = true;
                         self.mark_dirty();
                     }
@@ -2179,8 +2608,15 @@ impl Desktop {
             self.menubar_dirty = false;
         }
         if self.dock_dirty {
+            let animating = self.dock_bounce.is_some()
+                || (self.dock_hover.is_some() && self.dock_magnify < 0.999);
             let slot = self.dock_hover.map(|index| index + 1).unwrap_or(0);
-            if let Some(layer) = self.dock_cache[slot].clone() {
+            let cached = if animating {
+                None
+            } else {
+                self.dock_cache[slot].clone()
+            };
+            if let Some(layer) = cached {
                 self.dock_layer = layer;
             } else {
                 let running = self.running_apps();
@@ -2190,16 +2626,25 @@ impl Desktop {
                     &self.fonts,
                     &running,
                     self.dock_hover,
+                    self.dock_magnify,
+                    self.dock_bounce,
                     &self.theme,
                 );
                 self.dock_layer = layer;
                 self.dock_origin_y = origin_y;
-                self.dock_cache[slot] = Some(self.dock_layer.clone());
+                if !animating {
+                    self.dock_cache[slot] = Some(self.dock_layer.clone());
+                }
             }
             self.dock_dirty = false;
         }
         for index in 0..self.windows.len() {
             if self.windows[index].minimized {
+                continue;
+            }
+            if self.windows[index].motion_layer.is_some() && self.windows[index].motion_t < 1.0 {
+                // Keep the frozen layer; the blit below scales it to the new
+                // rectangle until the motion tick settles and marks it dirty.
                 continue;
             }
             let needs_layer =
@@ -2270,13 +2715,79 @@ impl Desktop {
 
         self.scene_base.copy_from_canvas(&self.background);
         self.scene_base.blit_layer(&self.menubar_layer, 0, 0);
+        let motion_on = self.motion_enabled();
         for window in &self.windows {
             if window.minimized {
                 continue;
             }
+            if let Some(motion_layer) = &window.motion_layer {
+                if window.motion_t < 1.0 {
+                    let from = window.motion_from.unwrap_or(window.rect);
+                    let eased = ease_out(window.motion_t);
+                    let rect = lerp_rect(from, window.rect, eased);
+                    let margin = WINDOW_SHADOW_MARGIN;
+                    let dest = RectF::new(
+                        rect.x - margin,
+                        rect.y - margin,
+                        rect.w + margin * 2.0,
+                        rect.h + margin * 2.0,
+                    );
+                    let sx = dest.w / motion_layer.canvas.width() as f32;
+                    let sy = dest.h / motion_layer.canvas.height() as f32;
+                    self.scene_base.blit_layer_scaled(
+                        &motion_layer.canvas,
+                        (0.0, 0.0),
+                        (dest.x, dest.y),
+                        sx,
+                        sy,
+                        1.0,
+                    );
+                    continue;
+                }
+            }
             if let Some(layer) = &window.layer {
-                self.scene_base
-                    .blit_layer(&layer.canvas, layer.origin_x, layer.origin_y);
+                if motion_on && window.open_t < 1.0 {
+                    let t = window.open_t;
+                    let scale = 0.92 + 0.08 * ease_out_back(t);
+                    let offset_y = (1.0 - ease_out(t)) * 16.0;
+                    let alpha = ease_out((t * 1.35).min(1.0));
+                    let src_center = (
+                        layer.canvas.width() as f32 * 0.5,
+                        layer.canvas.height() as f32 * 0.5,
+                    );
+                    let dst_center = (window.rect.center_x(), window.rect.center_y() + offset_y);
+                    self.scene_base.blit_layer_scaled(
+                        &layer.canvas,
+                        src_center,
+                        dst_center,
+                        scale,
+                        scale,
+                        alpha,
+                    );
+                } else {
+                    self.scene_base
+                        .blit_layer(&layer.canvas, layer.origin_x, layer.origin_y);
+                }
+            }
+        }
+        for ghost in &self.ghosts {
+            let t = ghost.progress;
+            let eased = ease_out(t);
+            let center_x =
+                ghost.start_center.0 + (ghost.target_center.0 - ghost.start_center.0) * eased;
+            let center_y =
+                ghost.start_center.1 + (ghost.target_center.1 - ghost.start_center.1) * eased;
+            let scale = 1.0 + (ghost.end_scale - 1.0) * eased;
+            let alpha = 1.0 - ease_out(t);
+            if alpha > 0.01 {
+                self.scene_base.blit_layer_scaled(
+                    &ghost.layer,
+                    ghost.src_center,
+                    (center_x, center_y),
+                    scale,
+                    scale,
+                    alpha,
+                );
             }
         }
         if self.settings.show_dock {
@@ -2284,60 +2795,44 @@ impl Desktop {
                 .blit_layer(&self.dock_layer, 0, self.dock_origin_y);
         }
 
-        if let Some(kind) = self.confirm {
-            render::draw_confirm_dialog(
-                &mut self.scene_base,
-                self.width,
-                self.height,
-                kind,
-                &self.theme,
-                &self.fonts,
-            );
-        } else if self.about_open {
-            render::draw_about_dialog(
-                &mut self.scene_base,
-                self.width,
-                self.height,
-                &self.theme,
-                &self.fonts,
-                &self.settings,
-            );
-        } else {
-            if self.system_menu_open {
-                render::draw_system_menu(
-                    &mut self.scene_base,
-                    &self.theme,
-                    &self.fonts,
-                    self.hover_system,
-                );
-            }
-            if self.app_menu_open {
-                render::draw_app_menu(
-                    &mut self.scene_base,
-                    self.app_menu_anchor,
-                    &self.theme,
-                    &self.fonts,
-                    self.hover_app,
-                );
-            }
-            if self.control_center_open {
-                render::draw_control_center(
-                    &mut self.scene_base,
+        if self.overlay_kind() != OverlayKind::None {
+            let draw_current = |target: &mut Canvas| {
+                draw_overlays(
+                    target,
                     self.width,
+                    self.height,
+                    self.confirm,
+                    self.about_open,
+                    self.system_menu_open,
+                    self.hover_system,
+                    self.app_menu_open,
+                    self.app_menu_anchor,
+                    self.hover_app,
+                    self.control_center_open,
+                    self.launcher_open,
+                    &self.launcher_query,
                     &self.settings,
                     &self.theme,
                     &self.fonts,
                 );
-            }
-            if self.launcher_open {
-                render::draw_launcher(
-                    &mut self.scene_base,
-                    self.width,
-                    self.height,
-                    &self.launcher_query,
-                    &self.theme,
-                    &self.fonts,
+            };
+            if motion_on && self.overlay_t < 0.999 {
+                let mut layer = Canvas::new_layer(self.width, self.height);
+                draw_current(&mut layer);
+                let (anchor_x, anchor_y) = self.overlay_anchor();
+                let scale = 0.94 + 0.06 * ease_out_back(self.overlay_t);
+                let alpha = ease_out((self.overlay_t * 1.35).min(1.0));
+                let slide = (1.0 - ease_out(self.overlay_t)) * 6.0;
+                self.scene_base.blit_layer_scaled(
+                    &layer,
+                    (anchor_x, anchor_y),
+                    (anchor_x, anchor_y + slide),
+                    scale,
+                    scale,
+                    alpha,
                 );
+            } else {
+                draw_current(&mut self.scene_base);
             }
         }
         render::draw_display_filters(
@@ -2682,6 +3177,46 @@ impl Desktop {
     }
 }
 
+/// Draw whichever popover, menu, or dialog is open onto `target`.
+#[allow(clippy::too_many_arguments)]
+fn draw_overlays(
+    target: &mut Canvas,
+    width: u32,
+    height: u32,
+    confirm: Option<ConfirmKind>,
+    about_open: bool,
+    system_menu_open: bool,
+    hover_system: Option<SystemMenuItem>,
+    app_menu_open: bool,
+    app_menu_anchor: RectF,
+    hover_app: Option<AppMenuItem>,
+    control_center_open: bool,
+    launcher_open: bool,
+    launcher_query: &str,
+    settings: &SessionSettings,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    if let Some(kind) = confirm {
+        render::draw_confirm_dialog(target, width, height, kind, theme, fonts);
+    } else if about_open {
+        render::draw_about_dialog(target, width, height, theme, fonts, settings);
+    } else {
+        if system_menu_open {
+            render::draw_system_menu(target, theme, fonts, hover_system);
+        }
+        if app_menu_open {
+            render::draw_app_menu(target, app_menu_anchor, theme, fonts, hover_app);
+        }
+        if control_center_open {
+            render::draw_control_center(target, width, settings, theme, fonts);
+        }
+        if launcher_open {
+            render::draw_launcher(target, width, height, launcher_query, theme, fonts);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2875,6 +3410,147 @@ mod tests {
         click(&mut desktop, lock_rect.center_x(), lock_rect.center_y());
         assert!(desktop.is_locked());
         assert!(!desktop.system_menu_open);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animations_progress_and_settle_for_windows_dock_and_overlays() {
+        let (mut desktop, dir) = test_desktop("animations");
+        desktop.enable_animations();
+        desktop.open_app(AppKind::Calculator);
+        assert!(desktop.is_animating(), "open should animate");
+        assert!(
+            desktop.dock_bounce.is_some(),
+            "Dock launch bounce should run"
+        );
+        assert_eq!(desktop.windows[0].open_t, 0.0);
+        let _ = desktop.frame();
+        assert!(desktop.tick_animations(80.0));
+        assert!(desktop.windows[0].open_t > 0.0 && desktop.windows[0].open_t < 1.0);
+        let mid = desktop.frame().checksum();
+        let settled_checksum = {
+            for _ in 0..16 {
+                desktop.tick_animations(250.0);
+            }
+            assert!(!desktop.is_animating(), "animations should settle");
+            assert_eq!(desktop.windows[0].open_t, 1.0);
+            assert!(desktop.dock_bounce.is_none());
+            desktop.frame().checksum()
+        };
+        assert_ne!(
+            mid, settled_checksum,
+            "mid-animation frame differs from settled"
+        );
+
+        // Hover magnification animates in and settles.
+        let dock = dock_layout(desktop.width(), desktop.height());
+        let (dx, dy) = dock_icon_center(&dock, AppKind::Calendar.dock_index());
+        let _ = desktop.handle_input(DesktopInput::PointerAbs {
+            x: dx / desktop.width() as f32,
+            y: dy / desktop.height() as f32,
+        });
+        assert!(desktop.dock_hover == Some(AppKind::Calendar.dock_index()));
+        assert!(desktop.is_animating(), "Dock hover should magnify smoothly");
+        for _ in 0..8 {
+            desktop.tick_animations(60.0);
+        }
+        assert!(!desktop.is_animating());
+        assert!(desktop.dock_magnify >= 0.999);
+
+        // Control Center appears with a pop animation and settles.
+        let mb = desktop.menu_bar();
+        click(&mut desktop, mb.control.center_x(), mb.control.center_y());
+        assert!(desktop.is_animating(), "Control Center should animate open");
+        assert_eq!(desktop.overlay_t, 0.0);
+        let intro_checksum = desktop.frame().checksum();
+        desktop.tick_animations(45.0);
+        let mid_overlay = desktop.frame().checksum();
+        assert_ne!(
+            intro_checksum, mid_overlay,
+            "overlay should be visible mid-pop"
+        );
+        for _ in 0..8 {
+            desktop.tick_animations(60.0);
+        }
+        assert!(!desktop.is_animating());
+        assert_eq!(desktop.overlay_t, 1.0);
+        let settled_overlay = desktop.frame().checksum();
+        assert_ne!(
+            mid_overlay, settled_overlay,
+            "overlay should settle crisply"
+        );
+        desktop.press_key(Key::Escape);
+        assert_eq!(desktop.overlay_kind(), OverlayKind::None);
+
+        // Minimize shrinks toward the app's Dock icon, and restoring pops in.
+        let controls = window_control_centers(desktop.window_rect_of(AppKind::Calculator).unwrap());
+        click(&mut desktop, controls[1].1, controls[1].2);
+        assert!(desktop.windows[0].minimized);
+        assert_eq!(desktop.ghosts.len(), 1, "minimize ghost should exist");
+        let dock = dock_layout(desktop.width(), desktop.height());
+        let target = dock_icon_center(&dock, AppKind::Calculator.dock_index());
+        assert!((desktop.ghosts[0].target_center.0 - target.0).abs() < 0.01);
+        assert!((desktop.ghosts[0].target_center.1 - target.1).abs() < 0.01);
+        for _ in 0..4 {
+            desktop.tick_animations(80.0);
+        }
+        assert!(desktop.ghosts.is_empty());
+        desktop.open_app(AppKind::Calculator);
+        assert!(!desktop.windows[0].minimized);
+        assert_eq!(desktop.windows[0].open_t, 0.0);
+        assert!(desktop.is_animating(), "restored window should pop in");
+        for _ in 0..16 {
+            desktop.tick_animations(250.0);
+        }
+        assert!(!desktop.is_animating());
+        let _ = desktop.frame();
+
+        // Closing a drawn window leaves a short fading ghost.
+        let controls = window_control_centers(desktop.window_rect_of(AppKind::Calculator).unwrap());
+        click(&mut desktop, controls[0].1, controls[0].2);
+        assert_eq!(desktop.window_count(), 0);
+        assert_eq!(desktop.ghosts.len(), 1, "close ghost should exist");
+        for _ in 0..4 {
+            desktop.tick_animations(80.0);
+        }
+        assert!(desktop.ghosts.is_empty());
+        assert!(!desktop.is_animating());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zoom_motion_uses_frozen_layer_and_reduce_motion_skips_animation() {
+        let (mut desktop, dir) = test_desktop("zoom-motion");
+        desktop.enable_animations();
+        desktop.open_app(AppKind::Calculator);
+        for _ in 0..12 {
+            desktop.tick_animations(250.0);
+        }
+        let _ = desktop.frame();
+        let rect = desktop.window_rect_of(AppKind::Calculator).unwrap();
+        let zoom = window_control_centers(rect)[2];
+        click(&mut desktop, zoom.1, zoom.2);
+        let zoomed = desktop.window_rect_of(AppKind::Calculator).unwrap();
+        assert!(zoomed.w > rect.w + 50.0, "logical rect changes at once");
+        assert!(desktop.windows[0].motion_layer.is_some());
+        let _ = desktop.frame();
+        desktop.tick_animations(250.0);
+        desktop.tick_animations(250.0);
+        assert!(desktop.windows[0].motion_layer.is_none());
+        assert!(!desktop.is_animating());
+        let _ = desktop.frame();
+
+        desktop.change_settings(SettingsChange::ReduceMotion(true));
+        desktop.open_app(AppKind::Notes);
+        assert!(!desktop.is_animating(), "Reduce Motion disables animation");
+        assert_eq!(desktop.windows.last().unwrap().open_t, 1.0);
+        desktop.change_settings(SettingsChange::ReduceMotion(false));
+        desktop.open_app(AppKind::Calendar);
+        assert!(desktop.is_animating());
+        for _ in 0..16 {
+            desktop.tick_animations(250.0);
+        }
+        assert!(!desktop.is_animating());
         let _ = fs::remove_dir_all(&dir);
     }
 

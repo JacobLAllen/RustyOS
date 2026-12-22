@@ -7,7 +7,10 @@ security claim.
 ## 0.2 scope
 
 - The image is a live BIOS- and UEFI-bootable x86-64 ISO tested only in QEMU. It has no network
-  configuration and no package manager. An optional 64 MiB
+  configuration and no repository/network package manager. An App Installer
+  handles local package files (Linux apps/packages; Windows, macOS, and
+  Android packages staged for optional external runtimes) without dependency
+  resolution. An optional 64 MiB
   MBR-partitioned FAT16 data image (`rustyos-data.img`, partition type
   `0x0E` at LBA 2048, larger sizes configurable 8..=1024 MiB) attached as
   virtio-blk `/dev/vda` is mounted from `/dev/vda1` read/write as `/home`
@@ -87,7 +90,9 @@ security claim.
   only the broker opens them. `/dev/zero` is probed blocked (a non-permission
   error fails the probe) and the helper status is logged as
   `RUSTYOS_APP_SANDBOX`. The same helper supports additive `files`, `notes`,
-  `settings`, `calculator`, and `gallery` profiles: Files may write only
+  `settings`, `calculator`, `gallery`, and `compat` profiles; `compat` is an
+  alias for the Terminal Landlock rules used to launch installed apps and
+  runtime adapters (it is not in the six-profile boot self-test list). Files may write only
   `/home/rusty`, Notes only `Documents`/`Projects`, Settings only
   `.config/rustyos`, and Calculator/Gallery are read-only; all keep
   `/dev/null` and deny raw `/dev`.   Files listing, reading, folder/file creation,
@@ -98,6 +103,32 @@ security claim.
   denial, `/dev/null` access, Notes/Settings saves, Files listing, and
   `rustyos-restore list` exit 0 through helpers; `echo x > /proc/self/comm`
   exits 1.
+- **App Installer and compatibility engine:** package files are treated as
+  untrusted data. Installs read at most 96 MiB, extract at most 128 MiB,
+  4,096 files, and 8,192 archive entries; they reject absolute paths, `..`,
+  and relative symlinks escaping the payload, skip absolute symlinks, and do
+  not execute maintainer scripts or binaries during install.
+  The atomic staging directory is renamed into `/home/rusty/Applications/<id>`
+  and manifest paths are re-validated on read. Installed apps and runtime
+  adapters launch through `/init --app-sandbox compat`, which applies the
+  Terminal Landlock rules (read/write on `/home/rusty` and `/tmp`, `/dev/null`
+  only from `/dev`, raw devices denied); native launches stop after 12
+  seconds, Wine launches after 120 seconds, and launches capture at most
+  64 KiB of output. The initramfs bundles x86-64 Wine 11.21 (Alpine v3.25)
+  for 64-bit console `.exe` apps; 32-bit `.exe` files are rejected, and
+  `.msi` launch is wired to `wine msiexec /i` (not verified in QEMU). A
+  timed-out Wine launch kills the direct launcher and stops waiting for its
+  pipes after a short grace period; helper processes such as `wineserver` can
+  stay alive until app removal or reboot. macOS `.dmg` and Android `.apk`
+  packages are only validated and staged; no Darling or Waydroid/ADB runtime
+  is bundled. Wine prefixes are created under
+  `/tmp/rustyos-wine/<id>` in writable tmpfs and removed with the app. Wine
+  is a large third-party LGPL runtime with its own security history; only
+  x86-64 console apps were verified, with no display server, fonts, or
+  network. Installed apps still share uid 1000, `/home`, and `/tmp` with the
+  session: `compat` narrows file access and blocks raw devices, but it is not
+  a separate process sandbox, user, or namespace, and an installed app can
+  modify user files in `/home/rusty` and `/tmp`.
 - The built-in **Terminal** app checks its effective UID from
   `/proc/self/status`. In the default non-root session it runs
   `/bin/busybox sh -c <cmd>` directly as `rusty`; BusyBox
@@ -193,11 +224,14 @@ security claim.
   management.
 - The build fetches third-party inputs over HTTPS from pinned URLs and
   refuses files whose SHA-256 differs from the pinned digest. Inputs are not
-  vendored in the source tree. Twelve assets are pinned: kernel,
+  vendored in the source tree. Twenty-three assets are pinned: kernel,
   `initramfs-virt`, BusyBox APK, Limine archive, `linux-virt` APK
-  (`evdev`/`psmouse` and DRM/persistence modules), and seven Alpine 3.25
-  `e2fsprogs` 1.47.4-r0 APKs (`mke2fs`, `e2fsck`, libraries, musl loader)
-  extracted into the initramfs. `rustyos-data.img` is generated locally by
+  (`evdev`/`psmouse` and DRM/persistence modules), seven Alpine 3.25
+  `e2fsprogs` 1.47.4-r0 APKs (`mke2fs`, `e2fsck`, libraries, musl loader),
+  two Alpine 3.25 `xz` 5.8.5 APKs (`xz`, `liblzma`), Wine 11.21
+  (`wine-11.21-r0.apk`), and eight shared-library APKs (`libgcc`, `libX11`,
+  `libXext`, `libxcb`, `libXau`, `libXdmcp`, `libbsd`, `libmd`); `e2fsprogs`,
+  `xz`, and Wine files are extracted into the initramfs. `rustyos-data.img` is generated locally by
   RustyOS code as a blank MBR/FAT16 image; `data --layout ext4` generates a
   blank MBR/ext4 install target instead. `image/build-iso.sh` never overwrites
   an existing data image. `rustyos-image-builder check` validates a FAT16
@@ -218,6 +252,25 @@ security claim.
   user accounts, authentication service, or per-user sessions. The password
   hash file is readable by uid 1000, the console is trusted, and there is no
   rate limiting or lockout. `rustyos.lock=0` disables it.
+- No bundled Darling or Android runtime, general glibc/musl userland,
+  dependency resolver, or display server for installed apps. The initramfs
+  includes the musl loader and libraries used by its own e2fsprogs tools, the
+  bundled xz tool and liblzma, and a 64-bit Wine runtime (no FreeType fonts,
+  no X11 display, no 32-bit Windows support); a dynamic ELF is accepted only
+  when its `PT_INTERP` exists (for example, the glibc loader is absent) and
+  may still fail if other libraries are missing. The App Installer runs
+  static x86-64 Linux ELF and shell apps natively, runs 64-bit Windows console
+  `.exe` apps through bundled Wine, extracts `.deb`
+  (gzip/xz/zstd/uncompressed), `.rpm` (gzip/xz/zstd/uncompressed),
+  multi-member gzip Alpine `.apk`, and tar files without running maintainer
+  scripts or resolving dependencies; bzip2 and lzma payloads are rejected, as
+  is AppImage (no SquashFS/FUSE); zstd and xz decompression is capped at
+  128 MiB decompressed, and an over-limit xz child process is killed. macOS and Android packages show a Missing-runtime error until
+  a compatible executable is placed under
+  `~/.local/share/rustyos/runtimes/<engine>/bin/` or a system path; such a
+  runtime is user-supplied and executes with the same `compat` Landlock rules
+  and uid 1000 as other installed apps. Most GUI and dependency-heavy apps
+  will not run without a display server or network.
 - No mount namespace, separate per-app processes, multi-user login service,
   or service supervision. The desktop session and Terminal run as non-root
   `rusty` under session-wide Landlock + seccomp and share uid,
@@ -259,8 +312,12 @@ security claim.
   real-hardware/KVM GPU verification. B-005 remains open because this
   workspace has no git remote and the GitHub CI workflow has not run.
 - No fuzzing or audit of the ISO 9660/initramfs parsers, MBR/FAT16 generator
-  and checker, DRM ioctl wrapper, or evdev decoder; image-building code
-  consumes pinned, trusted inputs rather than untrusted images. Input event
+  and checker, DRM ioctl wrapper, evdev decoder, or the hand-written package
+  format parsers (ELF, PE, UDIF DMG, ar/deb, RPM, ZIP, Android binary XML,
+  tar/cpio). Bounds and traversal checks are covered by unit tests, but the
+  parsers have not had adversarial fuzzing; App Installer should only be used
+  with packages from trusted sources. Image-building code consumes pinned,
+  trusted inputs rather than untrusted images. Input event
   parsing handles device data with bounds checks and fixed-size records but
   has not had adversarial hardware testing. The DRM/KMS ABI structures are
   checked against the Linux 6.12 UAPI layout and exercised in QEMU only.

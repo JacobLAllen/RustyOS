@@ -39,11 +39,13 @@ Kernel command-line options:
   rustyos.poweroff_on_shell_exit=1  Power off when the compatibility shell exits
   debug                           Kernel debug logging
 
-Guest commands (also installed as /bin/rustyos-restore and /bin/rustyos-install):
+Guest commands (also installed as /bin/rustyos-restore, /bin/rustyos-install, and /bin/rustyos-run):
   rustyos-init restore [--offdisk] [list | latest | reset-<ms> | prune [keep] | delete reset-<ms>]
                                   List, restore, prune, or delete reset backups
   rustyos-init install [/dev/vda]
                                   Format a data disk as ext4 (root only)
+  rustyos-init compat <list | scan | info <file> | install <file> | run <app> | remove <app> | runtimes>
+                                  Install and launch apps in ~/Applications (alias: rustyos-run)
 
 Host options:
   --version    Print version
@@ -55,6 +57,27 @@ Host options:
 Build for the image with:
   cargo build --release --target x86_64-unknown-linux-musl -p rustyos-init"#
     )
+}
+
+fn compat_usage() {
+    println!(
+        r#"rustyos-run — install and launch apps in ~/Applications
+
+Usage:
+  rustyos-run list                 List installed apps
+  rustyos-run scan                 Find packages in ~/Downloads, ~/Desktop, ~
+  rustyos-run info <file>          Detect a package format and show details
+  rustyos-run install <file>       Install a package into ~/Applications
+  rustyos-run run <app>            Launch an installed app (id or name)
+  rustyos-run remove <app>         Remove an installed app
+  rustyos-run runtimes             Show Wine, Darling, and Android runtimes
+  rustyos-init compat ...          Same commands through the init binary
+
+Formats: static x86-64 Linux ELF, .deb, .rpm, Alpine .apk, .tar/.tar.gz,
+64-bit Windows .exe/.msi (bundled Wine), macOS .dmg (Darling), Android .apk
+(Waydroid/ADB). Extra runtime folders live in
+~/.local/share/rustyos/runtimes/<engine>/bin/."#
+    );
 }
 
 fn restore_usage() {
@@ -86,6 +109,33 @@ fn main() {
     let alias = program.ends_with("rustyos-restore") || program.ends_with("rustyos-restore.exe");
     let install_alias =
         program.ends_with("rustyos-install") || program.ends_with("rustyos-install.exe");
+    let run_alias = program.ends_with("rustyos-run") || program.ends_with("rustyos-run.exe");
+    let compat_args: Option<&[String]> = if run_alias {
+        Some(&args[..])
+    } else if args.first().map(String::as_str) == Some("compat") {
+        Some(&args[1..])
+    } else {
+        None
+    };
+    if let Some(compat_args) = compat_args {
+        if compat_args
+            .iter()
+            .any(|a| a == "--help" || a == "-h" || a == "help")
+        {
+            compat_usage();
+            return;
+        }
+        #[cfg(unix)]
+        {
+            std::process::exit(rustyos_init::run_compat_cli(compat_args));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = compat_args;
+            eprintln!("rustyos-run is available inside RustyOS.");
+            std::process::exit(1);
+        }
+    }
     let restore_args: Option<&[String]> = if alias {
         Some(&args[..])
     } else if args.first().map(String::as_str) == Some("restore") {

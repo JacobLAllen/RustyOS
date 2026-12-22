@@ -22,12 +22,18 @@ lock screen, blank ext4 install target (`rustyos.install=1`/`e2fsck`), and
 `rustyos.recovery=1` rescue shell. ADR 0012 adds DRM page flips, the
 broker, six per-app Landlock profiles, off-disk ext4 backup mirror/retention,
 boot-time restore, a home schema v2 marker, and a Settings restore button.
+The App Installer and compatibility engine (`crates/shell/src/compat/`, the
+ninth built-in app, `/bin/rustyos-run`, and the `compat` app-sandbox profile)
+install Linux apps and packages under `/home/rusty/Applications/<id>/`, launch
+them natively, run 64-bit Windows console `.exe` apps with a bundled Wine
+runtime, and validate/stage `.msi`, macOS `.dmg`, and Android `.apk` packages
+for pluggable runtime adapters.
 
 This is **not** a Wayland compositor and has no GPU shader stack. Direct
 DRM/KMS presentation is a CPU-rendered dumb buffer with page-flip/vblank
 completion events but no hardware acceleration, damage tracking, or GPU
 buffers. The long-term architecture (custom kernel fork, Wayland compositor,
-GPU glass shaders, packages, Wine runtime) is described in
+GPU glass shaders, `.rapp` packages, fuller Wine support) is described in
 `docs/backlog.md`; this file records what exists today.
 
 ## Boot, supervisor, and session flow
@@ -247,7 +253,10 @@ operations:
   gate; the hash file is readable by uid 1000 and is not a secure login
   service.
 - `rustyos-init --app-sandbox <profile> <op>` supports `terminal`, `files`,
-  `notes`, `settings`, `calculator`, and `gallery`. Each helper accepts only
+  `notes`, `settings`, `calculator`, `gallery`, and `compat`. `compat` is an
+  alias for the Terminal Landlock rules used to launch installed apps and
+  runtime adapters; it is accepted by the helper but is not in the six-profile
+  boot self-test list. Each helper accepts only
   uid 1000, applies an additive Landlock layer over the session policy, keeps
   `/dev/null` usable, denies raw `/dev` nodes by probe (`/dev/zero` blocked),
   writes `/tmp/rustyos-app-sandbox.status`, and runs the command or native op
@@ -397,8 +406,11 @@ supervisor:
   `/home/rusty` and `/tmp`, the non-root sandboxed session runs it without a
   policy change; the session cannot write the backup directory itself.
 - Init seeds `/home/rusty` with `Documents`, `Projects`, `Music`, `Pictures`,
-  welcome notes, and default settings only when files are missing, so a
-  populated data disk keeps user changes. It recursively sets tmpfs ownership to `1000:1000`
+  `Downloads`, welcome notes, default settings, and the demo package
+  `Downloads/Hello-RustyOS-1.0-linux.tar.gz` only when files are missing, so a
+  populated data disk keeps user changes. The demo package is generated at
+  runtime by `compat::welcome_package()` (shell app `usr/bin/hello-rustyos`
+  plus a `.desktop` entry). Init recursively sets tmpfs ownership to `1000:1000`
   (disk ownership comes from the vfat mount options).
 - Settings and notes are written immediately to `/home/rusty`. The smoke test
   checks that `hello vm notes` and `light-glass` appear on the raw data disk,
@@ -438,10 +450,11 @@ the non-root session process:
   inside the workspace above the Dock.
 - **Chrome**: menu bar (RustyOS system menu, focused app menu, Launcher search,
   Control Center, clock), Dock (Files, Terminal, Notes, Calculator, Settings,
-  Gallery, Calendar, Activity Monitor, Trash; hover labels, running
-  indicators), desktop icons (Home, Documents, Trash).
+  Gallery, Calendar, Activity Monitor, App Installer, Trash; hover labels,
+  running indicators), desktop icons (Home, Documents, Trash).
 - **Overlays**: system menu (About, Settings, Gallery, Restart, Shut Down),
-  app menu, Launcher with substring app filter and a 4×2 tile grid, Control
+  app menu, Launcher with substring app filter and a 4-column tile grid (three
+  rows for nine apps), Control
   Center (theme, accent, Reduce Transparency, Gallery/Settings shortcuts,
   **Take Screenshot**), About dialog, and a confirmation dialog for
   Restart/Shut Down.
@@ -487,6 +500,15 @@ the non-root session process:
   - **Activity Monitor**: reads `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`,
     `/proc/uptime`, and `/proc/<pid>/stat` for CPU busy percentage, memory,
     load average, uptime, and process count/resident memory, with Refresh.
+  - **App Installer**: tabs **Available**, **Installed**, and **Runtimes**.
+    Available scans `~/Downloads`, `~/Desktop`, and home for package files,
+    shows format/size/runtime/notes, and installs on **Install**. Installed
+    lists apps and shows entry, runtime, and output; **Run** launches the
+    selected app and captures stdout/stderr; **Remove** needs two clicks to
+    confirm. Runtimes lists Linux built-in and Windows (Wine) as Ready and
+    Darling and Android (Waydroid/ADB) as Missing with the expected plug-in
+    path. The state machine lives in `apps.rs` and the hit rectangles in
+    `layout.rs` (`installer_layout`).
 - **Screenshot**: Control Center closes overlays, composes the clean desktop,
   encodes a PNG, and writes `Pictures/Screenshot-<unix>.png` through the files
   helper (`RUSTYOS_SCREENSHOT_SAVED path=...`). The capture has no overlays or
@@ -495,9 +517,119 @@ the non-root session process:
   materials, radius/shadow/motion/type tokens, light/dark appearance, Classic
   flat fallback, and Reduce Transparency fallback (opaque surfaces, no blur).
   Increase Contrast forces opaque surfaces with stronger text and separators;
-  Reduce Motion disables pointer press scaling; Larger Pointer draws a larger
-  cursor. Brightness and Night Light draw overlays over the composed frame,
-  including the lock screen, without a GPU.
+  Reduce Motion disables pointer press scaling and snaps window, Dock, and
+  popover motion to the settled state; Larger Pointer draws a larger cursor.
+  Brightness and Night Light draw overlays over the composed frame, including
+  the lock screen, without a GPU.
+- **macOS-style motion and chrome**: Windows use rounded corners, centered
+  titles, and traffic-light controls that are colored on the focused window
+  and gray on inactive windows. New and restored windows pop in with a short
+  spring scale and fade; zoom and tile scale a frozen window layer to the new
+  rectangle; close and minimize leave a short shrinking ghost (minimize moves
+  toward the Dock icon). Dock icons magnify smoothly on hover and bounce twice
+  when an app opens. Menus, Control Center, the Launcher, About, and confirm
+  dialogs scale and fade in from their anchor. The init loop wakes on a 16 ms
+  timer only while `Desktop::is_animating()` is true and passes elapsed wall
+  time to `Desktop::tick_animations()`; Reduce Motion, the lock screen, and
+  settings reloads settle active motion.
+- **App styling**: Calculator uses a dark body, right-aligned display, and
+  circular keys with orange operators; Files uses a segmented location group,
+  a rounded path field, and full-accent selected rows; Notes shows a yellow
+  note marker and faint ruled lines; Settings uses a segmented page control.
+  Hit rectangles stay in `layout.rs`, so input, tests, and previews keep the
+  same geometry.
+- **App Installer and compatibility engine**: `crates/shell/src/compat.rs`
+  (`mod formats`, `mod archive`) installs packages into
+  `/home/rusty/Applications/<id>/` with `rustyos-app.conf` and a `files/`
+  payload; the atomic install stages into `.tmp-*` and replaces an existing
+  app directory only after success. Supported installable formats:
+  - **Native Linux**: x86-64 static ELF, shell scripts with a present
+    interpreter, `.deb` (ar + control + tar payload), `.rpm` (lead/header +
+    cpio payload, big-endian header fields), Alpine `.apk` (concatenated gzip
+    members: signature, control `.PKGINFO`, and data; dot-prefixed package
+    metadata skipped), `.tar`, and `.tar.gz`. AppImage is detected and
+    rejected (needs SquashFS/FUSE); unknown files are rejected. Compression
+    support: `.deb` payloads gzip, xz, zstd (`.zst`/`.zstd`), and uncompressed;
+    RPM payloads gzip, xz, zstd, and uncompressed; bzip2 and lzma payloads are
+    rejected with a clear error. Native preflight rejects non-x86-64 ELF,
+    dynamic ELF when the `PT_INTERP` linker is not present (the initramfs has
+    no glibc loader, only the musl loader and libraries used by its e2fsprogs
+    tools), and scripts whose interpreter is missing. Extraction finds a
+    `.desktop` entry or runnable in `usr/bin`, `usr/local/bin`, `bin`,
+    `usr/sbin`, `sbin` (or uses the archive/package name for a single ELF)
+    and strips `.desktop` field codes. Maintainer scripts and package
+    dependency resolution are not run. Gzip and zstd decode in Rust (`flate2`
+    and `ruzstd`; zstd output is capped at 128 MiB); xz uses the bundled
+    Alpine 3.25 `xz` 5.8.5 tool and `liblzma` in the initramfs (candidates
+    `/usr/bin/xz`, `/bin/xz`, `/bin/busybox xz`, then `xz` on `PATH`, with a
+    clear error if none is available; output is capped at 128 MiB with the
+    `xz` child killed when the limit is reached; host previews without `xz`
+    cannot install xz payloads). The QEMU smoke test installs and runs the
+    seeded xz Debian package; zstd `.deb` and `.rpm` fixtures are covered by
+    host unit tests.
+  - **Windows `.exe`/`.msi`**: PE header (machine/subsystem; x86-64 only,
+    32-bit images are rejected at install and launch) or OLE/MSI signature
+    checked, payload staged, backend `wine`. Nine Wine assets (Wine 11.21 plus
+    eight shared-library APKs from Alpine v3.25) supply a bundled 64-bit
+    runtime: `/usr/bin/wine`, `/usr/bin/wineserver`, `/usr/lib/wine/`
+    `x86_64-unix` loader modules, `x86_64-windows` builtins, and
+    `/usr/share/wine/` data files; `i386-windows` builtins and 12 optional
+    Unix modules are skipped. Launch picks a Wine executable from
+    `~/.local/share/rustyos/runtimes/wine/bin/{wine,wine64}` or system paths
+    (`/usr/local/bin`, `/usr/bin`, `/bin`, `/opt/wine/bin`, including the
+    bundled `/usr/bin/wine`), sets
+    `WINEPREFIX=/tmp/rustyos-wine/<app-id>`, `WINEDEBUG=-all`,
+    `WINEDLLOVERRIDES="mscoree,mshtml=;explorer.exe=d"`, `WINEARCH=win64`,
+    an empty `DISPLAY`, and `PATH` including `/usr/bin`, then runs
+    `wine <payload>` or `wine msiexec /i <payload>`. The prefix lives in
+    `/tmp` tmpfs because the 64 MiB `/home` disk is too small (~238 MB for a
+    prefix); it is recreated each boot and deleted with the app. FreeType,
+    X11 display support, and 32-bit Windows components are not bundled, so
+    Wine may print font-library warnings and GUI apps cannot open windows. MSI
+    launch is wired but not verified in QEMU; console `.exe` launch is
+    verified (see Automated verification).
+  - **macOS `.dmg`**: UDIF `koly` trailer validated (magic, version 1–4,
+    512-byte header, data-fork/map offset ordering; the UDIF checksum is not
+    verified), payload staged, backend `darling`. Launch requires
+    `~/.local/share/rustyos/runtimes/darling/bin/darling` or a system path and
+    invokes it with the staged payload path.
+  - **Android `.apk`**: ZIP central directory and binary
+    `AndroidManifest.xml` (string pool, resource map, elements, attributes)
+    parsed for package, version, label, and permissions (plain label strings;
+    `@string/...` references fall back to the file name); APK staged, backend
+    `android`. Launch requires `waydroid` or `adb` at
+    `~/.local/share/rustyos/runtimes/android/bin/` or a system path, runs
+    `waydroid app install <apk>` + `app launch <package>`, or
+    `adb install -r <apk>` + `adb shell monkey -p <package> -c
+    android.intent.category.LAUNCHER 1`.
+  - Linux and Windows (bundled Wine) report Ready; Darling and Android are not
+    bundled, so macOS and Android apps stage and show a clear Missing-runtime
+    error until a runtime is added. The manifest records `id`, `name`,
+    `version`, `format`, `backend`, source name/SHA-256, timestamp, `exec`,
+    `package`, args, and notes; manifest reads re-validate paths. Removal
+    deletes the app directory and the `/tmp/rustyos-wine/<id>` prefix after
+    the UI confirmation.
+  - Launch sets `HOME=/home/rusty`, `PATH` including the payload's bin dirs,
+    `TERM=dumb`, runs in the payload `files/` directory, and on RustyOS goes
+    through `/init --app-sandbox compat <program> ...` (host previews spawn
+    directly). Output and exit status are captured with a 12-second timeout
+    for native launches and 120 seconds for Wine launches, with a 64 KiB
+    output cap; on timeout the direct child is killed, and waiting for its
+    output pipes stops after a short grace period if a helper process keeps
+    them open. Run and Install are synchronous UI calls, so the desktop
+    pauses for the launch (up to 120 seconds for Wine). Explicit bounds:
+    96 MiB package, 128 MiB extraction, 4,096 files, and 8,192 total archive
+    entries; absolute paths, `..`, and relative symlinks escaping the payload
+    are rejected, and absolute symlinks are skipped. The install stages in
+    `.tmp-*`, moves an existing install to `.old-*` before the final rename,
+    and restores it if the rename fails.
+  - CLI: `/bin/rustyos-run` and `/bin/rustyos-init` are symlinks to `../init`;
+    `main.rs` dispatches on the `rustyos-run` program name or `compat` as the
+    first argument to `run_compat_cli` (`list`, `scan`, `info`, `install`,
+    `run`, `remove`, `runtimes`, `help`). The App Installer UI logs
+    `RUSTYOS_INSTALLER action=install ... ok=...`,
+    `RUSTYOS_INSTALLER_RUN ... exit=... ok=... output=...`, and
+    `RUSTYOS_INSTALLER_REMOVE id=... ok=...`.
 - **Self-test**: `Desktop::run_self_test()` runs 12 checks inside the session:
   Terminal command, Notes save, Calculator `6*7`, Settings light theme,
   Reset Appearance defaults, Gallery wallpaper, Files listing, Files
@@ -509,16 +641,20 @@ the non-root session process:
 
 `glass-render` is a CPU RGBA canvas supporting SDF rounded rectangles,
 gradients, soft two-layer shadows, specular borders, circles, lines, arcs,
-alpha-preserving layers, layer blit, PNG I/O, and a fast 64-bit
-word-at-a-time checksum. Rounded fills and shadows use fast flat-interior
-paths, and `blit_layer` uses tight row loops with an opaque fast path.
+alpha-preserving layers, layer blit, scaled/alpha layer blit with bilinear
+sampling, PNG I/O, and a fast 64-bit word-at-a-time checksum. Rounded fills
+and shadows use fast flat-interior paths, and `blit_layer` uses tight row
+loops with an opaque fast path.
 `Renderer` loads the bundled Inter Regular/Medium/SemiBold fonts once.
 
 The desktop keeps cached canvases: an opaque wallpaper + desktop icons
-background, a menu bar layer, a Dock layer for each hover state, one
+background, a menu bar layer, a Dock layer for each settled hover state, one
 transparent layer per window, and cached window chrome (base and overlay)
 that is reused while app content changes or a window moves by integer pixels.
-It also caches the composed desktop without the cursor. `Desktop::frame_with_damage()`
+During Dock animation the Dock layer is redrawn per frame and not cached; a
+zoom or tile animation keeps the old window layer as a frozen snapshot and
+scales it to the interpolated rectangle, then rebuilds the window layer once
+when the motion settles. It also caches the composed desktop without the cursor. `Desktop::frame_with_damage()`
 rebuilds only dirty layers, recomposites the cached layers when content
 changes, and on pointer-only frames restores only the old cursor rectangle
 and draws the new cursor. `DisplayClient` sends only the changed rectangle on
@@ -535,11 +671,17 @@ typing render + checksum fell from 53.6 ms to about 10 ms.
 
 ### Idle behaviour and shutdown
 
-There is no timer tick or animation loop. On every loop iteration the session
-recomputes the duration until the next minute boundary and blocks in
-`recv_timeout`; input wakes it immediately, and a timeout only updates the
-clock text (rendering only if the visible clock changed). In the final VM
-smoke run, QEMU CPU time increased by 156 ms over a 4 s idle sample.
+There is no continuous polling loop. On every loop iteration the session
+recomputes the duration until the next minute boundary; when no animation is
+active it blocks in `recv_timeout` for that duration, input wakes it
+immediately, and a timeout only updates the clock text (rendering only if the
+visible clock changed). While `Desktop::is_animating()` is true (window
+open/restore, zoom/tile, close/minimize ghost, Dock hover or launch bounce, or
+an overlay appear), the loop uses a 16 ms frame timeout and advances animation
+by the elapsed wall time, clamped so emulated frames still show intermediate
+motion. Once motion settles, the loop returns to the minute timeout. In the
+final VM smoke run, QEMU CPU time increased by 141 ms over a 4 s idle sample on
+the lock screen.
 
 Restart and Shut Down do not act on the menu click: they open a modal
 confirmation dialog. Only the dialog's confirm button returns
@@ -597,6 +739,16 @@ with QEMU exit code 0 only after the desktop confirm button click.
     `/lib/ld-musl-x86_64.so.1`, e2fsprogs/util-linux/libeconf libraries under
     `/usr/lib`, and `/etc/mke2fs.conf` extracted from the seven pinned
     Alpine 3.25 `e2fsprogs` 1.47.4-r0 runtime APKs (ADR 0011)
+  - `/usr/bin/xz` and `/usr/lib/liblzma.so.5` (`liblzma.so.5.8.5`) from the
+    pinned Alpine 3.25 `xz` 5.8.5 APKs, used to unpack xz `.deb`/`.rpm`
+    payloads
+  - bundled 64-bit Wine 11.21 runtime: `/usr/bin/wine`,
+    `/usr/bin/wineserver` and other Wine tools, `/usr/lib/wine/x86_64-unix`
+    loader modules, `/usr/lib/wine/x86_64-windows` builtins, `/usr/share/wine`
+    data files, and shared libraries (`libgcc_s.so.1`, libX11, libXext,
+    libxcb, libXau, libXdmcp, libbsd, libmd) from nine pinned Alpine v3.25
+    APKs; 32-bit `i386-windows` builtins and 12 optional Unix modules are
+    skipped
   - `/lib/modules/7.3.9-0-virt/` = filtered `modules.dep`, the transitive
     base closure of `virtio-gpu`, the input roots (`virtio_input`, `usbhid`,
     `hid-generic`, xHCI/EHCI/OHCI/UHCI), and the persistence roots
@@ -619,11 +771,14 @@ with QEMU exit code 0 only after the desktop confirm button click.
 ### Pinned inputs
 
 `crates/image-builder/src/assets.rs` pins each URL, SHA-256, and license;
-`build/cache/` holds verified downloads. Twelve assets: Alpine kernel
+`build/cache/` holds verified downloads. Twenty-three assets: Alpine kernel
 `vmlinuz-virt` 7.3.9-0-virt, Alpine `initramfs-virt`, Alpine
 `busybox-static-1.38.0-r13.apk`, Limine 12.12.0 archive, Alpine
-`linux-virt-7.3.9-r0.apk`, and seven Alpine 3.25 `e2fsprogs` 1.47.4-r0 APKs.
-The builder refuses digest mismatches.
+`linux-virt-7.3.9-r0.apk`, seven Alpine 3.25 `e2fsprogs` 1.47.4-r0 APKs,
+two Alpine 3.25 `xz` 5.8.5 APKs (`xz`, `xz-libs`), Wine 11.21
+(`wine-11.21-r0.apk`), and eight shared-library APKs (`libgcc`, `libX11`,
+`libXext`, `libxcb`, `libXau`, `libXdmcp`, `libbsd`, `libmd`). The builder
+refuses digest mismatches.
 
 ## Automated verification
 
@@ -638,7 +793,15 @@ The builder refuses digest mismatches.
   Files listing through helpers, raw data-disk bytes, Calendar and Activity
   Monitor opened from the Dock, the Control Center screenshot saved to
   `/home/rusty/Pictures`, confirmed shutdown, and a persistence reboot on the
-  same disk.
+  same disk. It also types `rustyos-run info/scan/install/run/list/remove`
+  and `/init compat runtimes` in Terminal (all exit 0), opens App Installer
+  from the Dock, installs/runs/removes the seeded
+  `Hello-RustyOS-1.0-linux.tar.gz` (`output="Hello from RustyOS!"`), the xz
+  Debian package `Hello-RustyOS-XZ-1.0-linux.deb`
+  (`id=hello-rustyos-xz backend=native exit=0 ... output="Hello from RustyOS
+  XZ!"`), and `Hello-Windows.exe`
+  (`id=hello-windows backend=wine exit=0 ... output="Hello from Windows on
+  Wine!"`) with the two-click confirmation.
 - **`tests/qemu-bios-boot.mjs`**: boots `test.iso` (or `ISO`) with QEMU's
   default SeaBIOS firmware (no pflash/OVMF drives), default standard VGA and
   PS/2 keyboard/mouse (no virtio-gpu), and a temporary copy of
@@ -686,7 +849,11 @@ The builder refuses digest mismatches.
   screenshot PNG save, module closure, Landlock
   masks and seccomp filter shape, backup copy/empty/collision/failure-skip
   behavior, restore argument/name validation, list/latest, replace+cleanup,
-  rejected targets, missing home, syscall stubs, shell state, and rendering
+  rejected targets, missing home, syscall stubs, shell state, compatibility
+  engine tests (format detection, ELF/PE/RPM/Android AXML parsers, safe
+  extraction and traversal/symlink rejection, `.deb`/RPM/Alpine install and
+  remove, `.exe`/`.msi`/`.dmg` staging and runtime discovery, dynamic-linker
+  preflight, demo package roundtrip), installer layout/state, and rendering
   goldens.
 
 ## Crates
@@ -699,8 +866,8 @@ The builder refuses digest mismatches.
 | `framebuffer` | platform team | DRM/KMS double-buffered dumb-buffer backend with page flips, vblank completion events, `DIRTYFB` fallback, and fbdev `/dev/fb0` fallback; marked `unsafe` with `// SAFETY:` comments |
 | `linux-input` | platform team | Linux evdev `/dev/input/event*` FFI reader and safe decoding; marked `unsafe` with `// SAFETY:` comments |
 | `sys` | platform team | `mount(2)`, `sethostname(2)`, `finit_module(2)`, `sync(2)`, Landlock/seccomp session sandbox FFI wrappers; marked `unsafe` with `// SAFETY:` comments |
-| `shell` | desktop team | Desktop state, window manager, menus, overlays, built-in apps, settings, Reset Appearance, layered rendering, preview CLI; `#![forbid(unsafe_code)]` |
-| `init` | platform team | Root PID 1 supervisor, uid 1001 display/input broker, and sandboxed non-root session: mounts, home (partitioned data disk or tmpfs), ext4/off-disk backups, retention, boot restore, schema marker, modules, option parsing, device grants, splash/desktop handoff, per-app sandbox helpers, desktop loop, shutdown; `#![forbid(unsafe_code)]` |
+| `shell` | desktop team | Desktop state, window manager, menus, overlays, built-in apps, settings, Reset Appearance, layered rendering, compatibility engine and App Installer, preview CLI; `#![forbid(unsafe_code)]` |
+| `init` | platform team | Root PID 1 supervisor, uid 1001 display/input broker, and sandboxed non-root session: mounts, home (partitioned data disk or tmpfs), ext4/off-disk backups, retention, boot restore, schema marker, modules, option parsing, device grants, splash/desktop handoff, per-app sandbox helpers, `rustyos-run` compatibility CLI, desktop loop, shutdown; `#![forbid(unsafe_code)]` |
 | `image-builder` | platform team | Pinned assets, MBR/FAT16 data image generator and read-only check, initramfs/cpio, ISO 9660 + El Torito (BIOS + EFI), CLI, JSON summary; `#![forbid(unsafe_code)]` |
 | `bench` | platform team | Headless software render benchmark for the reference scene |
 
@@ -711,8 +878,8 @@ unsafe code.
 ## Reproducibility and safety
 
 - Toolchain pinned in `rust-toolchain.toml` (Rust 1.100.1, rustfmt, clippy,
-  musl target); Rust dependencies pinned in `Cargo.lock`; twelve build inputs
-  pinned by SHA-256.
+  musl target); Rust dependencies pinned in `Cargo.lock`; twenty-three build
+  inputs pinned by SHA-256.
 - ISO timestamps and directory ordering are fixed; building twice produces
   identical bytes. The data image generator is deterministic and is never
   overwritten by the build script once present.
@@ -725,7 +892,13 @@ unsafe code.
   operations in the session, not separate processes or mount namespaces.
 - Terminal input is capped (240 chars), Notes/files are read as UTF-8 text
   from `/home/rusty` (FAT16 data disk or RAM), and the calculator uses a safe
-  parser rather than evaluating code.
+  parser rather than evaluating code. The App Installer treats package files
+  as untrusted data: bounded reads, archive entry count and byte limits,
+  path-traversal and escaping-symlink rejection, manifest path validation,
+  and no execution during install; installed apps and runtime adapters launch
+  through `/init --app-sandbox compat` (Terminal Landlock rules) with a
+  12-second timeout (120 seconds for Wine), a 64 KiB output cap, and bundled
+  xz and 64-bit Wine runtime inputs from pinned Alpine APKs.
 - `cargo-deny` enforces a permissive license allow list, denies unknown
   registries/git sources and yanked advisories, and bans wildcard
   dependencies (workspace crates are `publish = false`).
@@ -743,9 +916,14 @@ unsafe code.
 - Full system installer, disk encryption/key management, restore UI click
   flow/merge restore, real schema migrations, atomic updates, `.rapp`
   packages, mount namespaces, separate app processes with per-app seccomp,
-  shared-memory/damage display protocol, multi-user login manager, service
-  supervision, and Wine-based Windows runtime (ext4 install/recovery, off-disk
-  backup mirror/retention, boot restore, schema marker, DRM page flips,
-  display/input broker, six helper profiles, session-wide Landlock + seccomp,
-  and lock screen now exist).
+  shared-memory/damage display protocol, multi-user login manager, and service
+  supervision (the App Installer installs Linux apps/packages, runs 64-bit
+  console `.exe` apps with bundled Wine, and stages `.msi`/macOS/Android
+  packages for pluggable runtime adapters, but glibc/musl dynamic-linker
+  userlands, dependency resolution, 32-bit/GUI Wine, FreeType fonts, bundled
+  Darling/Android runtimes, and a display server for GUI apps do not exist
+  yet; ext4
+  install/recovery, off-disk backup mirror/retention, boot restore, schema
+  marker, DRM page flips, display/input broker, six helper profiles,
+  session-wide Landlock + seccomp, and lock screen now exist).
 - Real hardware and accelerated QEMU boot-time verification.

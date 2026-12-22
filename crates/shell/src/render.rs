@@ -7,6 +7,7 @@ use design_tokens::{Appearance, Color, Material, Theme};
 use glass_render::icons::{draw_app_icon, draw_glyph, AppIcon, Glyph};
 use glass_render::{Canvas, FontWeight, Fonts, RectF};
 
+use crate::animation::dock_bounce_offset;
 use crate::apps::{filter_apps, AppKind};
 use crate::layout::*;
 use crate::settings::{SessionSettings, ThemePreset};
@@ -208,12 +209,15 @@ pub fn render_menubar_layer(
 
 // ---------- Dock layer ----------
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_dock_layer(
     width: u32,
     height: u32,
     fonts: &Fonts,
     running: &[bool; DOCK_APP_COUNT],
     hovered: Option<usize>,
+    hover_progress: f32,
+    bounce: Option<(usize, f32)>,
     theme: &Theme,
 ) -> (Canvas, i32) {
     let layout = dock_layout(width, height);
@@ -263,15 +267,22 @@ pub fn render_dock_layer(
 
     let base_y = dock.y + 31.0;
     let base_icon = tokens::DOCK_ICON_DEFAULT as f32;
+    let mag = hover_progress.clamp(0.0, 1.0);
     for index in 0..=DOCK_APP_COUNT {
         let (cx, _) = dock_icon_center(&layout, index);
         let is_hovered = hovered == Some(index);
-        let size = if is_hovered {
-            base_icon + 9.0
-        } else {
-            base_icon
+        let distance = hovered.map(|h| index.abs_diff(h)).unwrap_or(usize::MAX);
+        let (grow, lift) = match distance {
+            0 => (9.0 * mag, 3.0 * mag),
+            1 => (2.5 * mag, 0.8 * mag),
+            _ => (0.0, 0.0),
         };
-        let cy = base_y - if is_hovered { 3.0 } else { 0.0 };
+        let size = base_icon + grow;
+        let bounce_y = match bounce {
+            Some((bounce_index, t)) if bounce_index == index => dock_bounce_offset(t),
+            _ => 0.0,
+        };
+        let cy = base_y - lift + bounce_y;
         if index == DOCK_APP_COUNT {
             draw_app_icon(&mut canvas, cx, cy, size, AppIcon::Trash, theme);
         } else {
@@ -295,7 +306,7 @@ pub fn render_dock_layer(
             let pill_w = fonts.width(FontWeight::Medium, &label, 11.0) + 18.0;
             let pill = RectF::new(
                 (cx - pill_w * 0.5).clamp(4.0, width as f32 - pill_w - 4.0),
-                dock.y - 30.0,
+                dock.y - 30.0 - 5.0 * (1.0 - mag),
                 pill_w,
                 22.0,
             );

@@ -21,13 +21,14 @@ pub enum AppKind {
     Gallery,
     Calendar,
     Activity,
+    Installer,
 }
 
 /// Number of built-in apps; Dock and Launcher sizes derive from this.
 pub const APP_COUNT: usize = AppKind::ALL.len();
 
 impl AppKind {
-    pub const ALL: [AppKind; 8] = [
+    pub const ALL: [AppKind; 9] = [
         AppKind::Files,
         AppKind::Terminal,
         AppKind::Notes,
@@ -36,6 +37,7 @@ impl AppKind {
         AppKind::Gallery,
         AppKind::Calendar,
         AppKind::Activity,
+        AppKind::Installer,
     ];
 
     pub fn name(self) -> &'static str {
@@ -48,6 +50,7 @@ impl AppKind {
             AppKind::Gallery => "Wallpaper Gallery",
             AppKind::Calendar => "Calendar",
             AppKind::Activity => "Activity Monitor",
+            AppKind::Installer => "App Installer",
         }
     }
 
@@ -61,6 +64,7 @@ impl AppKind {
             AppKind::Gallery => "Gallery",
             AppKind::Calendar => "Calendar",
             AppKind::Activity => "Activity",
+            AppKind::Installer => "Installer",
         }
     }
 
@@ -74,6 +78,7 @@ impl AppKind {
             AppKind::Gallery => "gallery",
             AppKind::Calendar => "calendar",
             AppKind::Activity => "activity",
+            AppKind::Installer => "installer",
         }
     }
 
@@ -87,6 +92,7 @@ impl AppKind {
             AppKind::Gallery => AppIcon::Gallery,
             AppKind::Calendar => AppIcon::Calendar,
             AppKind::Activity => AppIcon::Activity,
+            AppKind::Installer => AppIcon::Installer,
         }
     }
 
@@ -1367,6 +1373,321 @@ impl Default for SettingsState {
     }
 }
 
+// ---------- App Installer state ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallerTab {
+    Available,
+    Installed,
+    Runtimes,
+}
+
+impl InstallerTab {
+    pub const ALL: [InstallerTab; 3] = [
+        InstallerTab::Available,
+        InstallerTab::Installed,
+        InstallerTab::Runtimes,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            InstallerTab::Available => "Available",
+            InstallerTab::Installed => "Installed",
+            InstallerTab::Runtimes => "Runtimes",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InstallerState {
+    pub tab: InstallerTab,
+    pub packages: Vec<crate::compat::PackageProbe>,
+    pub installed: Vec<crate::compat::InstalledApp>,
+    pub runtimes: Vec<crate::compat::RuntimeStatus>,
+    pub selected_package: Option<PathBuf>,
+    pub selected_installed: Option<String>,
+    pub scroll: usize,
+    pub status: String,
+    pub output: Vec<String>,
+    pub confirm_remove: Option<String>,
+}
+
+fn marker_field(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch == '"' || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+impl InstallerState {
+    pub fn new(home: &Path) -> Self {
+        let mut state = Self {
+            tab: InstallerTab::Available,
+            packages: Vec::new(),
+            installed: Vec::new(),
+            runtimes: Vec::new(),
+            selected_package: None,
+            selected_installed: None,
+            scroll: 0,
+            status: String::new(),
+            output: Vec::new(),
+            confirm_remove: None,
+        };
+        state.refresh(home);
+        state.status = if state.packages.is_empty() {
+            "Place a package in ~/Downloads or ~/Desktop, then Refresh.".to_string()
+        } else {
+            format!(
+                "{} package(s) found. Select a file to inspect or install.",
+                state.packages.len()
+            )
+        };
+        state
+    }
+
+    pub fn refresh(&mut self, home: &Path) {
+        self.packages = crate::compat::scan_packages(home);
+        self.installed = crate::compat::scan_installed(home);
+        self.runtimes = crate::compat::runtime_statuses(home);
+        let package_still_there = self
+            .selected_package
+            .as_ref()
+            .is_some_and(|path| self.packages.iter().any(|probe| &probe.path == path));
+        if !package_still_there {
+            self.selected_package = self.packages.first().map(|probe| probe.path.clone());
+        }
+        let installed_still_there = self
+            .selected_installed
+            .as_deref()
+            .is_some_and(|id| self.installed.iter().any(|app| app.id == id));
+        if !installed_still_there {
+            self.selected_installed = self.installed.first().map(|app| app.id.clone());
+        }
+        if self
+            .confirm_remove
+            .as_deref()
+            .is_some_and(|id| !self.installed.iter().any(|app| app.id == id))
+        {
+            self.confirm_remove = None;
+        }
+    }
+
+    pub fn row_count(&self) -> usize {
+        match self.tab {
+            InstallerTab::Available => self.packages.len(),
+            InstallerTab::Installed => self.installed.len(),
+            InstallerTab::Runtimes => self.runtimes.len(),
+        }
+    }
+
+    pub fn selected_package(&self) -> Option<&crate::compat::PackageProbe> {
+        let selected = self.selected_package.as_ref()?;
+        self.packages.iter().find(|probe| &probe.path == selected)
+    }
+
+    pub fn selected_installed(&self) -> Option<&crate::compat::InstalledApp> {
+        let selected = self.selected_installed.as_deref()?;
+        self.installed.iter().find(|app| app.id == selected)
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        match self.tab {
+            InstallerTab::Available => {
+                let selected = self.selected_package.as_ref()?;
+                self.packages
+                    .iter()
+                    .position(|probe| &probe.path == selected)
+            }
+            InstallerTab::Installed => {
+                let selected = self.selected_installed.as_deref()?;
+                self.installed.iter().position(|app| app.id == selected)
+            }
+            InstallerTab::Runtimes => None,
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: InstallerTab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.scroll = 0;
+            self.confirm_remove = None;
+        }
+    }
+
+    pub fn select_package(&mut self, path: PathBuf) {
+        self.selected_package = Some(path);
+        self.confirm_remove = None;
+        self.output.clear();
+    }
+
+    pub fn select_installed(&mut self, id: String) {
+        self.selected_installed = Some(id);
+        self.confirm_remove = None;
+        self.output.clear();
+    }
+
+    pub fn refresh_action(&mut self, home: &Path) {
+        self.refresh(home);
+        self.confirm_remove = None;
+        self.output.clear();
+        self.status = format!(
+            "Rescanned: {} package(s), {} installed app(s).",
+            self.packages.len(),
+            self.installed.len()
+        );
+    }
+
+    fn push_output(&mut self, line: impl Into<String>) {
+        self.output.push(line.into());
+        if self.output.len() > 40 {
+            let extra = self.output.len() - 40;
+            self.output.drain(0..extra);
+        }
+    }
+
+    pub fn install_selected(&mut self, home: &Path) -> String {
+        let Some(probe) = self.selected_package().cloned() else {
+            self.status = "Select a package first.".to_string();
+            return "RUSTYOS_INSTALLER action=install ok=false error=\"no package selected\""
+                .to_string();
+        };
+        let file = marker_field(&probe.file_name);
+        self.confirm_remove = None;
+        match crate::compat::install_package(home, &probe.path) {
+            Ok(app) => {
+                self.status = format!("Installed {} ({})", app.name, app.format.short_label());
+                self.output.clear();
+                self.push_output(format!(
+                    "Installed {} to ~/Applications/{}",
+                    app.name, app.id
+                ));
+                if let Some(exec) = &app.exec {
+                    self.push_output(format!("Entry: {exec}"));
+                }
+                for note in &app.notes {
+                    self.push_output(format!("Note: {note}"));
+                }
+                let id = app.id.clone();
+                self.refresh(home);
+                self.tab = InstallerTab::Installed;
+                self.selected_installed = Some(id.clone());
+                self.scroll = 0;
+                format!(
+                    "RUSTYOS_INSTALLER action=install file=\"{file}\" ok=true id={} format={} backend={}",
+                    id,
+                    app.format.id(),
+                    app.backend.id()
+                )
+            }
+            Err(error) => {
+                self.status = format!("Install failed: {error}");
+                self.output.clear();
+                self.push_output(format!("Install failed: {error}"));
+                format!(
+                    "RUSTYOS_INSTALLER action=install file=\"{file}\" ok=false error=\"{}\"",
+                    marker_field(&error)
+                )
+            }
+        }
+    }
+
+    pub fn run_selected(&mut self, home: &Path) -> String {
+        let Some(app) = self.selected_installed().cloned() else {
+            self.status = "Select an installed app first.".to_string();
+            return "RUSTYOS_INSTALLER_RUN ok=false error=\"no app selected\"".to_string();
+        };
+        self.confirm_remove = None;
+        match crate::compat::launch_installed(home, &app.id) {
+            Ok(outcome) => {
+                let code = outcome
+                    .exit_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                let limit = crate::compat::timeout_secs(outcome.backend);
+                self.status = if outcome.ok {
+                    format!("{} ran (exit {code})", outcome.name)
+                } else if outcome.timed_out {
+                    format!("{} is still running; stopped after {limit} s", outcome.name)
+                } else {
+                    format!("{} exited with {code}", outcome.name)
+                };
+                self.output.clear();
+                self.push_output(format!("$ {}  [{}]", outcome.name, outcome.backend.label()));
+                if outcome.output.is_empty() {
+                    self.push_output("(no output)");
+                } else {
+                    for line in outcome.output.lines().take(32) {
+                        self.push_output(line.to_string());
+                    }
+                }
+                let first_line = outcome.output.lines().next().unwrap_or("");
+                format!(
+                    "RUSTYOS_INSTALLER_RUN id={} backend={} exit={} ok={} timed_out={} output=\"{}\"",
+                    outcome.app_id,
+                    outcome.backend.id(),
+                    code,
+                    outcome.ok,
+                    outcome.timed_out,
+                    marker_field(first_line)
+                )
+            }
+            Err(error) => {
+                self.status = format!("Cannot run: {error}");
+                self.output.clear();
+                self.push_output(format!("Cannot run {}", app.name));
+                self.push_output(error.clone());
+                format!(
+                    "RUSTYOS_INSTALLER_RUN id={} backend={} ok=false error=\"{}\"",
+                    app.id,
+                    app.backend.id(),
+                    marker_field(&error)
+                )
+            }
+        }
+    }
+
+    /// First click arms the remove confirmation; the second removes the app.
+    pub fn remove_selected(&mut self, home: &Path) -> Option<String> {
+        let Some(app) = self.selected_installed().cloned() else {
+            self.status = "Select an installed app first.".to_string();
+            return None;
+        };
+        if self.confirm_remove.as_deref() != Some(app.id.as_str()) {
+            self.confirm_remove = Some(app.id.clone());
+            self.status = format!("Click Remove again to delete {}", app.name);
+            return None;
+        }
+        self.confirm_remove = None;
+        match crate::compat::remove_installed(home, &app.id) {
+            Ok(removed) => {
+                self.refresh(home);
+                self.status = format!("Removed {}", removed.name);
+                self.output.clear();
+                self.scroll = 0;
+                Some(format!(
+                    "RUSTYOS_INSTALLER_REMOVE id={} ok=true",
+                    removed.id
+                ))
+            }
+            Err(error) => {
+                self.status = format!("Remove failed: {error}");
+                Some(format!(
+                    "RUSTYOS_INSTALLER_REMOVE id={} ok=false error=\"{}\"",
+                    app.id,
+                    marker_field(&error)
+                ))
+            }
+        }
+    }
+}
+
 /// One window's app state.
 #[derive(Clone, Debug)]
 pub enum AppState {
@@ -1378,6 +1699,7 @@ pub enum AppState {
     Gallery,
     Calendar(CalendarState),
     Activity(MonitorState),
+    Installer(InstallerState),
 }
 
 impl AppState {
@@ -1391,6 +1713,7 @@ impl AppState {
             AppState::Gallery => AppKind::Gallery,
             AppState::Calendar(_) => AppKind::Calendar,
             AppState::Activity(_) => AppKind::Activity,
+            AppState::Installer(_) => AppKind::Installer,
         }
     }
 }
@@ -1530,10 +1853,59 @@ mod tests {
 
     #[test]
     fn app_count_matches_builtin_list() {
-        assert_eq!(APP_COUNT, 8);
+        assert_eq!(APP_COUNT, 9);
         assert_eq!(AppKind::ALL.len(), APP_COUNT);
         assert_eq!(AppKind::ALL[6], AppKind::Calendar);
         assert_eq!(AppKind::ALL[7], AppKind::Activity);
+        assert_eq!(AppKind::ALL[8], AppKind::Installer);
+        assert_eq!(AppKind::Installer.id(), "installer");
+        assert_eq!(AppKind::Installer.name(), "App Installer");
+        assert_eq!(AppKind::Installer.icon(), AppIcon::Installer);
+        assert_eq!(AppKind::Installer.dock_index(), 8);
+    }
+
+    #[test]
+    fn installer_state_installs_and_confirms_remove() {
+        let home = std::env::temp_dir().join(format!(
+            "rustyos-installer-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        let package = home.join("Downloads/Hello-RustyOS-1.0-linux.tar.gz");
+        std::fs::write(&package, crate::compat::welcome_package().unwrap()).unwrap();
+        let mut state = InstallerState::new(&home);
+        assert_eq!(state.tab, InstallerTab::Available);
+        assert_eq!(state.packages.len(), 1);
+        assert_eq!(state.runtimes.len(), 4);
+        assert_eq!(state.runtimes[0].backend, crate::compat::Backend::Native);
+        assert!(state.runtimes[0].available);
+        let marker = state.install_selected(&home);
+        assert!(marker.contains("ok=true"), "{marker}");
+        assert!(marker.contains("id=hello-rustyos"), "{marker}");
+        assert_eq!(state.tab, InstallerTab::Installed);
+        assert_eq!(state.installed.len(), 1);
+        assert_eq!(state.selected_installed.as_deref(), Some("hello-rustyos"));
+        assert!(state
+            .output
+            .iter()
+            .any(|line| line.contains("Installed Hello RustyOS")));
+        let run_marker = state.run_selected(&home);
+        assert!(
+            run_marker.starts_with("RUSTYOS_INSTALLER_RUN id=hello-rustyos backend=native"),
+            "{run_marker}"
+        );
+        // Remove needs two clicks to confirm.
+        assert!(state.remove_selected(&home).is_none());
+        assert_eq!(state.confirm_remove.as_deref(), Some("hello-rustyos"));
+        let marker = state.remove_selected(&home).expect("confirmed remove");
+        assert!(marker.contains("ok=true"), "{marker}");
+        assert!(state.installed.is_empty());
+        assert!(state.confirm_remove.is_none());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

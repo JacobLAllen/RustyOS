@@ -32,25 +32,42 @@ in the source tree.
 | libcom_err | Alpine main `libcom_err-1.47.4-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libcom_err-1.47.4-r0.apk` | GPL-2.0-or-later AND LGPL-2.0-or-later AND BSD-3-Clause AND MIT | `cabba48c794d9cf74f74b6d2455c3337ccda190aa328e3ddc51f3c920b72a1cf` |
 | libeconf | Alpine main `libeconf-0.8.8-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libeconf-0.8.8-r0.apk` | MIT | `fc55659af035ee48370ec45d60e14d4c5d4aa332fd9836663216e96663fce587` |
 | musl runtime loader | Alpine main `musl-1.2.6-r7.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/musl-1.2.6-r7.apk` | MIT | `0edad905e671af26699520066eef10cb49d07345fe4d9752c16aa1219f9cd664` |
+| xz tool (`/usr/bin/xz`) | Alpine main `xz-5.8.5-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/xz-5.8.5-r0.apk` | GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later | `700aabbf527fd9e0b80fb261c693fdd6eb58c832ec8fe3de3e48fd056544026b` |
+| xz libraries (`liblzma.so.5`) | Alpine main `xz-libs-5.8.5-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/xz-libs-5.8.5-r0.apk` | GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later | `b83186e63e847012ac95f2edd34e61ccf8a6e117079902d576df775846884d5b` |
+| Wine 11.21 runtime (64-bit console apps; 32-bit `i386-windows` builtins skipped) | Alpine community `wine-11.21-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/community/x86_64/wine-11.21-r0.apk` | LGPL-2.0-or-later (Wine) | `d852caaff02feefb52277c42e45add6181665b2f6b78ca269709c265ecd9baaa` |
+| libgcc runtime library | Alpine main `libgcc-15.2.0-r9.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libgcc-15.2.0-r9.apk` | GPL-2.0-or-later AND LGPL-2.1-or-later (GCC runtime library) | `fa47fc50c5b1e8d99a4419203b64042d8c022e2d51d53c3770e3931a0ee68c16` |
+| libX11 | Alpine main `libx11-1.8.14-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libx11-1.8.14-r0.apk` | X11 (libX11) | `72b12f1a2b00d1741ee61de41abbb4e48bb890d72a3e41448c78eb530d84adb6` |
+| libXext | Alpine main `libxext-1.3.7-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libxext-1.3.7-r0.apk` | MIT (libXext) | `291216ac62b4885a7af342391fe3a59c394a2147f0d22cf3fa52eed4a82ea265` |
+| libxcb | Alpine main `libxcb-1.17.0-r2.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libxcb-1.17.0-r2.apk` | MIT (libxcb) | `993fc68886a069c074e87ac3b8182b97af7635d21ccac6105f9ef0dc0fac96d9` |
+| libXau | Alpine main `libxau-1.0.12-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libxau-1.0.12-r0.apk` | MIT (libXau) | `ddb80dec5642b0367352488e0e938a12709b48ba07c9c52be805c02e841140b1` |
+| libXdmcp | Alpine main `libxdmcp-1.1.5-r1.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libxdmcp-1.1.5-r1.apk` | MIT (libXdmcp) | `a47c6bf18785807495076f3295c0efc9c98b1dfdd0bec24590ffd2f4072db9c5` |
+| libbsd | Alpine main `libbsd-0.12.2-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libbsd-0.12.2-r0.apk` | BSD-3-Clause (libbsd) | `8a28201f388942e81159dd804cf5910a73adae4c3c7ad41a6aa60b2569b4f748` |
+| libmd | Alpine main `libmd-1.3.0-r0.apk`, `https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libmd-1.3.0-r0.apk` | BSD-3-Clause AND BSD-2-Clause AND ISC AND Beerware AND Public Domain (libmd) | `a85a24f8be31a5d61426325864a884c5c9c2684a0557e8b4fb1375f06a3dcaf4` |
 
 The ISO includes a GPL-2.0 kernel, GPL-2.0 kernel modules, GPL-2.0
-BusyBox, and GPL/LGPL e2fsprogs tools and libraries. Anyone who distributes
-ISO images must accompany them with the corresponding source and license
-notices. Kernel and module sources are available from Alpine Linux
-(`main/linux-virt` in Alpine aports for v3.25 and upstream kernel.org; both
-`initramfs-virt` and `linux-virt` come from the same pinned kernel build);
-BusyBox source is at `https://busybox.net` and Alpine aports `main/busybox`;
-e2fsprogs, util-linux libblkid/libuuid, libeconf, and musl sources are in
-Alpine aports (`main/e2fsprogs`, `main/util-linux`, `main/libeconf`,
-`main/musl`) and their upstream projects. Limine source is in its GitHub
-repository, and its `LICENSE` file is inside the pinned archive.
+BusyBox, GPL/LGPL e2fsprogs tools and libraries, xz/liblzma, a Wine runtime
+(LGPL-2.0-or-later), a GCC runtime library (GPL/LGPL), and X11/libbsd/libmd
+libraries (MIT/BSD). Anyone who distributes ISO images must accompany them
+with the corresponding source and license notices. Kernel and module sources
+are available from Alpine Linux (`main/linux-virt` in Alpine aports for v3.25
+and upstream kernel.org; both `initramfs-virt` and `linux-virt` come from the
+same pinned kernel build); BusyBox source is at `https://busybox.net` and
+Alpine aports `main/busybox`; e2fsprogs, util-linux libblkid/libuuid,
+libeconf, musl, xz, Wine, libgcc, libX11, libXext, libxcb, libXau, libXdmcp,
+libbsd, and libmd sources are in Alpine aports (`main/e2fsprogs`,
+`main/util-linux`, `main/libeconf`, `main/musl`, `main/xz`,
+`community/wine`, `main/gcc`, `main/libx11`, `main/libxext`, `main/libxcb`,
+`main/libxau`, `main/libxdmcp`, `main/libbsd`, `main/libmd`) and their
+upstream projects. Limine source is in its GitHub repository, and its
+`LICENSE` file is inside the pinned archive.
 
 ## Rust dependencies
 
 Direct dependencies are pinned in `Cargo.lock`. `deny.toml` enforces the
 license allow list, bans, advisories, and registry policy; `cargo deny check`
 passed on 2026-12-18 with cargo-deny 0.22.3 (advisories, bans, licenses, and
-sources all ok).
+sources all ok), before `ruzstd` and `twox-hash` (both MIT) were added.
+Rerun `cargo deny check` for the current lockfile.
 
 | Crate | Version | License |
 |---|---|---|
@@ -59,6 +76,8 @@ sources all ok).
 | png | 0.17.x | MIT OR Apache-2.0 |
 | libc | 0.2.x | MIT OR Apache-2.0 |
 | flate2 | 1.x | MIT OR Apache-2.0 |
+| ruzstd (zstd decoder for `.deb`/`.rpm` payloads) | 0.9.x | MIT |
+| twox-hash (transitive for ruzstd) | 2.1.x | MIT |
 | sha2 | 0.10.x | MIT OR Apache-2.0 |
 | tar | 0.4.x | MIT OR Apache-2.0 |
 

@@ -125,7 +125,106 @@ pub const E2FS_ASSETS: [Asset; 7] = [
     MUSL_APK,
 ];
 
-pub const ALL_ASSETS: [Asset; 12] = [
+/// Wine 11.21 (Alpine community, musl/x86-64). The initramfs keeps the
+/// 64-bit Windows builtins, the Unix loader modules, and Wine's data files;
+/// the 32-bit Windows builtins are dropped, so this runtime runs x86-64
+/// Windows console apps only.
+pub const WINE_APK: Asset = Asset {
+    filename: "wine-11.21-r0.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/community/x86_64/wine-11.21-r0.apk",
+    sha256: "d852caaff02feefb52277c42e45add6181665b2f6b78ca269709c265ecd9baaa",
+    license: "LGPL-2.0-or-later (Wine)",
+};
+
+/// Shared libraries needed by the bundled Wine loader and its X11 driver.
+pub const LIBGCC_APK: Asset = Asset {
+    filename: "libgcc-15.2.0-r9.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libgcc-15.2.0-r9.apk",
+    sha256: "fa47fc50c5b1e8d99a4419203b64042d8c022e2d51d53c3770e3931a0ee68c16",
+    license: "GPL-2.0-or-later AND LGPL-2.1-or-later (GCC runtime library)",
+};
+
+pub const LIBX11_APK: Asset = Asset {
+    filename: "libx11-1.8.14-r0.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libx11-1.8.14-r0.apk",
+    sha256: "72b12f1a2b00d1741ee61de41abbb4e48bb890d72a3e41448c78eb530d84adb6",
+    license: "X11 (libX11)",
+};
+
+pub const LIBXEXT_APK: Asset = Asset {
+    filename: "libxext-1.3.7-r0.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libxext-1.3.7-r0.apk",
+    sha256: "291216ac62b4885a7af342391fe3a59c394a2147f0d22cf3fa52eed4a82ea265",
+    license: "MIT (libXext)",
+};
+
+pub const LIBXCB_APK: Asset = Asset {
+    filename: "libxcb-1.17.0-r2.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libxcb-1.17.0-r2.apk",
+    sha256: "993fc68886a069c074e87ac3b8182b97af7635d21ccac6105f9ef0dc0fac96d9",
+    license: "MIT (libxcb)",
+};
+
+pub const LIBXAU_APK: Asset = Asset {
+    filename: "libxau-1.0.12-r0.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libxau-1.0.12-r0.apk",
+    sha256: "ddb80dec5642b0367352488e0e938a12709b48ba07c9c52be805c02e841140b1",
+    license: "MIT (libXau)",
+};
+
+pub const LIBXDMCP_APK: Asset = Asset {
+    filename: "libxdmcp-1.1.5-r1.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libxdmcp-1.1.5-r1.apk",
+    sha256: "a47c6bf18785807495076f3295c0efc9c98b1dfdd0bec24590ffd2f4072db9c5",
+    license: "MIT (libXdmcp)",
+};
+
+pub const LIBBSD_APK: Asset = Asset {
+    filename: "libbsd-0.12.2-r0.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libbsd-0.12.2-r0.apk",
+    sha256: "8a28201f388942e81159dd804cf5910a73adae4c3c7ad41a6aa60b2569b4f748",
+    license: "BSD-3-Clause (libbsd)",
+};
+
+pub const LIBMD_APK: Asset = Asset {
+    filename: "libmd-1.3.0-r0.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/libmd-1.3.0-r0.apk",
+    sha256: "a85a24f8be31a5d61426325864a884c5c9c2684a0557e8b4fb1375f06a3dcaf4",
+    license: "BSD-3-Clause AND BSD-2-Clause AND ISC AND Beerware AND Public Domain (libmd)",
+};
+
+/// Alpine `xz` tool and `liblzma` needed to unpack xz-compressed `.deb` and
+/// `.rpm` payloads at run time (`xz` first, then its library package).
+pub const XZ_APK: Asset = Asset {
+    filename: "xz-5.8.5-r0.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/xz-5.8.5-r0.apk",
+    sha256: "700aabbf527fd9e0b80fb261c693fdd6eb58c832ec8fe3de3e48fd056544026b",
+    license: "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later (xz)",
+};
+
+pub const XZ_LIBS_APK: Asset = Asset {
+    filename: "xz-libs-5.8.5-r0.apk",
+    url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/xz-libs-5.8.5-r0.apk",
+    sha256: "b83186e63e847012ac95f2edd34e61ccf8a6e117079902d576df775846884d5b",
+    license: "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later (liblzma)",
+};
+
+pub const XZ_ASSETS: [Asset; 2] = [XZ_APK, XZ_LIBS_APK];
+
+/// Wine runtime assets in initramfs extraction order (Wine first, then libs).
+pub const WINE_ASSETS: [Asset; 9] = [
+    WINE_APK,
+    LIBGCC_APK,
+    LIBX11_APK,
+    LIBXEXT_APK,
+    LIBXCB_APK,
+    LIBXAU_APK,
+    LIBXDMCP_APK,
+    LIBBSD_APK,
+    LIBMD_APK,
+];
+
+pub const ALL_ASSETS: [Asset; 23] = [
     KERNEL,
     BASE_INITRAMFS,
     BUSYBOX_APK,
@@ -138,6 +237,17 @@ pub const ALL_ASSETS: [Asset; 12] = [
     LIBCOM_ERR_APK,
     LIBECONF_APK,
     MUSL_APK,
+    XZ_APK,
+    XZ_LIBS_APK,
+    WINE_APK,
+    LIBGCC_APK,
+    LIBX11_APK,
+    LIBXEXT_APK,
+    LIBXCB_APK,
+    LIBXAU_APK,
+    LIBXDMCP_APK,
+    LIBBSD_APK,
+    LIBMD_APK,
 ];
 
 /// Lowercase hex SHA-256 of a byte slice.

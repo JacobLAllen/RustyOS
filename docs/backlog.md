@@ -43,6 +43,27 @@ are later roadmap work, not requirements to boot or test the current VM.
   allowing `/dev/null`, home/tmp writes, and read-only backups; boot
   self-tests include `RUSTYOS_APP_SANDBOX_SELFTEST` and smoke checks the
   lock/app-sandbox markers and outcomes.
+- **App Installer and compatibility engine (2026-12-20):** ninth built-in app
+  (Available / Installed / Runtimes), `/bin/rustyos-run` CLI (`list`, `scan`,
+  `info`, `install`, `run`, `remove`, `runtimes`), `/init --app-sandbox
+  compat`, and three seeded samples under `Downloads/`:
+  `Hello-RustyOS-1.0-linux.tar.gz`, `Hello-RustyOS-XZ-1.0-linux.deb`, and
+  `Hello-Windows.exe`. Installs static x86-64 Linux ELF and shell apps,
+  `.deb` (gzip/xz/zstd/uncompressed), `.rpm` (gzip/xz/zstd/uncompressed),
+  Alpine `.apk`, `.tar`, and `.tar.gz` into
+  `/home/rusty/Applications/<id>/` with a `rustyos-app.conf` manifest; dynamic
+  ELF without a present linker and AppImage are rejected cleanly. Validates
+  and stages Windows `.exe`/`.msi` (PE/OLE; Wine), macOS `.dmg` (UDIF `koly`;
+  Darling adapter), and Android `.apk` (ZIP + binary manifest;
+  Waydroid/ADB); a bundled 64-bit Wine 11.21 runtime runs x86-64 console
+  `.exe` apps (prefix in `/tmp/rustyos-wine/<id>`, 120-second timeout), while
+  MSI and the macOS/Android adapters need a runtime. Safety bounds: 96 MiB
+  package, 128 MiB extraction and zstd decompression, 4,096 files,
+  path-traversal/symlink-escape rejection, no maintainer scripts. QEMU smoke
+  installs, runs, and removes the Linux tar.gz (`Hello from RustyOS!`), the xz
+  `.deb` (`Hello from RustyOS XZ!`), and `Hello-Windows.exe` via Wine
+  (`Hello from Windows on Wine!`) through the UI, and tests the CLI in
+  Terminal.
 - Interactive software-rendered shell: menu bar, Dock with hover labels,
   desktop icons, Launcher search, Control Center, About dialog, confirm
   dialogs.
@@ -51,7 +72,7 @@ are later roadmap work, not requirements to boot or test the current VM.
 - Built-in apps: Files, Terminal (real BusyBox `sh`), Notes, Calculator,
   six-page System Settings (Appearance, Desktop, Display, Accessibility,
   Date & Time, System), Wallpaper Gallery (four original procedural
-  wallpapers), Calendar, and Activity Monitor. Files adds New File, Rename,
+  wallpapers), Calendar, Activity Monitor, and App Installer. Files adds New File, Rename,
   row selection, and Move to Trash; Notes adds Ctrl+A/C/X/V clipboard edits;
   Terminal adds Up/Down history; Control Center adds **Take Screenshot**
   (clean desktop PNG in `Pictures/`).
@@ -205,11 +226,20 @@ are later roadmap work, not requirements to boot or test the current VM.
   namespaces and per-app seccomp profiles, replace the frame file with a
   shared-memory buffer protocol with damage regions, and add multi-user
   authentication and service supervision (B-008 remaining gaps; ADR 0012).
-- Linux app compatibility corpus and `rustyos-run` launcher.
-- Wine integration: fetch pinned Wine source at build time (LGPL-2.1, never
-  vendored), RWR wrapper service, prefix management and sandbox, DXVK and
-  VKD3D-Proton optional components, desktop integration, paint/decoration
-  identity, Windows compatibility corpus and matrix.
+- Linux app compatibility corpus expansion: glibc/musl dynamic-linker
+  userland or runtime bundles, dependency resolution for `.deb`/`.rpm`/Alpine
+  packages, AppImage/SquashFS support, desktop-entry launch integration, and
+  per-app process isolation for installed apps (the initial `rustyos-run`
+  engine, App Installer, and native static/shell app launch now exist).
+- Fuller bundled runtimes for the App Installer adapters: a basic 64-bit Wine
+  runtime is now bundled in the initramfs (Wine 11.21 from pinned Alpine
+  v3.25 APKs, never vendored; x86-64 console `.exe` apps with a `/tmp` prefix
+  and 120-second timeout). Still open: FreeType fonts and an X11/desktop
+  display path, 32-bit Windows support, MSI verification, RWR wrapper service
+  and prefix management, DXVK/VKD3D-Proton optional components, paint and
+  decoration identity, a Windows compatibility corpus and matrix, a Darling
+  adapter, and Waydroid/ADB support. macOS and Android only have plug-in
+  discovery and launch adapters today.
 
 ## Verification and performance
 

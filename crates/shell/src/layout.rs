@@ -119,7 +119,7 @@ pub struct DockLayout {
 }
 
 impl DockLayout {
-    /// Returns 0..=7 for apps and 8 for Trash.
+    /// Returns 0..=8 for apps and 9 for Trash.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         for (index, rect) in self.app_rects.iter().enumerate() {
             if rect.contains(x, y) {
@@ -609,6 +609,80 @@ pub fn monitor_layout(inner: RectF) -> MonitorLayout {
     }
 }
 
+// ---------- App Installer ----------
+
+pub struct InstallerLayout {
+    pub tabs: [RectF; 3],
+    pub refresh: RectF,
+    pub list: RectF,
+    pub details: RectF,
+    pub primary: RectF,
+    pub secondary: RectF,
+    pub status: RectF,
+    pub row_height: f32,
+}
+
+impl InstallerLayout {
+    pub fn visible_rows(&self) -> usize {
+        (((self.list.h - 8.0) / self.row_height).floor() as usize).max(1)
+    }
+
+    pub fn row_rect(&self, visible_row: usize) -> RectF {
+        RectF::new(
+            self.list.x + 6.0,
+            self.list.y + 4.0 + visible_row as f32 * self.row_height,
+            (self.list.w - 12.0).max(10.0),
+            self.row_height - 4.0,
+        )
+    }
+}
+
+pub fn installer_layout(inner: RectF) -> InstallerLayout {
+    let pad = 20.0;
+    let tab_w = 110.0;
+    let tabs = std::array::from_fn(|index| {
+        RectF::new(
+            inner.x + pad + index as f32 * tab_w,
+            inner.y + 16.0,
+            tab_w,
+            34.0,
+        )
+    });
+    let refresh = RectF::new(inner.right() - pad - 88.0, inner.y + 17.0, 88.0, 32.0);
+    let top = inner.y + 66.0;
+    let status = RectF::new(
+        inner.x + pad,
+        inner.bottom() - 52.0,
+        (inner.w - 2.0 * pad).max(50.0),
+        36.0,
+    );
+    let main_w = (inner.w - 2.0 * pad).max(100.0);
+    let main_h = (status.y - 12.0 - top).max(100.0);
+    let left_w = (main_w * 0.38)
+        .clamp(230.0, 320.0)
+        .min((main_w - 180.0).max(80.0));
+    let list = RectF::new(inner.x + pad, top, left_w, main_h);
+    let details_x = list.right() + 16.0;
+    let details = RectF::new(
+        details_x,
+        top,
+        (inner.right() - pad - details_x).max(120.0),
+        main_h,
+    );
+    let primary = RectF::new(details.x + 16.0, details.bottom() - 46.0, 112.0, 34.0);
+    let secondary = RectF::new(primary.right() + 10.0, details.bottom() - 46.0, 118.0, 34.0);
+    InstallerLayout {
+        tabs,
+        refresh,
+        list,
+        details,
+        primary,
+        secondary,
+        status,
+        row_height: 50.0,
+    }
+}
+
 // ---------- Gallery ----------
 
 pub fn gallery_layout(inner: RectF) -> [RectF; 4] {
@@ -797,7 +871,8 @@ pub fn launcher_layout(width: u32, height: u32) -> LauncherLayout {
     let top = search.bottom() + 16.0;
     let gap = 12.0;
     let tile_w = ((panel.w - 36.0 - gap * 3.0) / 4.0).max(72.0);
-    let tile_h = ((panel.bottom() - 16.0 - top - gap) / 2.0).max(70.0);
+    let rows = APP_COUNT.div_ceil(4) as f32;
+    let tile_h = ((panel.bottom() - 16.0 - top - gap * (rows - 1.0)) / rows).max(64.0);
     let zero = RectF::new(0.0, 0.0, 0.0, 0.0);
     let mut tiles = [zero; APP_COUNT];
     for (i, rect) in tiles.iter_mut().enumerate() {
@@ -854,5 +929,44 @@ mod tests {
         assert!(layout.cards[3].right() <= inner.right());
         assert!(layout.list.bottom() <= inner.bottom());
         assert!(layout.row_capacity() >= 4);
+    }
+
+    #[test]
+    fn installer_layout_fits_minimum_and_launcher_rows_fit_panel() {
+        for inner in [
+            RectF::new(100.0, 100.0, 680.0, 398.0),
+            RectF::new(100.0, 100.0, 860.0, 558.0),
+        ] {
+            let layout = installer_layout(inner);
+            assert!(layout.tabs[0].x >= inner.x);
+            assert!(layout.tabs[2].right() < layout.refresh.x);
+            assert!(layout.refresh.right() <= inner.right());
+            assert!(layout.list.right() < layout.details.x);
+            assert!(layout.details.right() <= inner.right());
+            assert!(layout.primary.right() < layout.secondary.x);
+            assert!(layout.secondary.right() <= layout.details.right());
+            assert!(layout.primary.bottom() <= layout.details.bottom());
+            assert!(layout.status.bottom() <= inner.bottom());
+            assert!(layout.visible_rows() >= 3);
+            let last_row = layout.row_rect(layout.visible_rows() - 1);
+            assert!(last_row.bottom() <= layout.list.bottom());
+        }
+        let launcher = launcher_layout(1280, 800);
+        for tile in launcher.tiles {
+            assert!(tile.bottom() <= launcher.panel.bottom(), "{tile:?}");
+            assert!(tile.right() <= launcher.panel.right(), "{tile:?}");
+        }
+        let dock = dock_layout(1280, 800);
+        assert_eq!(
+            dock.hit(
+                dock.app_rects[DOCK_APP_COUNT - 1].center_x(),
+                dock.app_rects[DOCK_APP_COUNT - 1].center_y()
+            ),
+            Some(DOCK_APP_COUNT - 1)
+        );
+        assert_eq!(
+            dock.hit(dock.trash_rect.center_x(), dock.trash_rect.center_y()),
+            Some(DOCK_APP_COUNT)
+        );
     }
 }

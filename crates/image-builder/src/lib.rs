@@ -58,6 +58,8 @@ pub struct BuildResult {
     pub limine_sha256: String,
     pub linux_virt_sha256: String,
     pub e2fsprogs_sha256: String,
+    pub xz_sha256: String,
+    pub wine_sha256: String,
 }
 
 /// Extract a file from a gzip-compressed tar archive by path suffix.
@@ -162,6 +164,16 @@ pub fn build_iso(options: &BuildOptions) -> Result<BuildResult, String> {
         let path = assets::ensure_asset(&options.cache_dir, asset, options.no_download)?;
         e2fs_apks.push(read_required(&path, asset.filename)?);
     }
+    let mut xz_apks: Vec<Vec<u8>> = Vec::new();
+    for asset in &assets::XZ_ASSETS {
+        let path = assets::ensure_asset(&options.cache_dir, asset, options.no_download)?;
+        xz_apks.push(read_required(&path, asset.filename)?);
+    }
+    let mut wine_apks: Vec<Vec<u8>> = Vec::new();
+    for asset in &assets::WINE_ASSETS {
+        let path = assets::ensure_asset(&options.cache_dir, asset, options.no_download)?;
+        wine_apks.push(read_required(&path, asset.filename)?);
+    }
 
     let kernel = read_required(&kernel_path, "pinned kernel")?;
     let base_initramfs = read_required(&base_path, "Alpine base initramfs")?;
@@ -175,6 +187,8 @@ pub fn build_iso(options: &BuildOptions) -> Result<BuildResult, String> {
     let limine_sha256 = assets::sha256_hex(&limine_archive);
     let linux_virt_sha256 = assets::sha256_hex(&linux_virt_apk);
     let e2fsprogs_sha256 = assets::sha256_hex(&e2fs_apks[0]);
+    let xz_sha256 = assets::sha256_hex(&xz_apks[0]);
+    let wine_sha256 = assets::sha256_hex(&wine_apks[0]);
 
     // Limine's prebuilt El Torito EFI image runs BOOTX64.EFI from the El Torito
     // logical partition. The BIOS image reads its remaining sectors through
@@ -187,12 +201,16 @@ pub fn build_iso(options: &BuildOptions) -> Result<BuildResult, String> {
     let boot_total_sectors = (boot_bytes.len() / 512) as u32;
     let limine_config = limine_config_for(options.cmdline.as_deref())?;
     let e2fs_refs: Vec<&[u8]> = e2fs_apks.iter().map(Vec::as_slice).collect();
-    let initramfs_bytes = initramfs::build_initramfs_with_e2fs(
+    let xz_refs: Vec<&[u8]> = xz_apks.iter().map(Vec::as_slice).collect();
+    let wine_refs: Vec<&[u8]> = wine_apks.iter().map(Vec::as_slice).collect();
+    let initramfs_bytes = initramfs::build_initramfs_with_packages(
         &init_bin,
         &base_initramfs,
         &busybox_apk,
         &linux_virt_apk,
         &e2fs_refs,
+        &xz_refs,
+        &wine_refs,
     )?;
     let initramfs_sha256 = assets::sha256_hex(&initramfs_bytes);
 
@@ -304,11 +322,13 @@ pub fn build_iso(options: &BuildOptions) -> Result<BuildResult, String> {
         limine_sha256,
         linux_virt_sha256,
         e2fsprogs_sha256,
+        xz_sha256,
+        wine_sha256,
     };
 
     let summary_path = options.out.with_extension("json");
     let summary = format!(
-        "{{\n  \"name\": \"RustyOS 0.2 desktop preview image\",\n  \"iso\": \"{}\",\n  \"iso_bytes\": {},\n  \"iso_sha256\": \"{}\",\n  \"initramfs_bytes\": {},\n  \"initramfs_sha256\": \"{}\",\n  \"boot_image_bytes\": {},\n  \"boot_image_sectors\": {},\n  \"kernel_release\": \"{}\",\n  \"kernel_sha256\": \"{}\",\n  \"busybox_sha256\": \"{}\",\n  \"limine_sha256\": \"{}\",\n  \"linux_virt_sha256\": \"{}\",\n  \"e2fsprogs_sha256\": \"{}\"\n}}\n",
+        "{{\n  \"name\": \"RustyOS 0.2 desktop preview image\",\n  \"iso\": \"{}\",\n  \"iso_bytes\": {},\n  \"iso_sha256\": \"{}\",\n  \"initramfs_bytes\": {},\n  \"initramfs_sha256\": \"{}\",\n  \"boot_image_bytes\": {},\n  \"boot_image_sectors\": {},\n  \"kernel_release\": \"{}\",\n  \"kernel_sha256\": \"{}\",\n  \"busybox_sha256\": \"{}\",\n  \"limine_sha256\": \"{}\",\n  \"linux_virt_sha256\": \"{}\",\n  \"e2fsprogs_sha256\": \"{}\",\n  \"xz_sha256\": \"{}\",\n  \"wine_sha256\": \"{}\"\n}}\n",
         options.out.to_string_lossy().replace('\\', "/"),
         result.iso_bytes,
         result.iso_sha256,
@@ -321,7 +341,9 @@ pub fn build_iso(options: &BuildOptions) -> Result<BuildResult, String> {
         result.busybox_sha256,
         result.limine_sha256,
         result.linux_virt_sha256,
-        result.e2fsprogs_sha256
+        result.e2fsprogs_sha256,
+        result.xz_sha256,
+        result.wine_sha256
     );
     fs::write(&summary_path, summary)
         .map_err(|e| format!("cannot write {}: {e}", summary_path.display()))?;

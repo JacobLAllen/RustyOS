@@ -525,10 +525,10 @@ fn landlock_broker_rules(abi: u32) -> Vec<(&'static str, u64)> {
     ]
 }
 
-/// Stricter Landlock rules for the Terminal app profile: executable files
-/// under `/` may run, `/init` is readable and executable for the
-/// `rustyos-restore`/`rustyos-install` aliases, and only the listed
-/// directories are readable. Raw `/dev` nodes other than `/dev/null` are not
+/// Stricter Landlock rules for the Terminal and Compat app profiles:
+/// executable files under `/` may run, `/init` is readable and executable
+/// for the `rustyos-restore`/`rustyos-install`/`rustyos-run` aliases, and only
+/// the listed directories are readable. Raw `/dev` nodes other than `/dev/null` are not
 /// accessible. Local and off-disk reset backups are readable so
 /// `rustyos-restore` continues to work inside Terminal.
 #[cfg(any(target_os = "linux", test))]
@@ -685,6 +685,10 @@ fn landlock_readonly_app_rules(_abi: u32) -> Vec<(&'static str, u64)> {
 #[cfg(any(target_os = "linux", test))]
 pub fn landlock_app_rules(profile: &str, abi: u32) -> Option<Vec<(&'static str, u64)>> {
     match profile {
+        // Installed apps launched by App Installer or `rustyos-run` use the
+        // same strict profile as Terminal (home execute/write, /tmp, no raw
+        // device nodes).
+        "compat" => Some(landlock_terminal_rules(abi)),
         "terminal" => Some(landlock_terminal_rules(abi)),
         "files" => Some(landlock_files_rules(abi)),
         "notes" => Some(landlock_notes_rules(abi)),
@@ -1147,6 +1151,11 @@ mod tests {
                 .all(|(p, access)| *p == "/dev/null"
                     || (access & LANDLOCK_ACCESS_FS_WRITE_FILE) == 0));
         }
+        // Compat (installed app launches) shares the Terminal rules.
+        assert_eq!(rule("compat", "/"), Some(LANDLOCK_ACCESS_FS_EXECUTE));
+        assert!(rule("compat", "/home/rusty").unwrap() & LANDLOCK_ACCESS_FS_WRITE_FILE != 0);
+        assert!(rule("compat", "/tmp").unwrap() & LANDLOCK_ACCESS_FS_WRITE_FILE != 0);
+        assert!(rule("compat", "/dev").is_none());
         assert!(landlock_app_rules("unknown", 6).is_none());
     }
 

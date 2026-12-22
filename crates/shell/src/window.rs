@@ -1,19 +1,21 @@
 //! Window layer rendering: glass chrome, controls, app content, and shadow.
 
-use design_tokens::tokens::radii;
 use design_tokens::{Appearance, Color, Material, Shadow, Theme};
-use glass_render::icons::{draw_app_icon, draw_glyph, Glyph};
+use glass_render::icons::{draw_glyph, Glyph};
 use glass_render::{Canvas, FontWeight, Fonts, RectF};
 
 use crate::app_render::render_app;
 use crate::apps::AppKind;
 use crate::apps::AppState;
 use crate::layout::{
-    resize_grip_rect, window_content_rect, window_control_centers, WindowControl,
-    WINDOW_SHADOW_MARGIN, WINDOW_TOOLBAR_H,
+    window_content_rect, window_control_centers, WindowControl, WINDOW_SHADOW_MARGIN,
+    WINDOW_TOOLBAR_H,
 };
 use crate::settings::SessionSettings;
 use crate::ui::truncate_to_width;
+
+/// macOS-style rounded window corners.
+const WINDOW_RADIUS: f32 = 12.0;
 
 pub struct WindowView<'a> {
     pub id: u64,
@@ -142,7 +144,7 @@ pub fn render_window_layer(
 fn draw_window_base(canvas: &mut Canvas, rect: RectF, view: &WindowView<'_>, theme: &Theme) {
     let p = &theme.palette;
     let opaque = theme.uses_opaque_surfaces();
-    let radius = radii::REGULAR as f32;
+    let radius = WINDOW_RADIUS;
     let surface = theme.surface(Material::GlassRegular);
 
     // Drop shadow (lighter when unfocused). Sigma and opacity are clamped so
@@ -212,7 +214,7 @@ fn draw_window_overlay(
 ) {
     let p = &theme.palette;
     let opaque = theme.uses_opaque_surfaces();
-    let radius = radii::REGULAR as f32;
+    let radius = WINDOW_RADIUS;
     let surface = theme.surface(Material::GlassRegular);
     let toolbar_h = WINDOW_TOOLBAR_H;
 
@@ -244,53 +246,54 @@ fn draw_window_overlay(
         p.separator,
     );
 
-    // Traffic-light window controls.
+    // Traffic-light window controls. Active windows show red, yellow, and
+    // green; inactive windows show neutral gray dots, like macOS.
+    let inactive = p.separator.mix(p.text_tertiary, 0.35).with_alpha(215);
     let controls = window_control_centers(rect);
     for (control, cx, cy) in controls {
-        let (base, radius_dot) = match control {
-            WindowControl::Close => (p.control_close, 6.5),
-            WindowControl::Minimize => (p.control_minimize, 6.5),
-            WindowControl::Zoom => (p.control_zoom, 6.5),
+        let (base, radius_dot) = if view.focused {
+            match control {
+                WindowControl::Close => (p.control_close, 6.2),
+                WindowControl::Minimize => (p.control_minimize, 6.2),
+                WindowControl::Zoom => (p.control_zoom, 6.2),
+            }
+        } else {
+            (inactive, 6.2)
         };
         canvas.fill_circle_gradient(cx, cy, radius_dot, base.lighten(0.12), base.darken(0.08));
         canvas.stroke_circle(cx, cy, radius_dot, 1.0, Color::BLACK.with_alpha(36));
-        let ink = p.icon_glyph_dark.with_alpha(205);
-        match control {
-            WindowControl::Close => draw_glyph(canvas, Glyph::Close, cx, cy, 7.0, ink),
-            WindowControl::Minimize => draw_glyph(canvas, Glyph::Minus, cx, cy, 8.0, ink),
-            WindowControl::Zoom => {
-                canvas.draw_line(cx - 3.0, cy + 1.5, cx + 1.5, cy - 3.0, 1.25, ink);
-                canvas.draw_line(cx - 1.5, cy + 3.0, cx + 3.0, cy - 1.5, 1.25, ink);
+        if view.focused {
+            let ink = p.icon_glyph_dark.with_alpha(205);
+            match control {
+                WindowControl::Close => draw_glyph(canvas, Glyph::Close, cx, cy, 7.0, ink),
+                WindowControl::Minimize => draw_glyph(canvas, Glyph::Minus, cx, cy, 8.0, ink),
+                WindowControl::Zoom => {
+                    canvas.draw_line(cx - 3.0, cy + 1.5, cx + 1.5, cy - 3.0, 1.25, ink);
+                    canvas.draw_line(cx - 1.5, cy + 3.0, cx + 3.0, cy - 1.5, 1.25, ink);
+                }
             }
         }
     }
 
-    // App icon and title.
-    draw_app_icon(
-        canvas,
-        rect.x + 88.0,
-        rect.y + 26.0,
-        21.0,
-        view.app.icon(),
-        theme,
-    );
-    let title_max = (rect.w - 178.0).max(40.0);
-    let title = truncate_to_width(fonts, FontWeight::SemiBold, view.title, 12.5, title_max);
+    // Centered window title, like a macOS document window.
+    let title_max = (rect.w - 168.0).max(40.0);
+    let title = truncate_to_width(fonts, FontWeight::SemiBold, view.title, 13.0, title_max);
     fonts.draw_center_middle(
         canvas,
         FontWeight::SemiBold,
         &title,
-        rect.center_x() + 15.0,
-        rect.y + 26.0,
-        12.5,
+        rect.center_x(),
+        rect.y + 26.5,
+        13.0,
         if view.focused {
-            p.text_primary
+            p.text_primary.with_alpha(238)
         } else {
             p.text_secondary
         },
     );
 
-    // Border and focus ring.
+    // Specular border. Focus is shown by colored controls and the shadow,
+    // not by an accent ring around the whole window.
     canvas.stroke_round_rect_specular(
         rect.inset(0.5),
         (radius - 0.5).max(0.0),
@@ -298,29 +301,4 @@ fn draw_window_overlay(
         surface.border,
         surface.highlight,
     );
-    if view.focused {
-        canvas.stroke_round_rect(
-            rect.inset(-0.5),
-            radius + 0.5,
-            1.5,
-            p.accent_border.with_alpha(150),
-        );
-    }
-
-    // Resize grip in the bottom-right corner.
-    let grip = resize_grip_rect(rect);
-    let gx = grip.right() - 4.0;
-    let gy = grip.bottom() - 4.0;
-    let grip_color = p.text_tertiary.with_alpha(120);
-    for step in 0..3 {
-        let offset = step as f32 * 4.0;
-        canvas.draw_line(
-            gx - 9.0 - offset,
-            gy,
-            gx,
-            gy - 9.0 - offset,
-            1.2,
-            grip_color,
-        );
-    }
 }

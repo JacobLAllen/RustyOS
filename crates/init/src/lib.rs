@@ -145,7 +145,8 @@ Welcome to RustyOS 0.2 - Interactive Desktop Preview
 
 This desktop is drawn by Rust with a CPU software renderer.
 It presents through DRM/KMS (dumb buffer) with a /dev/fb0 fallback.
-It is not Wayland, and there is no GTK, Qt, or Wine.
+It is not Wayland, and there is no GTK or Qt. A bundled 64-bit Wine
+runtime can start Windows console programs.
 
 Try:
 - Dock: Files, Terminal, Notes, Calculator, Settings, Gallery
@@ -1236,6 +1237,17 @@ mod platform {
         }
     }
 
+    fn write_bytes_if_missing(path: &Path, bytes: &[u8]) {
+        if !path.exists() {
+            if let Err(error) = fs::write(path, bytes) {
+                log(&format!(
+                    "WARN: could not write {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
     fn seed_home() {
         let home = Path::new(HOME);
         for dir in [
@@ -1243,12 +1255,27 @@ mod platform {
             "Projects",
             "Music",
             "Pictures",
+            "Downloads",
             ".config/rustyos",
             ".local/share/Trash/files",
         ] {
             let _ = fs::create_dir_all(home.join(dir));
         }
         write_if_missing(&home.join("README.txt"), WELCOME_TEXT);
+        if let Ok(sample) = rustyos_shell::compat::welcome_package() {
+            write_bytes_if_missing(
+                &home.join("Downloads/Hello-RustyOS-1.0-linux.tar.gz"),
+                &sample,
+            );
+        }
+        write_bytes_if_missing(
+            &home.join("Downloads/Hello-RustyOS-XZ-1.0-linux.deb"),
+            rustyos_shell::compat::welcome_xz_package(),
+        );
+        write_bytes_if_missing(
+            &home.join("Downloads/Hello-Windows.exe"),
+            rustyos_shell::compat::welcome_windows_exe(),
+        );
         write_if_missing(
             &home.join("Documents/Welcome.txt"),
             "RustyOS desktop notes\n\nClick a text file in Files to open it here.\nPress Ctrl+S to save.\n",
@@ -2306,6 +2333,7 @@ mod platform {
             };
         }
 
+        desktop.enable_animations();
         match present(&mut desktop, display, &mut frames) {
             Ok(checksum) => log(&format!(
                 "RUSTYOS_DESKTOP_READY width={} height={} uptime_ms={} checksum={:016x}",
@@ -2320,11 +2348,21 @@ mod platform {
             }
         }
 
+        let mut last_frame = Instant::now();
         loop {
             // Recompute every iteration so input cannot leave a stale timeout.
+            // While a window, Dock, or popover is animating, wake on a short
+            // frame timer; an idle desktop still blocks until input or the
+            // next clock minute.
             let seconds_to_next = clock::now().seconds_to_next.max(1);
-            match input.recv_timeout(Duration::from_secs(seconds_to_next)) {
+            let timeout = if desktop.is_animating() {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_secs(seconds_to_next)
+            };
+            match input.recv_timeout(timeout) {
                 Ok(input_event) => {
+                    let was_animating = desktop.is_animating();
                     if let Some(action) = desktop.handle_input(input_event) {
                         return SessionEnd::Action(action);
                     }
@@ -2335,6 +2373,11 @@ mod platform {
                             return SessionEnd::Action(action);
                         }
                     }
+                    if was_animating && desktop.is_animating() {
+                        let dt = last_frame.elapsed().as_secs_f32() * 1000.0;
+                        desktop.tick_animations(dt);
+                    }
+                    last_frame = Instant::now();
                     if desktop.is_dirty() {
                         if let Err(error) = present(&mut desktop, display, &mut frames) {
                             log(&format!("WARN: present failed: {error}"));
@@ -2345,6 +2388,11 @@ mod platform {
                 Err(RecvTimeoutError::Timeout) => {
                     let info = clock::now();
                     desktop.set_clock_time(info.unix_secs);
+                    if desktop.is_animating() {
+                        let dt = last_frame.elapsed().as_secs_f32() * 1000.0;
+                        desktop.tick_animations(dt);
+                    }
+                    last_frame = Instant::now();
                     if desktop.is_dirty() {
                         if let Err(error) = present(&mut desktop, display, &mut frames) {
                             log(&format!("WARN: clock present failed: {error}"));
@@ -2810,6 +2858,182 @@ mod platform {
         }
     }
 
+    /// Guest App Installer command (`rustyos-run` or `rustyos-init compat ...`).
+    /// Installs, lists, launches, and removes apps in `~/Applications`.
+    pub fn run_compat_cli(args: &[String]) -> i32 {
+        let home = Path::new(HOME);
+        let usage = "usage: rustyos-run <list | scan | info <file> | install <file> | run <app> | remove <app> | runtimes>";
+        let Some(command) = args.first().map(String::as_str) else {
+            eprintln!("{usage}");
+            return 2;
+        };
+        match command {
+            "help" | "--help" | "-h" => {
+                println!("rustyos-run — install and launch apps in ~/Applications");
+                println!("{usage}");
+                println!("Formats: static Linux ELF, .deb, .rpm, Alpine .apk, .tar/.tar.gz,");
+                println!("         .exe/.msi (64-bit Wine), staged .dmg (Darling), Android .apk (Waydroid/ADB).");
+                0
+            }
+            "list" => {
+                let apps = rustyos_shell::compat::scan_installed(home);
+                if apps.is_empty() {
+                    println!("No installed apps in ~/Applications.");
+                } else {
+                    for app in apps {
+                        let version = if app.version.is_empty() {
+                            "-"
+                        } else {
+                            app.version.as_str()
+                        };
+                        println!(
+                            "{:<24}  {:<28}  {:<8}  {:<12}  {}",
+                            app.id,
+                            app.name,
+                            version,
+                            app.format.id(),
+                            app.backend.id()
+                        );
+                    }
+                }
+                0
+            }
+            "scan" => {
+                let packages = rustyos_shell::compat::scan_packages(home);
+                if packages.is_empty() {
+                    println!("No packages found in ~/Downloads, ~/Desktop, or ~.");
+                } else {
+                    for probe in packages {
+                        println!("{}", rustyos_shell::compat::describe_probe(&probe));
+                        for note in &probe.notes {
+                            println!("  note: {note}");
+                        }
+                    }
+                }
+                0
+            }
+            "info" | "detect" => {
+                let Some(path) = args.get(1) else {
+                    eprintln!("usage: rustyos-run info <file>");
+                    return 2;
+                };
+                let probe = rustyos_shell::compat::probe_file(Path::new(path));
+                println!("File: {}", probe.path.display());
+                println!("Format: {} ({})", probe.format.label(), probe.format.id());
+                println!("Runtime: {}", probe.backend.label());
+                println!(
+                    "Size: {}",
+                    rustyos_shell::compat::format_size(probe.size_bytes)
+                );
+                println!("Details: {}", probe.summary);
+                for note in &probe.notes {
+                    println!("Note: {note}");
+                }
+                if probe.format == rustyos_shell::compat::PackageFormat::Unknown {
+                    1
+                } else {
+                    0
+                }
+            }
+            "install" => {
+                let Some(path) = args.get(1) else {
+                    eprintln!("usage: rustyos-run install <file>");
+                    return 2;
+                };
+                match rustyos_shell::compat::install_package(home, Path::new(path)) {
+                    Ok(app) => {
+                        println!(
+                            "Installed {} as '{}' in ~/Applications/{}",
+                            app.name, app.id, app.id
+                        );
+                        if let Some(exec) = &app.exec {
+                            println!("Entry: {exec}");
+                        }
+                        for note in &app.notes {
+                            println!("Note: {note}");
+                        }
+                        println!("Run it with: rustyos-run run {}", app.id);
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("rustyos-run: install failed: {error}");
+                        1
+                    }
+                }
+            }
+            "run" => {
+                let Some(query) = args.get(1) else {
+                    eprintln!("usage: rustyos-run run <app>");
+                    return 2;
+                };
+                match rustyos_shell::compat::launch_installed(home, query) {
+                    Ok(outcome) => {
+                        if !outcome.output.is_empty() {
+                            println!("{}", outcome.output);
+                        }
+                        let code = outcome
+                            .exit_code
+                            .map(|code| code.to_string())
+                            .unwrap_or_else(|| "none".to_string());
+                        if outcome.timed_out {
+                            let limit = rustyos_shell::compat::timeout_secs(outcome.backend);
+                            eprintln!(
+                                "rustyos-run: {} is still running; stopped after {limit} s",
+                                outcome.name
+                            );
+                        } else {
+                            println!("{} exited with {code}", outcome.name);
+                        }
+                        if outcome.ok {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("rustyos-run: run failed: {error}");
+                        1
+                    }
+                }
+            }
+            "remove" | "uninstall" => {
+                let Some(query) = args.get(1) else {
+                    eprintln!("usage: rustyos-run remove <app>");
+                    return 2;
+                };
+                match rustyos_shell::compat::remove_installed(home, query) {
+                    Ok(app) => {
+                        println!("Removed {} ({})", app.name, app.id);
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("rustyos-run: remove failed: {error}");
+                        1
+                    }
+                }
+            }
+            "runtimes" => {
+                for status in rustyos_shell::compat::runtime_statuses(home) {
+                    let label = status.backend.label();
+                    if status.available {
+                        match &status.executable {
+                            Some(path) => println!("{label}: Ready ({})", path.display()),
+                            None => println!("{label}: Ready (built-in)"),
+                        }
+                    } else {
+                        println!("{label}: Missing — {}", status.hint);
+                    }
+                }
+                0
+            }
+            other => {
+                eprintln!("rustyos-run: unknown command '{other}'");
+                eprintln!("{usage}");
+                2
+            }
+        }
+    }
+
     fn escape_entry_name(name: &str) -> String {
         let mut out = String::with_capacity(name.len());
         for ch in name.chars() {
@@ -2971,7 +3195,7 @@ mod platform {
         };
         let known = matches!(
             profile,
-            "terminal" | "files" | "notes" | "settings" | "calculator" | "gallery"
+            "terminal" | "files" | "notes" | "settings" | "calculator" | "gallery" | "compat"
         );
         if !known {
             return app_sandbox_fail(
@@ -3050,7 +3274,7 @@ mod platform {
             }
             Err(_) => "error",
         };
-        let expected_write = if matches!(profile, "terminal" | "files") {
+        let expected_write = if matches!(profile, "terminal" | "files" | "compat") {
             "allowed"
         } else {
             "blocked"
@@ -3449,7 +3673,8 @@ mod platform {
 
 #[cfg(unix)]
 pub use platform::{
-    run_app_sandbox, run_install_command, run_pid1, run_restore_command, run_session,
+    run_app_sandbox, run_compat_cli, run_install_command, run_pid1, run_restore_command,
+    run_session,
 };
 
 #[cfg(test)]

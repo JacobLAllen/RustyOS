@@ -13,8 +13,8 @@ use glass_render::RectF;
 use rustyos_shell::apps::AppKind;
 use rustyos_shell::keys::Key;
 use rustyos_shell::layout::{
-    dock_icon_center, dock_layout, gallery_layout, settings_layout, system_menu_layout,
-    window_content_rect, SystemMenuItem,
+    dock_icon_center, dock_layout, gallery_layout, installer_layout, settings_layout,
+    system_menu_layout, window_content_rect, SystemMenuItem,
 };
 use rustyos_shell::Desktop;
 
@@ -79,6 +79,13 @@ fn seed_home(home: &PathBuf) {
     let _ = fs::create_dir_all(home.join("Pictures"));
     let _ = fs::create_dir_all(home.join(".config/rustyos"));
     let _ = fs::create_dir_all(home.join(".local/share/Trash/files"));
+    let _ = fs::create_dir_all(home.join("Downloads"));
+    if let Ok(sample) = rustyos_shell::compat::welcome_package() {
+        let _ = fs::write(
+            home.join("Downloads/Hello-RustyOS-1.0-linux.tar.gz"),
+            sample,
+        );
+    }
     let _ = fs::write(
         home.join("README.txt"),
         "Welcome to RustyOS.\nThis desktop is a software renderer preview.\nClick a text file in Files to open it in Notes.\n",
@@ -125,6 +132,23 @@ fn render_scenario(desktop: &mut Desktop, scenario: &str) {
         }
         "activity" => {
             click_dock(desktop, AppKind::Activity.dock_index());
+        }
+        "installer" => {
+            click_dock(desktop, AppKind::Installer.dock_index());
+        }
+        "installer-installed" => {
+            click_dock(desktop, AppKind::Installer.dock_index());
+            if let Some(rect) = desktop.window_rect_of(AppKind::Installer) {
+                let il = installer_layout(window_content_rect(rect));
+                click_center(desktop, il.primary);
+            }
+        }
+        "installer-runtimes" => {
+            click_dock(desktop, AppKind::Installer.dock_index());
+            if let Some(rect) = desktop.window_rect_of(AppKind::Installer) {
+                let il = installer_layout(window_content_rect(rect));
+                click_center(desktop, il.tabs[2]);
+            }
         }
         "launcher" => {
             let mb = desktop.menu_bar();
@@ -281,6 +305,9 @@ fn main() {
             "gallery",
             "calendar",
             "activity",
+            "installer",
+            "installer-installed",
+            "installer-runtimes",
             "launcher",
             "control",
             "system-menu",

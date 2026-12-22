@@ -58,11 +58,23 @@ verified copies and is never treated as source.
   `vboxvideo`, `vmwgfx`, `hyperv_drm`, `qxl`, and `simpledrm`, which are not
   in the minimal `initramfs-virt`; the builder gunzips the APK dependency
   closure for these roots and adds normalized `modules.dep` entries)
+- Alpine 3.25 `e2fsprogs-1.47.4-r0.apk` plus six library APKs (`e2fsprogs-libs`,
+  `libblkid`, `libuuid`, `libcom_err`, `libeconf`, `musl`) for `mke2fs`,
+  `e2fsck`, the musl loader, and their libraries
+- Alpine 3.25 `xz-5.8.5-r0.apk` and `xz-libs-5.8.5-r0.apk` (source of
+  `/usr/bin/xz` and `liblzma.so.5` for xz-compressed `.deb`/`.rpm` payloads)
+- Alpine 3.25 `wine-11.21-r0.apk` plus eight shared-library APKs (`libgcc`,
+  `libx11`, `libxext`, `libxcb`, `libxau`, `libxdmcp`, `libbsd`, `libmd`) for
+  the bundled 64-bit Wine runtime (`/usr/bin/wine`, `/usr/lib/wine`, and
+  `/usr/share/wine`); 32-bit `i386-windows` builtins and optional Unix modules
+  are skipped
 
 The initramfs also includes the `virtio_blk`, `vfat`, and `nls_*` module
 closure so init can mount the FAT16 data disk, plus BusyBox `su` and `chown`
 applets (the desktop session runs as non-root directly; `su` is a fallback)
-and an empty-password `rusty` account.
+and an empty-password `rusty` account. The builder verifies all 23 pinned
+assets before building; `test.json` records `xz_sha256` and `wine_sha256`
+with the other input digests.
 
 ## Data image layout
 
@@ -94,8 +106,10 @@ fsck repair; there is no installer.
   `/bin/rustyos-restore` -> `../init`, the base DRM/input/persistence module
   dependency closure, the `linux-virt` APK closure (`evdev`, `psmouse`,
   ext4, and display fallback drivers shared with the base DRM core), a
-  filtered `modules.dep`, and minimal `/etc` files (`passwd`, `group`,
-  `shadow`, `hostname`, `rustyos-release`).
+  filtered `modules.dep`, minimal `/etc` files (`passwd`, `group`, `shadow`,
+  `hostname`, `rustyos-release`), e2fsprogs tools and libraries, `/usr/bin/xz`
+  with liblzma, and the bundled 64-bit Wine runtime (`/usr/bin/wine`,
+  `/usr/lib/wine`, `/usr/share/wine`, and shared libraries).
 - `rustyos-data.img` (repository root, optional): blank 64 MiB
   MBR-partitioned FAT16 disk built by `fat.rs`; init mounts `/dev/vda1`
   read/write as `/home`.
