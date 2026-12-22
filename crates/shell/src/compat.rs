@@ -25,6 +25,7 @@ use archive::{
     set_executable,
 };
 pub use archive::{
+    test_android_apk, test_bad_appimage, test_darwin_dmg, test_msi_package, test_sleep_windows_exe,
     welcome_alpine_package, welcome_package, welcome_rpm_package, welcome_windows_exe,
     welcome_xz_package, welcome_zstd_package,
 };
@@ -42,6 +43,10 @@ pub const MANIFEST_NAME: &str = "rustyos-app.conf";
 pub const RUNTIME_ROOT: &str = ".local/share/rustyos/runtimes";
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Shown on package probes and install manifests: RustyOS extracts and runs
+/// package payloads but does not verify distro signatures or checksums.
+pub const UNSIGNED_PACKAGE_NOTE: &str = "Package signatures are not verified.";
 
 /// Launch timeout in seconds for a backend: 12 s for native adapters and
 /// 120 s for Wine (its first launch creates the prefix with wineboot, which
@@ -511,16 +516,19 @@ fn probe_with_summary(path: &Path) -> PackageProbe {
             notes.push(
                 "Extracts app files to ~/Applications. Maintainer scripts are not run.".to_string(),
             );
+            notes.push(UNSIGNED_PACKAGE_NOTE.to_string());
             "Debian package".to_string()
         }
         PackageFormat::LinuxRpm => {
             notes.push(
                 "Extracts cpio payload to ~/Applications. RPM scriptlets are not run.".to_string(),
             );
+            notes.push(UNSIGNED_PACKAGE_NOTE.to_string());
             "RPM package".to_string()
         }
         PackageFormat::LinuxApk => {
             notes.push("Alpine .apk package; extracts files to ~/Applications.".to_string());
+            notes.push(UNSIGNED_PACKAGE_NOTE.to_string());
             "Alpine package".to_string()
         }
         PackageFormat::LinuxTarGz | PackageFormat::LinuxTar => "Linux app archive".to_string(),
@@ -561,10 +569,7 @@ fn probe_with_summary(path: &Path) -> PackageProbe {
             summary
         }
         PackageFormat::WindowsMsi => {
-            notes.push(
-                "Validated and staged; launches with the bundled Wine runtime (msiexec)."
-                    .to_string(),
-            );
+            notes.push("Validated and staged; MSI launch (msiexec) is disabled.".to_string());
             "Windows Installer package".to_string()
         }
         PackageFormat::MacDmg => {
@@ -856,7 +861,10 @@ fn install_deb(bytes: &[u8], files: &Path) -> Result<StagedPayload, String> {
         fallback,
         &control.version,
         &control.package,
-        vec!["Debian maintainer scripts (if any) are not run.".to_string()],
+        vec![
+            "Debian maintainer scripts (if any) are not run.".to_string(),
+            UNSIGNED_PACKAGE_NOTE.to_string(),
+        ],
     ))
 }
 
@@ -892,6 +900,7 @@ fn install_rpm(bytes: &[u8], files: &Path) -> Result<StagedPayload, String> {
         vec![
             "RPM scriptlets are not run.".to_string(),
             "Dependencies are not resolved automatically.".to_string(),
+            UNSIGNED_PACKAGE_NOTE.to_string(),
         ],
     ))
 }
@@ -914,7 +923,10 @@ fn install_alpine(bytes: &[u8], files: &Path) -> Result<StagedPayload, String> {
         &meta.pkgname,
         &meta.pkgver,
         &meta.pkgname,
-        vec!["Alpine dependencies are not resolved automatically.".to_string()],
+        vec![
+            "Alpine dependencies are not resolved automatically.".to_string(),
+            UNSIGNED_PACKAGE_NOTE.to_string(),
+        ],
     ))
 }
 
@@ -968,7 +980,7 @@ fn install_staged_payload(
             {
                 return Err("not a valid MSI compound file".to_string());
             }
-            notes.push("Staged for the bundled Wine runtime (msiexec).".to_string());
+            notes.push("Staged only; MSI launch (msiexec) is disabled.".to_string());
         }
         PackageFormat::MacDmg => {
             let tail = bytes.get(bytes.len().saturating_sub(512)..).unwrap_or(&[]);
@@ -1385,6 +1397,12 @@ pub fn launch_installed(home: &Path, query: &str) -> Result<LaunchOutcome, Strin
             Ok(outcome(exit_code, timed_out, output, ok))
         }
         Backend::Wine => {
+            if app.format == PackageFormat::WindowsMsi {
+                return Err(
+                    "Windows Installer (.msi) packages are staged only; running msiexec is disabled."
+                        .to_string(),
+                );
+            }
             let runtime = find_runtime(home, Backend::Wine).ok_or_else(|| {
                 format!(
                     "Windows runtime (Wine) is not installed. {}",
@@ -1405,11 +1423,7 @@ pub fn launch_installed(home: &Path, query: &str) -> Result<LaunchOutcome, Strin
             let prefix = wine_prefix_dir(&app.id);
             fs::create_dir_all(&prefix).map_err(|error| format!("create Wine prefix: {error}"))?;
             let payload_text = payload.to_string_lossy().to_string();
-            let args = if app.format == PackageFormat::WindowsMsi {
-                vec!["msiexec".to_string(), "/i".to_string(), payload_text]
-            } else {
-                vec![payload_text]
-            };
+            let args = vec![payload_text];
             let mut command = build_launch_command(home, &runtime, &args, &files_dir);
             command
                 .env("WINEPREFIX", &prefix)

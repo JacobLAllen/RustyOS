@@ -90,6 +90,44 @@ function connectTcp(port, timeoutMs = 10000) {
   });
 }
 
+// Minimal QMP client used for the second boot's persistence check.
+async function openQmp(port) {
+  const socket = await connectTcp(port, 15000);
+  let buffer = '';
+  let nextId = 1;
+  const pending = new Map();
+  socket.on('data', (chunk) => {
+    buffer += chunk.toString();
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) {
+        const { resolve, reject } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+        else resolve(msg.return);
+      }
+    }
+  });
+  const cmd = (execute, args = {}) => new Promise((resolve, reject) => {
+    const id = String(nextId++);
+    pending.set(id, { resolve, reject });
+    socket.write(JSON.stringify({ execute, arguments: args, id }) + '\n');
+    setTimeout(() => {
+      if (pending.has(id)) {
+        pending.delete(id);
+        reject(new Error(`QMP timeout: ${execute}`));
+      }
+    }, 15000);
+  });
+  await sleep(250);
+  await cmd('qmp_capabilities');
+  return { cmd, close: () => socket.destroy() };
+}
+
 function crc32(buf) {
   let crc = 0xffffffff;
   for (const byte of buf) {
@@ -327,6 +365,7 @@ const QCODES = {
   ' ': 'spc', '-': 'minus', '.': 'dot', '/': 'slash', '=': 'equal', '+': ['shift', 'equal'],
   '>': ['shift', 'dot'], '<': ['shift', 'comma'],
   '*': ['shift', '8'], '(': ['shift', '9'], ')': ['shift', '0'], ':': ['shift', 'semicolon'],
+  '_': ['shift', 'minus'],
 };
 
 async function main() {
@@ -555,7 +594,12 @@ async function main() {
   };
   const typeText = async (text) => {
     for (const ch of text) {
-      const codes = QCODES[ch];
+      let codes;
+      if (ch >= 'A' && ch <= 'Z') {
+        codes = ['shift', QCODES[ch.toLowerCase()]];
+      } else {
+        codes = QCODES[ch];
+      }
       if (!codes) fail(`no qcode mapping for character ${JSON.stringify(ch)}`);
       await sendKey(Array.isArray(codes) ? codes : [codes]);
       await sleep(40);
@@ -705,23 +749,69 @@ async function main() {
     await typeText('rustyos-restore list');
     await sendKey(['ret']);
     await waitMarker('RUSTYOS_TERMINAL_EXIT code=0 cmd="rustyos-restore list"', 10000);
-    // rustyos-run CLI: detect the seeded package, install, launch, list, remove.
-    // typeText maps lowercase keys only, so let the shell expand the file name.
-    const sample = '/home/rusty/*/*.tar.gz';
-    for (const [command, timeout] of [
-      [`rustyos-run info ${sample}`, 10000],
-      ['rustyos-run scan', 10000],
-      [`rustyos-run install ${sample}`, 15000],
-      ['rustyos-run run hello-rustyos', 20000],
-      ['rustyos-run list', 10000],
-      ['rustyos-run remove hello-rustyos', 10000],
-      ['/init compat runtimes', 10000],
-    ]) {
+    // rustyos-run CLI: detect, install, launch, list, and remove every seeded
+    // package format, then check negative and staged-runtime paths with the
+    // fixtures in ~/Documents/.rustyos-test.
+    const terminalCommand = async (command, timeout = 10000, expectedCode = 0) => {
       await typeText(command);
       await sendKey(['ret']);
-      await waitMarker(`RUSTYOS_TERMINAL_EXIT code=0 cmd="${command}"`, timeout);
+      await waitMarker(`RUSTYOS_TERMINAL_EXIT code=${expectedCode} cmd="${command}"`, timeout);
+      await sleep(120);
+    };
+    const sample = '/home/rusty/*/*.tar.gz';
+    await terminalCommand(`rustyos-run info ${sample}`);
+    await terminalCommand('rustyos-run scan');
+    await terminalCommand(`rustyos-run install ${sample}`, 15000);
+    await terminalCommand('rustyos-run run hello-rustyos', 20000);
+    await terminalCommand('rustyos-run list');
+    await terminalCommand('rustyos-run remove hello-rustyos');
+    await terminalCommand('/init compat runtimes');
+    // Every other seeded format: install and run through the CLI, and remove
+    // the native formats there. The UI flow below removes hello-windows.
+    const cliPackages = [
+      ['Hello-RustyOS-XZ-1.0-linux.deb', 'hello-rustyos-xz'],
+      ['Hello-RustyOS-ZSTD-1.0-linux.deb', 'hello-rustyos-zstd'],
+      ['Hello-RustyOS-RPM-1.0-1.x86_64.rpm', 'hello-rustyos-rpm'],
+      ['Hello-RustyOS-Alpine-1.0-r0.apk', 'hello-rustyos-alpine'],
+      ['Hello-Windows.exe', 'hello-windows'],
+    ];
+    for (const [file, id] of cliPackages) {
+      await terminalCommand(`rustyos-run install /home/rusty/Downloads/${file}`, 20000);
+      await terminalCommand(
+        `rustyos-run run ${id}`,
+        id === 'hello-windows' ? 180000 : 25000,
+      );
+      // Keep hello-windows installed so the App Installer UI flow can reuse
+      // its Wine prefix; that flow removes the app after the screenshot.
+      if (id !== 'hello-windows') {
+        await terminalCommand(`rustyos-run remove ${id}`, 15000);
+      }
     }
-    console.log('session: uid=1000; lock screen unlock; Landlock+seccomp active; Terminal app layer denies /dev/zero and /dev/dri/card0; terminal writes /home/rusty and /dev/null, not /etc or /proc/self/comm; rustyos-restore list and rustyos-run info/install/run/list/remove run in Terminal');
+    const testDir = '/home/rusty/Documents/.rustyos-test';
+    // AppImage is detected but not installable.
+    await terminalCommand(
+      `rustyos-run install ${testDir}/bad-appimage.appimage`,
+      15000,
+      1,
+    );
+    // macOS and Android packages stage, then fail launch without a runtime.
+    await terminalCommand(`rustyos-run install ${testDir}/Test-Darwin.dmg`, 15000);
+    await terminalCommand('rustyos-run run test-darwin', 15000, 1);
+    await terminalCommand('rustyos-run remove test-darwin', 15000);
+    await terminalCommand(`rustyos-run install ${testDir}/HelloDroid.apk`, 15000);
+    await terminalCommand('rustyos-run run hello-droid', 15000, 1);
+    await terminalCommand('rustyos-run remove hello-droid', 15000);
+    // MSI packages stage for Wine, but launch is disabled: `wine msiexec /i`
+    // on the stub ended the desktop session during testing. Run must fail
+    // cleanly with exit 1 and keep the desktop session alive.
+    await terminalCommand(`rustyos-run install ${testDir}/Test-MSI.msi`, 15000);
+    await terminalCommand('rustyos-run run test-msi', 15000, 1);
+    await terminalCommand('rustyos-run remove test-msi', 15000);
+    // Copy the invalid AppImage and the sleeping Windows app to Downloads for
+    // the App Installer UI checks below.
+    await terminalCommand(`cp ${testDir}/bad-appimage.appimage /home/rusty/Downloads/`, 10000);
+    await terminalCommand(`cp ${testDir}/Sleep-Windows.exe /home/rusty/Downloads/`, 10000);
+    console.log('session: uid=1000; lock screen unlock; Landlock+seccomp active; Terminal app layer denies /dev/zero and /dev/dri/card0; terminal writes /home/rusty and /dev/null, not /etc or /proc/self/comm; rustyos-restore list and rustyos-run CLI cover every seeded format, the invalid AppImage, staged DMG/Android/MSI packages, the missing-runtime failures for DMG/Android, and the disabled MSI launch error');
     await settle(FRAME_SETTLE_MS);
     await screendump('vm-terminal');
 
@@ -874,7 +964,7 @@ async function main() {
     await settle(FRAME_SETTLE_MS);
     await screendump('vm-activity');
 
-    // ---------- App Installer: install and run the seeded Linux app ----------
+    // ---------- App Installer: refresh, invalid package, seeded packages, Wine timeout ----------
     await click(dockInstaller.x, dockInstaller.y);
     await waitMarker('RUSTYOS_APP_OPEN app=installer', 15000);
     await settle(FRAME_SETTLE_MS);
@@ -891,121 +981,135 @@ async function main() {
       await waitMarker(`RUSTYOS_INSTALLER_REMOVE id=${id} ok=true`, 15000);
       await settle(FRAME_SETTLE_MS);
     };
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker(
-      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-1.0-linux.tar.gz" ok=true id=hello-rustyos',
-      25000,
-    );
+    const availableTab = center(installer.tabs[0]);
+    const clickAvailableTab = async () => {
+      await click(availableTab.x, availableTab.y, 350);
+    };
+    // Refresh rescans ~/Downloads. The smoke run copied two test files there
+    // from ~/Documents/.rustyos-test: bad-appimage.appimage (row 0, sorted
+    // first) and Sleep-Windows.exe (row 7, sorted last).
+    const refreshButton = center(installer.refresh);
+    await click(refreshButton.x, refreshButton.y, 350);
+    await waitMarker('RUSTYOS_INSTALLER action=refresh', 15000);
     await settle(FRAME_SETTLE_MS);
-    await screendump('vm-installer-installed');
-    // The app is now on the Installed tab and selected; Run uses the same button.
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos backend=native exit=0 ok=true', 30000);
-    if (!cleanSerial().includes('output="Hello from RustyOS!"')) {
-      fail('App Installer did not capture output from the installed Linux app');
-    }
-    await settle(FRAME_SETTLE_MS);
-    await screendump('vm-installer-run');
-    await removeInstalled('hello-rustyos');
-    await screendump('vm-installer-removed');
-
-    // Alpine .apk: control and data are concatenated gzip members.
-    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
-    const alpineRow = installer.rowCenter(1);
-    await click(alpineRow.x, alpineRow.y, 350);
+    // Row 0: AppImage is detected but rejected; the UI reports the error and
+    // stays on the Available tab.
+    await clickAvailableTab();
+    let row = installer.rowCenter(0);
+    await click(row.x, row.y, 350);
     installerButton = center(installer.primary);
     await click(installerButton.x, installerButton.y, 350);
     await waitMarker(
-      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-Alpine-1.0-r0.apk" ok=true id=hello-rustyos-alpine',
-      25000,
+      'RUSTYOS_INSTALLER action=install file="bad-appimage.appimage" ok=false error="AppImage is detected but not supported',
+      15000,
     );
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos-alpine backend=native exit=0 ok=true', 30000);
-    if (!cleanSerial().includes('output="Hello from RustyOS Alpine!"')) {
-      fail('App Installer did not capture output from the Alpine package');
-    }
     await settle(FRAME_SETTLE_MS);
-    await screendump('vm-installer-apk-run');
-    await removeInstalled('hello-rustyos-alpine');
-
-    // RPM package: cpio payload with zstd compression.
-    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
-    const rpmRow = installer.rowCenter(2);
-    await click(rpmRow.x, rpmRow.y, 350);
+    await screendump('vm-installer-invalid');
+    const installAvailable = async ({ rowIndex, file, id }) => {
+      await clickAvailableTab();
+      const point = installer.rowCenter(rowIndex);
+      await click(point.x, point.y, 350);
+      installerButton = center(installer.primary);
+      await click(installerButton.x, installerButton.y, 350);
+      await waitMarker(
+        `RUSTYOS_INSTALLER action=install file="${file}" ok=true id=${id}`,
+        25000,
+      );
+      await settle(FRAME_SETTLE_MS);
+    };
+    const runInstalled = async ({ id, backend = 'native', output, timeout = 30000, fullMarker }) => {
+      await click(installerButton.x, installerButton.y, 350);
+      const marker = fullMarker || `RUSTYOS_INSTALLER_RUN id=${id} backend=${backend} exit=0 ok=true`;
+      await waitMarker(marker, timeout);
+      if (output && !cleanSerial().includes(`output="${output}"`)) {
+        fail(`App Installer did not capture output from ${id}`);
+      }
+      await settle(FRAME_SETTLE_MS);
+    };
+    const flows = [
+      {
+        rowIndex: 1,
+        file: 'Hello-RustyOS-1.0-linux.tar.gz',
+        id: 'hello-rustyos',
+        output: 'Hello from RustyOS!',
+        installedShot: 'vm-installer-installed',
+        shot: 'vm-installer-run',
+        remove: false,
+      },
+      {
+        rowIndex: 2,
+        file: 'Hello-RustyOS-Alpine-1.0-r0.apk',
+        id: 'hello-rustyos-alpine',
+        output: 'Hello from RustyOS Alpine!',
+        shot: 'vm-installer-apk-run',
+      },
+      {
+        rowIndex: 3,
+        file: 'Hello-RustyOS-RPM-1.0-1.x86_64.rpm',
+        id: 'hello-rustyos-rpm',
+        output: 'Hello from RustyOS RPM!',
+        shot: 'vm-installer-rpm-run',
+      },
+      {
+        rowIndex: 4,
+        file: 'Hello-RustyOS-XZ-1.0-linux.deb',
+        id: 'hello-rustyos-xz',
+        output: 'Hello from RustyOS XZ!',
+        shot: 'vm-installer-xz-run',
+      },
+      {
+        rowIndex: 5,
+        file: 'Hello-RustyOS-ZSTD-1.0-linux.deb',
+        id: 'hello-rustyos-zstd',
+        output: 'Hello from RustyOS ZSTD!',
+        shot: 'vm-installer-zstd-run',
+      },
+      {
+        rowIndex: 6,
+        file: 'Hello-Windows.exe',
+        id: 'hello-windows',
+        backend: 'wine',
+        output: 'Hello from Windows on Wine!',
+        shot: 'vm-installer-wine-run',
+        fullMarker:
+          'RUSTYOS_INSTALLER_RUN id=hello-windows backend=wine exit=0 ok=true timed_out=false output="Hello from Windows on Wine!"',
+        wineRemovedShot: 'vm-installer-wine-removed',
+      },
+    ];
+    for (const flow of flows) {
+      await installAvailable(flow);
+      if (flow.installedShot) await screendump(flow.installedShot);
+      await runInstalled({
+        id: flow.id,
+        backend: flow.backend,
+        output: flow.output,
+        timeout: flow.backend === 'wine' ? 180000 : 30000,
+        fullMarker: flow.fullMarker,
+      });
+      await screendump(flow.shot);
+      if (flow.remove !== false) {
+        await removeInstalled(flow.id);
+        if (flow.wineRemovedShot) await screendump(flow.wineRemovedShot);
+      }
+    }
+    // Row 7: Sleep-Windows.exe sleeps for 10 minutes. The 120 s Wine launch
+    // timeout must stop it and report timed_out=true.
+    await installAvailable({
+      rowIndex: 7,
+      file: 'Sleep-Windows.exe',
+      id: 'sleep-windows',
+    });
     installerButton = center(installer.primary);
     await click(installerButton.x, installerButton.y, 350);
-    await waitMarker(
-      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-RPM-1.0-1.x86_64.rpm" ok=true id=hello-rustyos-rpm',
-      25000,
-    );
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos-rpm backend=native exit=0 ok=true', 30000);
-    if (!cleanSerial().includes('output="Hello from RustyOS RPM!"')) {
-      fail('App Installer did not capture output from the RPM package');
-    }
-    await settle(FRAME_SETTLE_MS);
-    await screendump('vm-installer-rpm-run');
-    await removeInstalled('hello-rustyos-rpm');
-
-    // xz-compressed Debian package: Available rows are sorted as tar.gz,
-    // apk, rpm, xz deb, zstd deb, exe.
-    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
-    const xzRow = installer.rowCenter(3);
-    await click(xzRow.x, xzRow.y, 350);
-    installerButton = center(installer.primary);
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker(
-      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-XZ-1.0-linux.deb" ok=true id=hello-rustyos-xz',
-      25000,
-    );
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos-xz backend=native exit=0 ok=true', 30000);
-    if (!cleanSerial().includes('output="Hello from RustyOS XZ!"')) {
-      fail('App Installer did not capture output from the xz-compressed Debian package');
-    }
-    await settle(FRAME_SETTLE_MS);
-    await screendump('vm-installer-xz-run');
-    await removeInstalled('hello-rustyos-xz');
-
-    // zstd-compressed Debian package: decoded in Rust with ruzstd.
-    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
-    const zstdRow = installer.rowCenter(4);
-    await click(zstdRow.x, zstdRow.y, 350);
-    installerButton = center(installer.primary);
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker(
-      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-ZSTD-1.0-linux.deb" ok=true id=hello-rustyos-zstd',
-      25000,
-    );
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos-zstd backend=native exit=0 ok=true', 30000);
-    if (!cleanSerial().includes('output="Hello from RustyOS ZSTD!"')) {
-      fail('App Installer did not capture output from the zstd-compressed Debian package');
-    }
-    await settle(FRAME_SETTLE_MS);
-    await screendump('vm-installer-zstd-run');
-    await removeInstalled('hello-rustyos-zstd');
-
-    // 64-bit Windows .exe: first Wine launch creates the prefix under TCG.
-    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
-    const exeRow = installer.rowCenter(5);
-    await click(exeRow.x, exeRow.y, 350);
-    installerButton = center(installer.primary);
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker(
-      'RUSTYOS_INSTALLER action=install file="Hello-Windows.exe" ok=true id=hello-windows',
-      25000,
-    );
-    await click(installerButton.x, installerButton.y, 350);
-    await waitMarker(
-      'RUSTYOS_INSTALLER_RUN id=hello-windows backend=wine exit=0 ok=true timed_out=false output="Hello from Windows on Wine!"',
-      180000,
+    await waitUntil(
+      () => /RUSTYOS_INSTALLER_RUN id=sleep-windows backend=wine exit=\S+ ok=false timed_out=true/.test(cleanSerial()),
+      190000,
+      'Sleep-Windows.exe Wine timeout',
     );
     await settle(FRAME_SETTLE_MS);
-    await screendump('vm-installer-wine-run');
-    await removeInstalled('hello-windows');
-    await screendump('vm-installer-wine-removed');
-    console.log('installer: installed, ran, and removed the seeded Linux app, the Alpine .apk and RPM packages, the xz and zstd Debian packages, and the Windows .exe with Wine');
+    await screendump('vm-installer-wine-timeout');
+    await removeInstalled('sleep-windows');
+    console.log('installer: refreshed the package list, rejected the invalid AppImage, installed, ran, and removed the seeded Linux app (kept for the reboot check), Alpine .apk, RPM, xz and zstd Debian packages, the Windows .exe, and timed out Sleep-Windows.exe with Wine');
     console.log('new apps: Calendar, Activity Monitor, and App Installer opened from the Dock');
 
     // ---------- Control Center: toggle Reduce Transparency ----------
@@ -1089,7 +1193,13 @@ async function main() {
     if (!diskBytes.includes(Buffer.from('light-glass'))) {
       fail('saved settings were not written to rustyos-data.img');
     }
-    console.log('persistence: note text and light-glass settings are on the data disk');
+    if (
+      !diskBytes.includes(Buffer.from('id=hello-rustyos'))
+      || !diskBytes.includes(Buffer.from('exec=usr/bin/hello-rustyos'))
+    ) {
+      fail('installed app manifest was not written to rustyos-data.img');
+    }
+    console.log('persistence: note text, light-glass settings, and the installed app manifest are on the data disk');
 
     // ---------- Second boot: same data disk, verify restored settings ----------
     const serialPort2 = await getFreePort();
@@ -1128,6 +1238,66 @@ async function main() {
       const restored = 'RUSTYOS_SETTINGS_LOADED path=/home/rusty/.config/rustyos/settings.toml theme=light-glass accent=blue wallpaper=orchid reduce_transparency=true';
       await wait2(restored, 'restored settings from data disk');
       console.log(`persistence reboot: desktop ready at ${Date.now() - boot2Start} ms; light-glass/orchid/reduce_transparency restored from disk`);
+      // Unlock, open the App Installer, and run the app that was left
+      // installed before shutdown to prove it survives a reboot.
+      const qmp2 = await openQmp(qmpPort2);
+      try {
+        const qmp2Key = async (codes) => {
+          await qmp2.cmd('send-key', {
+            keys: codes.map((code) => ({ type: 'qcode', data: code })),
+            'hold-time': 15,
+          });
+        };
+        const qmp2Type = async (text) => {
+          for (const ch of text) {
+            const codes = QCODES[ch];
+            if (!codes) fail(`no qcode mapping for character ${JSON.stringify(ch)}`);
+            await qmp2Key(Array.isArray(codes) ? codes : [codes]);
+            await sleep(40);
+          }
+        };
+        const qmp2Click = async (x, y, settleMs = 350) => {
+          await qmp2.cmd('input-send-event', {
+            events: [
+              { type: 'abs', data: { axis: 'x', value: toAbs(x, WIDTH) } },
+              { type: 'abs', data: { axis: 'y', value: toAbs(y, HEIGHT) } },
+            ],
+          });
+          await sleep(320);
+          await qmp2.cmd('input-send-event', {
+            events: [{ type: 'btn', data: { button: 'left', down: true } }],
+          });
+          await sleep(110);
+          await qmp2.cmd('input-send-event', {
+            events: [{ type: 'btn', data: { button: 'left', down: false } }],
+          });
+          await sleep(settleMs);
+        };
+        await sleep(800);
+        await qmp2Type('rusty');
+        await qmp2Key(['ret']);
+        await wait2('RUSTYOS_LOCK_UNLOCKED', 'unlock after reboot');
+        await sleep(2200);
+        const dock2 = dockCenter(8);
+        await qmp2Click(dock2.x, dock2.y, 350);
+        await wait2('RUSTYOS_APP_OPEN app=installer', 'App Installer open after reboot');
+        await sleep(1000);
+        const installedRect2 = nextWindowRect('installer', 0);
+        const installedLayout2 = installerLayout(installedRect2);
+        const installedTab2 = center(installedLayout2.tabs[1]);
+        await qmp2Click(installedTab2.x, installedTab2.y, 350);
+        const installedRow2 = installedLayout2.rowCenter(0);
+        await qmp2Click(installedRow2.x, installedRow2.y, 350);
+        const runButton2 = center(installedLayout2.primary);
+        await qmp2Click(runButton2.x, runButton2.y, 350);
+        await wait2(
+          'RUSTYOS_INSTALLER_RUN id=hello-rustyos backend=native exit=0 ok=true timed_out=false output="Hello from RustyOS!"',
+          'installed app run after reboot',
+        );
+        console.log('persistence reboot: hello-rustyos was still installed and ran from ~/Applications');
+      } finally {
+        qmp2.close();
+      }
       monitor2 = await connectTcp(monitorPort2);
       monitor2.on('data', () => {});
       await sleep(200);
@@ -1137,7 +1307,7 @@ async function main() {
       if (!exited2) fail('persistence reboot QEMU did not exit after monitor quit');
       if (exited2.code !== 0) fail(`persistence reboot QEMU exited with code ${exited2.code}`);
       fs.writeFileSync(path.join(artifactsDir, 'qemu-persistence.log'), cleanText(serial2));
-      console.log('PASS: persistence across reboot (note and settings restored from rustyos-data.img)');
+      console.log('PASS: persistence across reboot (note, settings, and installed app restored from rustyos-data.img)');
     } finally {
       try { if (monitor2) monitor2.destroy(); } catch {}
       try { if (serial2Socket) serial2Socket.destroy(); } catch {}
@@ -1161,7 +1331,7 @@ async function main() {
       const maxPresent = Math.max(...framesSeen.map((f) => f.present));
       console.log(`frames presented: ${framesSeen.length} (max render ${maxRender} ms, max present ${maxPresent} ms)`);
     }
-    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, App Installer installed and ran the seeded Linux app, control center toggle, screenshot saved, shutdown confirm');
+    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox and ran every seeded format through the CLI, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, App Installer refreshed, rejected the invalid AppImage, installed and ran every seeded package, timed out Sleep-Windows.exe with Wine, control center toggle, screenshot saved, shutdown confirm, installed app run after reboot');
     console.log('PASS: QEMU desktop smoke test');
   } catch (error) {
     markersDone = true;

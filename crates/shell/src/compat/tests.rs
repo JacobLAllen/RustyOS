@@ -682,6 +682,7 @@ fn seeded_xz_package_and_windows_sample_are_valid() {
             assert_eq!(app.id, "hello-rustyos-xz");
             assert_eq!(app.name, "Hello RustyOS XZ");
             assert_eq!(app.exec.as_deref(), Some("usr/bin/hello-rustyos-xz"));
+            assert!(app.notes.iter().any(|note| note == UNSIGNED_PACKAGE_NOTE));
             let script = fs::read_to_string(
                 home.path()
                     .join("Applications/hello-rustyos-xz/files/usr/bin/hello-rustyos-xz"),
@@ -725,6 +726,7 @@ fn seeded_zstd_package_installs() {
     assert_eq!(app.name, "Hello RustyOS ZSTD");
     assert_eq!(app.version, "1.0");
     assert_eq!(app.exec.as_deref(), Some("usr/bin/hello-rustyos-zstd"));
+    assert!(app.notes.iter().any(|note| note == UNSIGNED_PACKAGE_NOTE));
     let script = fs::read_to_string(
         home.path()
             .join("Applications/hello-rustyos-zstd/files/usr/bin/hello-rustyos-zstd"),
@@ -757,6 +759,7 @@ fn seeded_rpm_package_installs() {
     assert_eq!(app.name, "Hello RustyOS RPM");
     assert_eq!(app.version, "1.0-1");
     assert_eq!(app.exec.as_deref(), Some("usr/bin/hello-rustyos-rpm"));
+    assert!(app.notes.iter().any(|note| note == UNSIGNED_PACKAGE_NOTE));
     let script = fs::read_to_string(
         home.path()
             .join("Applications/hello-rustyos-rpm/files/usr/bin/hello-rustyos-rpm"),
@@ -786,6 +789,7 @@ fn seeded_alpine_package_installs() {
     assert_eq!(app.name, "Hello RustyOS Alpine");
     assert_eq!(app.version, "1.0-r0");
     assert_eq!(app.exec.as_deref(), Some("usr/bin/hello-rustyos-alpine"));
+    assert!(app.notes.iter().any(|note| note == UNSIGNED_PACKAGE_NOTE));
     let app_dir = home.path().join("Applications/hello-rustyos-alpine/files");
     let script =
         fs::read_to_string(app_dir.join("usr/bin/hello-rustyos-alpine")).expect("alpine script");
@@ -794,6 +798,114 @@ fn seeded_alpine_package_installs() {
     assert!(!app_dir.join(".PKGINFO").exists());
     assert!(!app_dir.join(".SIGN.RSA.rustyos-test").exists());
     remove_installed(home.path(), "hello-rustyos-alpine").expect("remove seeded alpine package");
+}
+
+#[test]
+fn guest_test_fixtures_detect_and_fail_as_expected() {
+    let home = TempDir::new("guest-fixtures");
+    let dir = "Documents/.rustyos-test";
+
+    let bad = write_home_file(
+        home.path(),
+        &format!("{dir}/bad-appimage.appimage"),
+        test_bad_appimage(),
+    );
+    let probe = probe_file(&bad);
+    assert_eq!(probe.format, PackageFormat::AppImage);
+    assert!(!probe.notes.iter().any(|note| note.contains("signatures")));
+    let err = install_package(home.path(), &bad).expect_err("AppImage is rejected");
+    assert!(err.contains("not supported"), "{err}");
+
+    let sleep = write_home_file(
+        home.path(),
+        &format!("{dir}/Sleep-Windows.exe"),
+        test_sleep_windows_exe(),
+    );
+    let info = parse_pe(test_sleep_windows_exe()).expect("sleep PE header");
+    assert_eq!(info.machine, 0x8664);
+    assert_eq!(info.subsystem, 3);
+    let app = install_package(home.path(), &sleep).expect("install sleep exe");
+    assert_eq!(app.id, "sleep-windows");
+    assert_eq!(app.backend, Backend::Wine);
+
+    let dmg = write_home_file(
+        home.path(),
+        &format!("{dir}/Test-Darwin.dmg"),
+        test_darwin_dmg(),
+    );
+    assert_eq!(probe_file(&dmg).format, PackageFormat::MacDmg);
+    let app = install_package(home.path(), &dmg).expect("stage dmg");
+    assert_eq!(app.id, "test-darwin");
+    assert_eq!(app.backend, Backend::Darling);
+    let err = launch_installed(home.path(), "test-darwin").expect_err("no darling runtime");
+    assert!(err.contains("Darling"), "{err}");
+
+    let apk = write_home_file(
+        home.path(),
+        &format!("{dir}/HelloDroid.apk"),
+        test_android_apk(),
+    );
+    let probe = probe_file(&apk);
+    assert_eq!(probe.format, PackageFormat::AndroidApk);
+    assert_eq!(probe.backend, Backend::Android);
+    let app = install_package(home.path(), &apk).expect("stage android apk");
+    assert_eq!(app.id, "hello-droid");
+    assert_eq!(app.package, "com.example.hello");
+    assert_eq!(app.version, "2.5");
+    let err = launch_installed(home.path(), "hello-droid").expect_err("no android runtime");
+    assert!(err.contains("Android runtime"), "{err}");
+
+    let msi = write_home_file(
+        home.path(),
+        &format!("{dir}/Test-MSI.msi"),
+        test_msi_package(),
+    );
+    assert_eq!(probe_file(&msi).format, PackageFormat::WindowsMsi);
+    let app = install_package(home.path(), &msi).expect("stage msi");
+    assert_eq!(app.id, "test-msi");
+    assert_eq!(app.backend, Backend::Wine);
+    assert!(app.notes.iter().any(|note| note.contains("msiexec")));
+    let err = launch_installed(home.path(), "test-msi").expect_err("msi launch disabled");
+    assert!(err.contains("staged only"), "{err}");
+}
+
+#[test]
+fn linux_package_probes_warn_that_signatures_are_not_verified() {
+    let home = TempDir::new("unsigned-notes");
+    let zstd = write_home_file(
+        home.path(),
+        "Downloads/Hello-RustyOS-ZSTD-1.0-linux.deb",
+        welcome_zstd_package(),
+    );
+    let rpm = write_home_file(
+        home.path(),
+        "Downloads/Hello-RustyOS-RPM-1.0-1.x86_64.rpm",
+        welcome_rpm_package(),
+    );
+    let apk = write_home_file(
+        home.path(),
+        "Downloads/Hello-RustyOS-Alpine-1.0-r0.apk",
+        welcome_alpine_package(),
+    );
+    for path in [&zstd, &rpm, &apk] {
+        let probe = probe_file(path);
+        assert!(
+            probe.notes.iter().any(|note| note == UNSIGNED_PACKAGE_NOTE),
+            "{}: {:?}",
+            probe.file_name,
+            probe.notes
+        );
+    }
+}
+
+#[test]
+fn long_output_is_truncated() {
+    let short = "ok".to_string();
+    assert_eq!(truncate_output(short.clone()), short);
+    let long = "x".repeat(MAX_OUTPUT_BYTES + 100);
+    let cut = truncate_output(long);
+    assert!(cut.ends_with("\n[output truncated]"), "missing marker");
+    assert!(cut.len() <= MAX_OUTPUT_BYTES + "\n[output truncated]".len());
 }
 
 #[test]
@@ -994,10 +1106,16 @@ fn windows_msi_and_dmg_stage_for_their_runtimes() {
     assert!(err.contains("Wine"), "{err}");
 
     let msi_path = write_home_file(home.path(), "Setup.msi", &fake_msi());
+    let msi_probe = probe_file(&msi_path);
+    assert!(msi_probe.notes.iter().any(|note| note.contains("disabled")));
     let msi_app = install_package(home.path(), &msi_path).expect("install msi");
     assert_eq!(msi_app.format, PackageFormat::WindowsMsi);
     assert_eq!(msi_app.backend, Backend::Wine);
     assert_eq!(msi_app.id, "setup");
+    assert!(msi_app.notes.iter().any(|note| note.contains("disabled")));
+    let err = launch_installed(home.path(), "setup").expect_err("msi launch disabled");
+    assert!(err.contains("staged only"), "{err}");
+    assert!(err.contains("disabled"), "{err}");
 
     let dmg_path = write_home_file(home.path(), "Fancy.dmg", &fake_dmg());
     let dmg_probe = probe_file(&dmg_path);

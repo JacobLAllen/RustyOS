@@ -61,13 +61,25 @@ are later roadmap work, not requirements to boot or test the current VM.
   `.exe` apps (prefix in `/tmp/rustyos-wine/<id>`, 120-second timeout), while
   MSI and the macOS/Android adapters need a runtime. Safety bounds: 96 MiB
   package, 128 MiB extraction and zstd/xz decompression, 4,096 files,
-  path-traversal/symlink-escape rejection, no maintainer scripts. QEMU smoke
-  installs, runs, and removes the Linux tar.gz (`Hello from RustyOS!`), the
-  Alpine `.apk` (`Hello from RustyOS Alpine!`), the zstd-payload RPM (`Hello
-  from RustyOS RPM!`), the xz `.deb` (`Hello from RustyOS XZ!`), the zstd
-  `.deb` (`Hello from RustyOS ZSTD!`), and `Hello-Windows.exe` via Wine
-  (`Hello from Windows on Wine!`) through the UI, and tests the CLI in
-  Terminal.
+  path-traversal/symlink-escape rejection, no maintainer scripts. Package
+  signatures and distro checksums are not verified; `.deb`, `.rpm`, and
+  Alpine `.apk` probes and manifests show `Package signatures are not
+  verified.` Test-only fixtures in `Documents/.rustyos-test/` cover an invalid
+  AppImage, a 10-minute Windows sleeper, a DMG, an Android APK, and an MSI
+  header stub. QEMU smoke installs and runs the Linux tar.gz (`Hello from
+  RustyOS!`) and keeps it installed for a post-reboot run check, installs,
+  runs, and removes the Alpine `.apk` (`Hello from RustyOS Alpine!`), the
+  zstd-payload RPM (`Hello from RustyOS RPM!`), the xz `.deb` (`Hello from
+  RustyOS XZ!`), the zstd `.deb` (`Hello from RustyOS ZSTD!`), and
+  `Hello-Windows.exe` via Wine (`Hello from Windows on Wine!`) through the
+  UI, checks refresh and the invalid AppImage error, runs `Sleep-Windows.exe` until the
+  120 s Wine timeout (`timed_out=true`), checks CLI install/run for every
+  seeded format plus negative/staging paths, checks that staged DMG/Android
+  launches fail with the missing-runtime error, stages the MSI stub, checks
+  its disabled-launch error exits 1, and removes it (`wine msiexec /i` on the
+  stub ended the desktop session during testing, so MSI launch is disabled),
+  and verifies an installed app still runs after a reboot on the same data
+  disk.
 - Interactive software-rendered shell: menu bar, Dock with hover labels,
   desktop icons, Launcher search, Control Center, About dialog, confirm
   dialogs.
@@ -222,8 +234,9 @@ are later roadmap work, not requirements to boot or test the current VM.
 - Full Linux base userland beyond BusyBox + static Rust init; FHS layout with
   `/System` and `/Applications`; typed `rustyos.toml` config service; service
   supervision and session manager.
-- `.rapp` package format, signing, sandbox/permission manifest, installer,
-  atomic A/B updates with rollback, recovery environment.
+- `.rapp`   package format, signing and signature verification, sandbox/permission
+  manifest, installer, atomic A/B updates with rollback, recovery
+  environment.
 - Build on the non-root desktop session split, session-wide Landlock +
   seccomp policy, single-user lock screen, uid 1001 display/input broker, and
   six per-app file profiles: run each app in its own process, add mount
@@ -234,16 +247,22 @@ are later roadmap work, not requirements to boot or test the current VM.
   userland or runtime bundles, dependency resolution for `.deb`/`.rpm`/Alpine
   packages, AppImage/SquashFS support, desktop-entry launch integration, and
   per-app process isolation for installed apps (the initial `rustyos-run`
-  engine, App Installer, and native static/shell app launch now exist).
+  engine, App Installer, and native static/shell app launch now exist). Still
+  open: a real-world Debian fixture (the real pinned BusyBox Alpine `.apk` is
+  the only real distro package in the host tests), signed-package
+  verification, and per-app process isolation for installed apps.
 - Fuller bundled runtimes for the App Installer adapters: a basic 64-bit Wine
   runtime is now bundled in the initramfs (Wine 11.21 from pinned Alpine
   v3.25 APKs, never vendored; x86-64 console `.exe` apps with a `/tmp` prefix
-  and 120-second timeout). Still open: FreeType fonts and an X11/desktop
-  display path, 32-bit Windows support, MSI verification, RWR wrapper service
-  and prefix management, DXVK/VKD3D-Proton optional components, paint and
-  decoration identity, a Windows compatibility corpus and matrix, a Darling
-  adapter, and Waydroid/ADB support. macOS and Android only have plug-in
-  discovery and launch adapters today.
+  and 120-second timeout, verified with `Hello-Windows.exe` and a 120 s
+  timeout test in QEMU). Still open: FreeType fonts and an X11/desktop
+  display path, 32-bit Windows support, real MSI install verification behind
+  an isolated msiexec path (MSI launch is disabled; QEMU checks the stub's
+  staging and disabled-launch error), RWR wrapper
+  service and prefix management, DXVK/VKD3D-Proton optional components, paint
+  and decoration identity, a Windows compatibility corpus and matrix, a
+  Darling adapter, and Waydroid/ADB support. macOS and Android only have
+  plug-in discovery and launch adapters today.
 
 ## Verification and performance
 

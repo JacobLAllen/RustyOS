@@ -412,13 +412,15 @@ supervisor:
   `Downloads/Hello-RustyOS-ZSTD-1.0-linux.deb`,
   `Downloads/Hello-RustyOS-RPM-1.0-1.x86_64.rpm`,
   `Downloads/Hello-RustyOS-Alpine-1.0-r0.apk`, and
-  `Downloads/Hello-Windows.exe` only when files are missing, so a populated
-  data disk keeps user changes. The tar.gz demo package is generated at
-  runtime by `compat::welcome_package()` (shell app `usr/bin/hello-rustyos`
-  plus a `.desktop` entry); the xz and zstd Debian samples, the RPM and
-  Alpine `.apk` samples, and the Windows `.exe` are embedded fixtures. Init
-  recursively sets tmpfs ownership to `1000:1000` (disk ownership comes from
-  the vfat mount options).
+  `Downloads/Hello-Windows.exe`, plus test-only fixtures under
+  `Documents/.rustyos-test/` (`bad-appimage.appimage`, `Sleep-Windows.exe`,
+  `Test-Darwin.dmg`, `HelloDroid.apk`, and `Test-MSI.msi`), only when files
+  are missing, so a populated data disk keeps user changes. The tar.gz demo
+  package is generated at runtime by `compat::welcome_package()` (shell app
+  `usr/bin/hello-rustyos` plus a `.desktop` entry); the xz and zstd Debian
+  samples, the RPM and Alpine `.apk` samples, the Windows `.exe`, and the
+  test-only fixtures are embedded fixtures. Init recursively sets tmpfs
+  ownership to `1000:1000` (disk ownership comes from the vfat mount options).
 - Settings and notes are written immediately to `/home/rusty`. The smoke test
   checks that `hello vm notes` and `light-glass` appear on the raw data disk,
   then reboots a second VM with the same disk and verifies restored
@@ -565,15 +567,19 @@ the non-root session process:
     `.desktop` entry or runnable in `usr/bin`, `usr/local/bin`, `bin`,
     `usr/sbin`, `sbin` (or uses the archive/package name for a single ELF)
     and strips `.desktop` field codes. Maintainer scripts and package
-    dependency resolution are not run. Gzip and zstd decode in Rust (`flate2`
+    dependency resolution are not run. Package signatures and distro
+    checksums are not verified; `.deb`, `.rpm`, and Alpine `.apk` probes and
+    installed manifests include the note `Package signatures are not
+    verified.` Gzip and zstd decode in Rust (`flate2`
     and `ruzstd`; zstd output is capped at 128 MiB); xz uses the bundled
     Alpine 3.25 `xz` 5.8.5 tool and `liblzma` in the initramfs (candidates
     `/usr/bin/xz`, `/bin/xz`, `/bin/busybox xz`, then `xz` on `PATH`, with a
     clear error if none is available; output is capped at 128 MiB with the
     `xz` child killed when the limit is reached; host previews without `xz`
-    cannot install xz payloads). The QEMU smoke test installs and runs the
-    seeded xz and zstd Debian packages, the Alpine `.apk`, and the
-    zstd-payload RPM; the gzip-payload RPM path is covered by host unit tests.
+    cannot install xz payloads). The QEMU smoke test installs, runs, and
+    removes the seeded xz and zstd Debian packages, the Alpine `.apk`, and the
+    zstd-payload RPM through the UI and the CLI; the gzip-payload RPM path is
+    covered by host unit tests.
   - **Windows `.exe`/`.msi`**: PE header (machine/subsystem; x86-64 only,
     32-bit images are rejected at install and launch) or OLE/MSI signature
     checked, payload staged, backend `wine`. Nine Wine assets (Wine 11.21 plus
@@ -588,13 +594,16 @@ the non-root session process:
     `WINEPREFIX=/tmp/rustyos-wine/<app-id>`, `WINEDEBUG=-all`,
     `WINEDLLOVERRIDES="mscoree,mshtml=;explorer.exe=d"`, `WINEARCH=win64`,
     an empty `DISPLAY`, and `PATH` including `/usr/bin`, then runs
-    `wine <payload>` or `wine msiexec /i <payload>`. The prefix lives in
+    `wine <payload>` for `.exe` payloads; `.msi` launch is disabled. The prefix lives in
     `/tmp` tmpfs because the 64 MiB `/home` disk is too small (~238 MB for a
     prefix); it is recreated each boot and deleted with the app. FreeType,
     X11 display support, and 32-bit Windows components are not bundled, so
-    Wine may print font-library warnings and GUI apps cannot open windows. MSI
-    launch is wired but not verified in QEMU; console `.exe` launch is
-    verified (see Automated verification).
+    Wine may print font-library warnings and GUI apps cannot open windows.
+    QEMU smoke verifies console `.exe` launch, install/stage/remove of the
+    MSI stub, the disabled MSI launch error (CLI exit 1), and the 120 s Wine
+    timeout. MSI launch (`wine msiexec /i`) is disabled: the stub launch
+    ended the desktop session during testing, and no real MSI payload is
+    available (see Automated verification).
   - **macOS `.dmg`**: UDIF `koly` trailer validated (magic, version 1–4,
     512-byte header, data-fork/map offset ordering; the UDIF checksum is not
     verified), payload staged, backend `darling`. Launch requires
@@ -800,21 +809,32 @@ refuses digest mismatches.
   Files listing through helpers, raw data-disk bytes, Calendar and Activity
   Monitor opened from the Dock, the Control Center screenshot saved to
   `/home/rusty/Pictures`, confirmed shutdown, and a persistence reboot on the
-  same disk. It also types `rustyos-run info/scan/install/run/list/remove`
-  and `/init compat runtimes` in Terminal (all exit 0), opens App Installer
-  from the Dock, installs/runs/removes the seeded
-  `Hello-RustyOS-1.0-linux.tar.gz` (`output="Hello from RustyOS!"`), the
-  Alpine `.apk` package `Hello-RustyOS-Alpine-1.0-r0.apk`
-  (`id=hello-rustyos-alpine backend=native exit=0 ... output="Hello from
-  RustyOS Alpine!"`), the RPM package `Hello-RustyOS-RPM-1.0-1.x86_64.rpm`
-  (`id=hello-rustyos-rpm backend=native exit=0 ... output="Hello from RustyOS
-  RPM!"`), the xz Debian package `Hello-RustyOS-XZ-1.0-linux.deb`
-  (`id=hello-rustyos-xz backend=native exit=0 ... output="Hello from RustyOS
-  XZ!"`), the zstd Debian package `Hello-RustyOS-ZSTD-1.0-linux.deb`
-  (`id=hello-rustyos-zstd backend=native exit=0 ... output="Hello from RustyOS
-  ZSTD!"`), and `Hello-Windows.exe`
+  same disk that unlocks, opens App Installer, and runs the kept installed
+  app (`RUSTYOS_INSTALLER_RUN id=hello-rustyos ... output="Hello from
+  RustyOS!"`). It types `rustyos-run info/scan/install/run/list/remove` and
+  `/init compat runtimes`; CLI install/run for xz, zstd, RPM, Alpine `.apk`,
+  and `Hello-Windows.exe`; CLI remove for the native formats; an invalid
+  AppImage install that exits 1; and install/stage/remove of the DMG, Android
+  `.apk`, and MSI stub fixtures (DMG and Android launch exit 1 without a
+  runtime; MSI launch exits 1 with the disabled error). It opens App
+  Installer from the Dock, clicks Refresh, checks the invalid-AppImage UI
+  error, installs and runs the seeded `Hello-RustyOS-1.0-linux.tar.gz`
+  (`output="Hello from RustyOS!"`; kept installed for the reboot check), and
+  installs/runs/removes the Alpine `.apk` package
+  `Hello-RustyOS-Alpine-1.0-r0.apk` (`id=hello-rustyos-alpine backend=native
+  exit=0 ... output="Hello from RustyOS Alpine!"`), the RPM package
+  `Hello-RustyOS-RPM-1.0-1.x86_64.rpm` (`id=hello-rustyos-rpm backend=native
+  exit=0 ... output="Hello from RustyOS RPM!"`), the xz Debian package
+  `Hello-RustyOS-XZ-1.0-linux.deb` (`id=hello-rustyos-xz backend=native
+  exit=0 ... output="Hello from RustyOS XZ!"`), the zstd Debian package
+  `Hello-RustyOS-ZSTD-1.0-linux.deb` (`id=hello-rustyos-zstd backend=native
+  exit=0 ... output="Hello from RustyOS ZSTD!"`), and `Hello-Windows.exe`
   (`id=hello-windows backend=wine exit=0 ... output="Hello from Windows on
-  Wine!"`) with the two-click confirmation.
+  Wine!"`) with the two-click confirmation. `Sleep-Windows.exe` reports
+  `RUSTYOS_INSTALLER_RUN id=sleep-windows backend=wine exit=none ok=false
+  timed_out=true` after the 120 s timeout and is removed. The MSI stub stages,
+  its disabled launch exits 1, and it is removed; `wine msiexec /i` on it
+  ended the desktop session during testing, so MSI launch is disabled.
 - **`tests/qemu-bios-boot.mjs`**: boots `test.iso` (or `ISO`) with QEMU's
   default SeaBIOS firmware (no pflash/OVMF drives), default standard VGA and
   PS/2 keyboard/mouse (no virtio-gpu), and a temporary copy of

@@ -1909,6 +1909,59 @@ mod tests {
     }
 
     #[test]
+    fn installer_state_refreshes_and_reinstalls() {
+        let home = std::env::temp_dir().join(format!(
+            "rustyos-installer-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        let package = home.join("Downloads/Hello-RustyOS-1.0-linux.tar.gz");
+        std::fs::write(&package, crate::compat::welcome_package().unwrap()).unwrap();
+        let mut state = InstallerState::new(&home);
+        assert_eq!(state.packages.len(), 1);
+        let first = state.install_selected(&home);
+        assert!(first.contains("ok=true"), "{first}");
+        assert_eq!(state.tab, InstallerTab::Installed);
+        assert_eq!(state.installed.len(), 1);
+
+        // A new package appears after Refresh, and selection stays valid.
+        let bad = home.join("Downloads/bad-appimage.appimage");
+        std::fs::write(&bad, crate::compat::test_bad_appimage()).unwrap();
+        state.refresh_action(&home);
+        assert_eq!(state.packages.len(), 2);
+        assert_eq!(state.installed.len(), 1);
+        assert!(state
+            .status
+            .contains("Rescanned: 2 package(s), 1 installed app(s)."));
+        assert_eq!(state.selected_installed.as_deref(), Some("hello-rustyos"));
+
+        // Installing the same package again replaces it and selects the app.
+        state.set_tab(InstallerTab::Available);
+        state.select_package(package.clone());
+        let again = state.install_selected(&home);
+        assert!(again.contains("ok=true"), "{again}");
+        assert_eq!(state.installed.len(), 1);
+        assert_eq!(state.selected_installed.as_deref(), Some("hello-rustyos"));
+
+        // Removing a package file and refreshing drops it from Available.
+        std::fs::remove_file(&bad).unwrap();
+        state.refresh_action(&home);
+        assert_eq!(state.packages.len(), 1);
+        assert_eq!(state.selected_package.as_deref(), Some(package.as_path()));
+        assert!(state
+            .status
+            .contains("Rescanned: 1 package(s), 1 installed app(s)."));
+        assert!(state.remove_selected(&home).is_none());
+        assert!(state.remove_selected(&home).unwrap().contains("ok=true"));
+        assert!(state.installed.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn terminal_history_recalls_commands_and_restores_draft() {
         let mut terminal = TerminalState::new();
         terminal.input = "echo one".to_string();

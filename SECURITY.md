@@ -109,19 +109,27 @@ security claim.
   and relative symlinks escaping the payload, skip absolute symlinks, and do
   not execute maintainer scripts or binaries during install.
   The atomic staging directory is renamed into `/home/rusty/Applications/<id>`
-  and manifest paths are re-validated on read. Installed apps and runtime
+  and manifest paths are re-validated on read. Package signatures and distro
+  checksums are not verified; `.deb`, `.rpm`, and Alpine `.apk` probes and
+  installed manifests include the note `Package signatures are not verified.`
+  Installed apps and runtime
   adapters launch through `/init --app-sandbox compat`, which applies the
   Terminal Landlock rules (read/write on `/home/rusty` and `/tmp`, `/dev/null`
   only from `/dev`, raw devices denied); native launches stop after 12
   seconds, Wine launches after 120 seconds, and launches capture at most
   64 KiB of output. The initramfs bundles x86-64 Wine 11.21 (Alpine v3.25)
-  for 64-bit console `.exe` apps; 32-bit `.exe` files are rejected, and
-  `.msi` launch is wired to `wine msiexec /i` (not verified in QEMU). A
-  timed-out Wine launch kills the direct launcher and stops waiting for its
-  pipes after a short grace period; helper processes such as `wineserver` can
-  stay alive until app removal or reboot. macOS `.dmg` and Android `.apk`
-  packages are only validated and staged; no Darling or Waydroid/ADB runtime
-  is bundled. Wine prefixes are created under
+  for 64-bit console `.exe` apps; 32-bit `.exe` files are rejected. `.msi`
+  packages are staged only; launch is disabled and returns a clear error
+  because `wine msiexec /i` on a stub compound file ended the desktop session
+  during testing. QEMU smoke checks the disabled-launch error (CLI exit 1)
+  and removal; real MSI installs are not supported. A timed-out Wine launch
+  kills the direct launcher
+  and stops waiting for its pipes after a short grace period; QEMU smoke runs
+  a 10-minute sleeper to verify the 120 s timeout marker, and helper processes
+  such as `wineserver` can stay alive until app removal or reboot. macOS
+  `.dmg` and Android `.apk` packages are only validated and staged; no
+  Darling or Waydroid/ADB runtime is bundled, and QEMU smoke checks that
+  launch fails cleanly without them. Wine prefixes are created under
   `/tmp/rustyos-wine/<id>` in writable tmpfs and removed with the app. Wine
   is a large third-party LGPL runtime with its own security history; only
   x86-64 console apps were verified, with no display server, fonts, or

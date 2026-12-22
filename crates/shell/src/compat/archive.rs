@@ -993,6 +993,32 @@ pub fn welcome_windows_exe() -> &'static [u8] {
     include_bytes!("../../assets/Hello-Windows.exe")
 }
 
+/// AppImage marker for guest negative checks in `~/Documents/.rustyos-test`.
+pub fn test_bad_appimage() -> &'static [u8] {
+    include_bytes!("../../assets/bad-appimage.appimage")
+}
+
+/// 64-bit Windows console app that sleeps for 10 minutes; used to check the
+/// Wine launch timeout in the guest.
+pub fn test_sleep_windows_exe() -> &'static [u8] {
+    include_bytes!("../../assets/Sleep-Windows.exe")
+}
+
+/// Valid UDIF disk-image trailer for guest staging checks.
+pub fn test_darwin_dmg() -> &'static [u8] {
+    include_bytes!("../../assets/Test-Darwin.dmg")
+}
+
+/// Android `.apk` with a minimal binary manifest for guest staging checks.
+pub fn test_android_apk() -> &'static [u8] {
+    include_bytes!("../../assets/HelloDroid.apk")
+}
+
+/// Minimal MSI compound-file header for guest staging checks.
+pub fn test_msi_package() -> &'static [u8] {
+    include_bytes!("../../assets/Test-MSI.msi")
+}
+
 /// Build the small sample Linux app archive seeded in `~/Downloads`.
 pub fn welcome_package() -> Result<Vec<u8>, String> {
     let script = "#!/bin/sh\n\

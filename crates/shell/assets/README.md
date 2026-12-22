@@ -1,8 +1,11 @@
 # Compatibility test fixtures
 
 Small binary fixtures used by `crates/shell/src/compat/tests.rs`. Five are
-seeded into the guest home by `crates/init/src/lib.rs` (`seed_home`). These
-are RustyOS original test data, MIT licensed (see root `LICENSE`).
+seeded into `~/Downloads` and five test-only fixtures are seeded into
+`~/Documents/.rustyos-test/` by `crates/init/src/lib.rs` (`seed_home`). The
+Documents fixtures are not scanned by App Installer; QEMU smoke copies the
+invalid AppImage and the sleeping Windows app into `~/Downloads` for the UI
+checks. These are RustyOS original test data, MIT licensed (see root `LICENSE`).
 
 | File | Use | Verified result |
 |---|---|---|
@@ -13,11 +16,22 @@ are RustyOS original test data, MIT licensed (see root `LICENSE`).
 | `Hello-Windows.exe` | 2,560-byte `no_std` x86-64 PE console program; seeded as `~/Downloads/Hello-Windows.exe` | Installs as `hello-windows`; Wine runs it with exit 0 and prints `Hello from Windows on Wine!` (QEMU smoke) |
 | `zstd-deb_1.0_amd64.deb` | Debian package with zstd-compressed control and data archives; payload script echoes `hello zstd deb` | Host unit test `zstd_deb_and_rpm_payloads_install`: detects, installs as `zstd-deb-test`, checks the script, and rejects bad zstd frames |
 | `zstd-rpm-1.0-1.x86_64.rpm` | RPM package with a zstd payload; payload script echoes `hello zstd rpm` | Host unit test `zstd_deb_and_rpm_payloads_install`: detects and installs as `zstd-rpm`, checks the script |
+| `bad-appimage.appimage` | 256-byte ELF header with the AppImage `AI` marker; seeded as `~/Documents/.rustyos-test/bad-appimage.appimage` | Host test sees `AppImage` and rejects install; QEMU smoke copies it to `~/Downloads`, checks the App Installer error row in the UI, and checks `rustyos-run install` exits 1 |
+| `Sleep-Windows.exe` | 3,072-byte `no_std` x86-64 PE console program that calls `Sleep(600000)`; seeded in `~/Documents/.rustyos-test/` | Host test parses the PE and stages it as `sleep-windows`; QEMU smoke copies it to `~/Downloads` and checks the App Installer run marker `ok=false timed_out=true` after the 120 s Wine timeout, then removes it |
+| `Test-Darwin.dmg` | 2,048-byte UDIF image with a valid `koly` trailer; seeded in `~/Documents/.rustyos-test/` | Host test stages it as `test-darwin` for Darling and checks the missing-runtime error; QEMU smoke checks CLI install succeeds, run exits 1 without Darling, and remove succeeds |
+| `HelloDroid.apk` | Stored ZIP with a minimal binary Android manifest (`com.example.hello`, label `Hello Droid`, versionName `2.5`, INTERNET permission); seeded in `~/Documents/.rustyos-test/` | Host test stages it as `hello-droid` for Android and checks the missing-runtime error; QEMU smoke checks CLI install succeeds, run exits 1 without Waydroid/ADB, and remove succeeds |
+| `Test-MSI.msi` | 1,024-byte OLE compound-file header stub; seeded in `~/Documents/.rustyos-test/` | Host test stages it as `test-msi` for Wine and checks launch is disabled; QEMU smoke checks CLI install, the disabled-launch error (exit 1), and remove. MSI launch is disabled because `wine msiexec /i` on the stub ended the desktop session during testing; no real MSI payload is available |
 
 The zstd, RPM, and Alpine fixtures (including the seeded `Hello-RustyOS-ZSTD`,
 `Hello-RustyOS-RPM`, and `Hello-RustyOS-Alpine` samples) were generated with
 Node.js `zlib` from small shell-app payloads, the same kind of payload the
-other host tests use.
+other host tests use. `Sleep-Windows.exe` is built from `Sleep-Windows.rs`
+with `rustc --edition 2024 --target x86_64-pc-windows-msvc -C opt-level=s -C
+panic=abort -C link-arg=/ENTRY:mainCRTStartup -C link-arg=/SUBSYSTEM:CONSOLE`;
+`node crates/shell/assets/generate-test-fixtures.mjs` regenerates
+`bad-appimage.appimage`, `Test-Darwin.dmg`, `Test-MSI.msi`, and
+`HelloDroid.apk` into `crates/shell/assets/` with the same byte layouts as
+their host-test builders. MSI launch is disabled and not verified in QEMU.
 
 Host tests detect and validate the xz Debian sample and install it when an
 `xz` tool is on `PATH` (the test skips the install step cleanly when none is

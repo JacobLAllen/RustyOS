@@ -1256,6 +1256,7 @@ mod platform {
             "Music",
             "Pictures",
             "Downloads",
+            "Documents/.rustyos-test",
             ".config/rustyos",
             ".local/share/Trash/files",
         ] {
@@ -1287,6 +1288,26 @@ mod platform {
         write_bytes_if_missing(
             &home.join("Downloads/Hello-Windows.exe"),
             rustyos_shell::compat::welcome_windows_exe(),
+        );
+        write_bytes_if_missing(
+            &home.join("Documents/.rustyos-test/bad-appimage.appimage"),
+            rustyos_shell::compat::test_bad_appimage(),
+        );
+        write_bytes_if_missing(
+            &home.join("Documents/.rustyos-test/Sleep-Windows.exe"),
+            rustyos_shell::compat::test_sleep_windows_exe(),
+        );
+        write_bytes_if_missing(
+            &home.join("Documents/.rustyos-test/Test-Darwin.dmg"),
+            rustyos_shell::compat::test_darwin_dmg(),
+        );
+        write_bytes_if_missing(
+            &home.join("Documents/.rustyos-test/HelloDroid.apk"),
+            rustyos_shell::compat::test_android_apk(),
+        );
+        write_bytes_if_missing(
+            &home.join("Documents/.rustyos-test/Test-MSI.msi"),
+            rustyos_shell::compat::test_msi_package(),
         );
         write_if_missing(
             &home.join("Documents/Welcome.txt"),
