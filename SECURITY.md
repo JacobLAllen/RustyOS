@@ -127,11 +127,15 @@ security claim.
   `rustyos-run approve <app> <file>` (stored in the manifest as `allow=`
   entries, limited to regular files inside the home folder outside
   `Applications`, read-only, and revoked with `rustyos-run revoke` or a
-  reinstall). Native apps also install a seccomp filter that denies all
-  sockets, signal syscalls (`kill`, `tkill`, `tgkill`, and related calls,
-  including same-process signals), and metadata syscalls not mediated by
-  Landlock (`chmod`, `chown`, `utime`, xattrs); Wine and other adapters allow
-  only AF_UNIX sockets. On kernels with Landlock ABI 9+, the installed-app
+  reinstall). Every installed app also installs a seccomp filter that denies
+  signal syscalls (`kill`, `tkill`, `tgkill`, and related calls, including
+  same-process signals) and metadata syscalls not mediated by Landlock
+  (`chmod`, `chown`, `utime`, xattrs); native apps also deny all sockets,
+  while Wine and other adapters allow only AF_UNIX sockets. The helper probes
+  `/dev/zero`, a home-root write, `kill`/`tgkill`, and
+  `fchmodat`/`fchmodat2`/`utimensat` under the live filter and fails closed
+  if a probe is not blocked. On
+  kernels with Landlock ABI 9+, the installed-app
   ruleset also handles pathname Unix socket lookup (`RESOLVE_UNIX`); only the
   app's writable directories grant it, so Wine can reach its own wineserver
   socket but not `/run/rustyos` broker sockets or another app's Wine server
@@ -142,8 +146,16 @@ security claim.
   read an approved file read-only, and loses that access after revoke. Apps
   still share uid 1000 with the session, there are no mount or user
   namespaces, system paths (`/etc`, `/proc`, `/sys`, tools) stay readable,
-  and Wine's seccomp filter is less strict than native (no signal or metadata
-  syscall denial). Wine needs its hard-coded `/tmp/.wine-<uid>` base, so
+  and Wine's seccomp filter differs from native only by allowing AF_UNIX
+  sockets for wineserver. QEMU smoke checks `signals=blocked metadata=blocked`
+  for Wine `hello-windows` in CLI and UI runs while `Hello-Windows.exe` and
+  the `Sleep-Windows.exe` timeout confirm Wine still works; only Wine was
+  runtime-tested, because no Darling or Waydroid/ADB runtime is bundled.
+  Windows APIs that depend on denied syscalls (for example setting file
+  times, attributes, or ownership, or signaling threads or other processes)
+  can fail with a permission error; the QEMU flow covers Wine startup and
+  console app runs, not those APIs. Wine needs its hard-coded
+  `/tmp/.wine-<uid>` base, so
   Wine apps get directory creation on `/tmp` (no file read/write), can list
   names under `/tmp/.wine-1000`, and can read/write only their own
   `server-<dev>-<ino>` directory there; native apps have no `/tmp` rule

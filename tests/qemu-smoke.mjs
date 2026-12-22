@@ -787,6 +787,9 @@ async function main() {
         await terminalCommand(`rustyos-run remove ${id}`, 15000);
       }
     }
+    if (!/RUSTYOS_APP_SANDBOX app=hello-windows profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=socket-unix signals=blocked metadata=blocked approved=0/.test(cleanSerial())) {
+      fail('Wine app did not report blocked signal/metadata syscall probes');
+    }
     const testDir = '/home/rusty/Documents/.rustyos-test';
     // AppImage is detected but not installable.
     await terminalCommand(
@@ -816,6 +819,9 @@ async function main() {
     );
     await terminalCommand(`rustyos-run install ${testDir}/SandboxProbe-1.0-linux.tar.gz`, 15000);
     await terminalCommand('rustyos-run run sandbox-probe', 20000);
+    if (!/RUSTYOS_APP_SANDBOX app=sandbox-probe profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=strict signals=blocked metadata=blocked approved=0/.test(cleanSerial())) {
+      fail('native installed app did not report blocked signal/metadata syscall probes');
+    }
     await terminalCommand(
       'test -e /home/rusty/Documents/rustyos-sandbox-write.txt',
       10000,
@@ -1123,8 +1129,14 @@ async function main() {
         // Check only serial output produced by this UI launch; the same marker
         // already appeared earlier for CLI launches.
         const launchedSerial = cleanSerial().slice(serialBeforeRun);
-        if (!launchedSerial.includes('RUSTYOS_APP_SANDBOX app=hello-rustyos profile=installed')) {
+        if (!/RUSTYOS_APP_SANDBOX app=hello-rustyos profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=strict signals=blocked metadata=blocked approved=0/.test(launchedSerial)) {
           fail('UI-launched app did not report the installed-app sandbox profile');
+        }
+      }
+      if (flow.id === 'hello-windows') {
+        const launchedSerial = cleanSerial().slice(serialBeforeRun);
+        if (!/RUSTYOS_APP_SANDBOX app=hello-windows profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=socket-unix signals=blocked metadata=blocked approved=0/.test(launchedSerial)) {
+          fail('UI-launched Wine app did not report blocked signal/metadata syscall probes');
         }
       }
       await screendump(flow.shot);

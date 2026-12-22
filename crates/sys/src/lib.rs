@@ -439,6 +439,108 @@ pub fn probe_seccomp_denied() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn expect_seccomp_eperm(result: libc::c_long, name: &str) -> io::Result<()> {
+    if result == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EPERM) {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            error.kind(),
+            format!("{name} probe failed with {error}, expected EPERM"),
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{name} probe was allowed"),
+    ))
+}
+
+/// Probe that the installed-app seccomp filter blocks `kill(self, 0)` and
+/// `tgkill(self, tid, 0)` with `EPERM`. Signal 0 checks permission and sends
+/// no signal, so the probe is harmless when a filter is missing.
+#[cfg(target_os = "linux")]
+pub fn probe_installed_app_signals_denied() -> io::Result<()> {
+    let pid = libc::c_long::from(std::process::id());
+    // SAFETY: gettid(2) takes no arguments and has no pointer preconditions.
+    let tid = unsafe { libc::syscall(SYS_GETTID as libc::c_long) };
+    if tid <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: kill(pid, 0) only performs a permission check and sends no signal.
+    let kill_rc = unsafe { libc::syscall(SYS_KILL as libc::c_long, pid, 0 as libc::c_long) };
+    expect_seccomp_eperm(kill_rc, "kill")?;
+    // SAFETY: tgkill(pid, tid, 0) only checks permission; signal 0 sends no signal.
+    let tgkill_rc =
+        unsafe { libc::syscall(SYS_TGKILL as libc::c_long, pid, tid, 0 as libc::c_long) };
+    expect_seccomp_eperm(tgkill_rc, "tgkill")?;
+    Ok(())
+}
+
+/// Non-Linux stub: there is no seccomp filter on the host.
+#[cfg(not(target_os = "linux"))]
+pub fn probe_installed_app_signals_denied() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "seccomp signal probe is only available on Linux",
+    ))
+}
+
+/// Probe that the installed-app seccomp filter blocks `fchmodat`,
+/// `fchmodat2`, and `utimensat` on an existing writable file with `EPERM`.
+#[cfg(target_os = "linux")]
+pub fn probe_installed_app_metadata_denied(path: &str) -> io::Result<()> {
+    const AT_FDCWD: libc::c_long = -100;
+    let c_path = c_string("probe path", path)?;
+    // SAFETY: c_path is a valid NUL-terminated path; fchmodat reads it during
+    // the call and has no other pointer preconditions.
+    let chmod_rc = unsafe {
+        libc::syscall(
+            SYS_FCHMODAT as libc::c_long,
+            AT_FDCWD,
+            c_path.as_ptr(),
+            0o600 as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
+    expect_seccomp_eperm(chmod_rc, "fchmodat")?;
+    // SAFETY: same arguments as fchmodat; fchmodat2 takes a flags word.
+    let chmod2_rc = unsafe {
+        libc::syscall(
+            SYS_FCHMODAT2 as libc::c_long,
+            AT_FDCWD,
+            c_path.as_ptr(),
+            0o600 as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
+    expect_seccomp_eperm(chmod2_rc, "fchmodat2")?;
+    let times = std::ptr::null::<libc::timespec>();
+    // SAFETY: c_path is a valid NUL-terminated path and a null times pointer
+    // asks utimensat to use the current time; both are valid for the call.
+    let utime_rc = unsafe {
+        libc::syscall(
+            SYS_UTIMENSAT as libc::c_long,
+            AT_FDCWD,
+            c_path.as_ptr(),
+            times,
+            0 as libc::c_long,
+        )
+    };
+    expect_seccomp_eperm(utime_rc, "utimensat")?;
+    Ok(())
+}
+
+/// Non-Linux stub: there is no seccomp filter on the host.
+#[cfg(not(target_os = "linux"))]
+pub fn probe_installed_app_metadata_denied(_path: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "seccomp metadata probe is only available on Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
 const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
 #[cfg(target_os = "linux")]
 const PR_SET_SECCOMP: libc::c_int = 22;
@@ -996,12 +1098,24 @@ fn session_seccomp_filter() -> Vec<BpfInstruction> {
     filter
 }
 
-/// Extra syscalls blocked for native installed apps: all socket calls,
-/// signals to other processes, and metadata changes (chmod/chown/times/xattrs)
-/// that Landlock does not mediate. Wine keeps AF_UNIX sockets for wineserver
-/// and uses the domain-check filter below.
+#[cfg(target_os = "linux")]
+const SYS_GETTID: u32 = 186;
 #[cfg(any(target_os = "linux", test))]
-const INSTALLED_APP_DENIED_SYSCALLS: &[u32] = &[
+const SYS_KILL: u32 = 62;
+#[cfg(any(target_os = "linux", test))]
+const SYS_TGKILL: u32 = 234;
+#[cfg(any(target_os = "linux", test))]
+const SYS_FCHMODAT: u32 = 268;
+#[cfg(any(target_os = "linux", test))]
+const SYS_UTIMENSAT: u32 = 280;
+#[cfg(any(target_os = "linux", test))]
+const SYS_FCHMODAT2: u32 = 452;
+
+/// Socket syscalls blocked for native installed apps. Wine and other
+/// runtime adapters use the AF_UNIX domain checks instead so wineserver can
+/// work, but inherit the signal and metadata denials below.
+#[cfg(any(target_os = "linux", test))]
+const INSTALLED_APP_SOCKET_SYSCALLS: &[u32] = &[
     41,  // socket
     42,  // connect
     43,  // accept
@@ -1017,33 +1131,45 @@ const INSTALLED_APP_DENIED_SYSCALLS: &[u32] = &[
     53,  // socketpair
     54,  // setsockopt
     55,  // getsockopt
-    62,  // kill
-    90,  // chmod
-    91,  // fchmod
-    92,  // chown
-    93,  // fchown
-    94,  // lchown
-    129, // rt_sigqueueinfo
-    132, // utime
-    188, // setxattr
-    189, // lsetxattr
-    190, // fsetxattr
-    197, // removexattr
-    198, // lremovexattr
-    199, // fremovexattr
-    200, // tkill
-    234, // tgkill
-    235, // utimes
-    260, // fchownat
-    261, // futimesat
-    268, // fchmodat
-    280, // utimensat
     288, // accept4
-    297, // rt_tgsigqueueinfo
     299, // recvmmsg
     307, // sendmmsg
-    424, // pidfd_send_signal
-    452, // fchmodat2
+];
+
+/// Signal syscalls blocked for every installed app, including same-process
+/// signals. The helper probes `kill` and `tgkill` after applying the filter.
+#[cfg(any(target_os = "linux", test))]
+const INSTALLED_APP_SIGNAL_SYSCALLS: &[u32] = &[
+    SYS_KILL,   // kill
+    129,        // rt_sigqueueinfo
+    200,        // tkill
+    SYS_TGKILL, // tgkill
+    297,        // rt_tgsigqueueinfo
+    424,        // pidfd_send_signal
+];
+
+/// Metadata syscalls blocked for every installed app because Landlock does
+/// not mediate permission, owner, time, or extended-attribute changes.
+#[cfg(any(target_os = "linux", test))]
+const INSTALLED_APP_METADATA_SYSCALLS: &[u32] = &[
+    90,            // chmod
+    91,            // fchmod
+    92,            // chown
+    93,            // fchown
+    94,            // lchown
+    132,           // utime
+    188,           // setxattr
+    189,           // lsetxattr
+    190,           // fsetxattr
+    197,           // removexattr
+    198,           // lremovexattr
+    199,           // fremovexattr
+    235,           // utimes
+    260,           // fchownat
+    261,           // futimesat
+    SYS_FCHMODAT,  // fchmodat
+    SYS_UTIMENSAT, // utimensat
+    SYS_FCHMODAT2, // fchmodat2
 ];
 
 #[cfg(any(target_os = "linux", test))]
@@ -1053,9 +1179,10 @@ const SYS_SOCKETPAIR: u32 = 53;
 #[cfg(any(target_os = "linux", test))]
 const AF_UNIX: u32 = 1;
 
-/// Seccomp layer for an installed app. Native apps deny all sockets, signals
-/// to other processes, and metadata syscalls. Wine-related backends allow only
-/// AF_UNIX sockets (for wineserver) and deny other socket domains.
+/// Seccomp layer for an installed app. Native apps deny all sockets, signal
+/// syscalls, and metadata syscalls. Wine-related backends allow only AF_UNIX
+/// sockets for wineserver and deny other socket domains, signal syscalls, and
+/// metadata syscalls.
 #[cfg(any(target_os = "linux", test))]
 fn installed_app_seccomp_filter(allow_unix_sockets: bool) -> Vec<BpfInstruction> {
     let mut filter = vec![
@@ -1065,6 +1192,15 @@ fn installed_app_seccomp_filter(allow_unix_sockets: bool) -> Vec<BpfInstruction>
         bpf_stmt(BPF_LD_W_ABS, 0),
     ];
     if allow_unix_sockets {
+        for list in [
+            INSTALLED_APP_SIGNAL_SYSCALLS,
+            INSTALLED_APP_METADATA_SYSCALLS,
+        ] {
+            for &nr in list {
+                filter.push(bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1));
+                filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM));
+            }
+        }
         for nr in [SYS_SOCKET, SYS_SOCKETPAIR] {
             filter.push(bpf_jump(BPF_JMP_JEQ_K, nr, 0, 3));
             filter.push(bpf_stmt(BPF_LD_W_ABS, 16));
@@ -1072,9 +1208,15 @@ fn installed_app_seccomp_filter(allow_unix_sockets: bool) -> Vec<BpfInstruction>
             filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM));
         }
     } else {
-        for &nr in INSTALLED_APP_DENIED_SYSCALLS {
-            filter.push(bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1));
-            filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM));
+        for list in [
+            INSTALLED_APP_SOCKET_SYSCALLS,
+            INSTALLED_APP_SIGNAL_SYSCALLS,
+            INSTALLED_APP_METADATA_SYSCALLS,
+        ] {
+            for &nr in list {
+                filter.push(bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1));
+                filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM));
+            }
         }
     }
     filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
@@ -1579,25 +1721,47 @@ mod tests {
     #[test]
     fn installed_app_seccomp_filters_shape() {
         let native = installed_app_seccomp_filter(false);
+        let native_denied = INSTALLED_APP_SOCKET_SYSCALLS.len()
+            + INSTALLED_APP_SIGNAL_SYSCALLS.len()
+            + INSTALLED_APP_METADATA_SYSCALLS.len();
         assert_eq!(
             native.len(),
-            INSTALLED_APP_DENIED_SYSCALLS.len() * 2 + 5,
+            native_denied * 2 + 5,
             "header, deny pairs, and allow"
         );
         for nr in [41u32, 53, 62, 90, 234, 280, 452] {
-            assert!(INSTALLED_APP_DENIED_SYSCALLS.contains(&nr), "{nr}");
-            assert!(
-                native.windows(2).any(|pair| {
-                    pair[0] == bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1)
-                        && pair[1] == bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM)
-                }),
-                "missing deny pair for {nr}"
-            );
+            assert!(native.windows(2).any(|pair| {
+                pair[0] == bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1)
+                    && pair[1] == bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM)
+            }));
         }
         assert_eq!(native.last(), Some(&bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW)));
         let wine = installed_app_seccomp_filter(true);
-        // Two domain checks (socket and socketpair): each loads args[0] and
-        // allows only AF_UNIX before the final allow.
+        let wine_denied =
+            INSTALLED_APP_SIGNAL_SYSCALLS.len() + INSTALLED_APP_METADATA_SYSCALLS.len();
+        assert_eq!(
+            wine.len(),
+            4 + 2 * 4 + wine_denied * 2 + 1,
+            "header, two socket domain checks, deny pairs, and allow"
+        );
+        for nr in [
+            62u32, 129, 200, 234, 297, 424, 90, 91, 92, 94, 132, 190, 235, 260, 268, 280, 452,
+        ] {
+            assert!(
+                INSTALLED_APP_SIGNAL_SYSCALLS.contains(&nr)
+                    || INSTALLED_APP_METADATA_SYSCALLS.contains(&nr),
+                "{nr}"
+            );
+            assert!(
+                wine.windows(2).any(|pair| {
+                    pair[0] == bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1)
+                        && pair[1] == bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM)
+                }),
+                "Wine filter is missing deny pair for {nr}"
+            );
+        }
+        // Wine keeps AF_UNIX socket/socketpair: two domain checks, each loads
+        // args[0] and allows only AF_UNIX.
         assert_eq!(
             wine.iter()
                 .filter(|ins| **ins == bpf_jump(BPF_JMP_JEQ_K, AF_UNIX, 1, 0))
@@ -1610,8 +1774,104 @@ mod tests {
                 .count(),
             2
         );
+        // Native socket syscalls are not denied individually in the Wine
+        // filter; the socket/socketpair domain checks guard them.
+        for nr in INSTALLED_APP_SOCKET_SYSCALLS {
+            assert!(
+                !wine
+                    .windows(2)
+                    .any(|pair| pair[0] == bpf_jump(BPF_JMP_JEQ_K, *nr, 0, 1)),
+                "Wine filter must not blanket-deny socket syscall {nr}"
+            );
+        }
         assert!(wine.len() < native.len());
         assert_eq!(wine.last(), Some(&bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW)));
+    }
+
+    fn run_installed_filter(filter: &[BpfInstruction], nr: u32, arch: u32, args: [u64; 2]) -> u32 {
+        let mut pc = 0usize;
+        let mut a = 0u32;
+        while pc < filter.len() {
+            let ins = filter[pc];
+            match ins.code {
+                BPF_LD_W_ABS => {
+                    a = match ins.k {
+                        0 => nr,
+                        4 => arch,
+                        16 => args[0] as u32,
+                        24 => args[1] as u32,
+                        other => panic!("unexpected load offset {other}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JMP_JEQ_K => {
+                    pc += 1 + if a == ins.k {
+                        usize::from(ins.jt)
+                    } else {
+                        usize::from(ins.jf)
+                    };
+                }
+                BPF_ALU_AND_K => {
+                    a &= ins.k;
+                    pc += 1;
+                }
+                BPF_RET_K => return ins.k,
+                other => panic!("unexpected opcode {other:#x}"),
+            }
+        }
+        panic!("seccomp filter fell off the end");
+    }
+
+    #[test]
+    fn installed_app_seccomp_filters_execute_expected_policy() {
+        let native = installed_app_seccomp_filter(false);
+        let wine = installed_app_seccomp_filter(true);
+        let allowed = SECCOMP_RET_ALLOW;
+        let denied = SECCOMP_RET_ERRNO | SYSCALL_EPERM;
+        let arch = AUDIT_ARCH_X86_64;
+        for filter in [&native, &wine] {
+            assert_eq!(run_installed_filter(filter, 39, arch, [0, 0]), allowed);
+            assert_eq!(
+                run_installed_filter(filter, 39, arch ^ 1, [0, 0]),
+                SECCOMP_RET_KILL_PROCESS
+            );
+            for nr in INSTALLED_APP_SIGNAL_SYSCALLS
+                .iter()
+                .chain(INSTALLED_APP_METADATA_SYSCALLS.iter())
+            {
+                assert_eq!(
+                    run_installed_filter(filter, *nr, arch, [0, 0]),
+                    denied,
+                    "syscall {nr} must be denied"
+                );
+            }
+        }
+        for nr in INSTALLED_APP_SOCKET_SYSCALLS {
+            assert_eq!(
+                run_installed_filter(&native, *nr, arch, [u64::from(AF_UNIX), 0]),
+                denied,
+                "native socket syscall {nr} must be denied"
+            );
+        }
+        for nr in [SYS_SOCKET, SYS_SOCKETPAIR] {
+            assert_eq!(
+                run_installed_filter(&wine, nr, arch, [u64::from(AF_UNIX), 0]),
+                allowed,
+                "Wine AF_UNIX socket syscall {nr} must be allowed"
+            );
+            for domain in [2u64, 10, 16] {
+                assert_eq!(
+                    run_installed_filter(&wine, nr, arch, [domain, 0]),
+                    denied,
+                    "Wine domain {domain} socket syscall {nr} must be denied"
+                );
+            }
+        }
+        // Wine needs connect/bind/send on its AF_UNIX sockets; only socket
+        // creation is domain-checked, while native denies every socket call.
+        assert_eq!(run_installed_filter(&wine, 42, arch, [0, 0]), allowed);
+        assert_eq!(run_installed_filter(&native, 42, arch, [0, 0]), denied);
+        assert_eq!(run_installed_filter(&wine, 60, arch, [0, 0]), allowed);
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1675,6 +1935,18 @@ mod tests {
         );
         assert_eq!(
             probe_seccomp_denied().expect_err("must fail").kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            probe_installed_app_signals_denied()
+                .expect_err("must fail")
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            probe_installed_app_metadata_denied("/tmp/probe")
+                .expect_err("must fail")
+                .kind(),
             io::ErrorKind::Unsupported
         );
     }

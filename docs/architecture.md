@@ -279,12 +279,16 @@ operations:
   locks. On Landlock ABI 9+ the installed-app ruleset also handles
   `RESOLVE_UNIX`, granted only by the app's writable directory rules, so
   pathname Unix socket connections to broker sockets or other Wine server
-  directories are denied. Native apps stack a
-  seccomp filter denying all sockets, signal syscalls (including same-process
-  signals), and `chmod`/`chown`/`utime`/xattr metadata syscalls; Wine and
-  other adapters allow AF_UNIX sockets only and keep signal/metadata syscalls. The helper probes `/dev/zero` and a home-root
-  write (both blocked), writes status `app=<id> profile=installed ...`, and
-  execs the app with `HOME`/`TMPDIR` inside the private temp folder. The app
+  directories are denied. Every installed app stacks a
+  seccomp filter denying signal syscalls (including same-process signals) and
+  `chmod`/`chown`/`utime`/xattr metadata syscalls. Native apps also deny all
+  sockets; Wine and other adapters allow only AF_UNIX sockets. The helper
+  probes `/dev/zero`, a home-root write, `kill`/`tgkill`, and
+  `fchmodat`/`fchmodat2`/`utimensat` under the live filter (all blocked),
+  writes status
+  `app=<id> profile=installed ... seccomp=<strict|socket-unix> signals=blocked
+  metadata=blocked ...`, and execs the app with `HOME`/`TMPDIR` inside the
+  private temp folder. The app
   runs in its own process, not inside the shell process. Parent/self-test logs
   use `RUSTYOS_APP_SANDBOX` and `RUSTYOS_APP_SANDBOX_SELFTEST ... profiles=6`.
   Files listing, reads, folder and file creation, renames, Trash moves, and

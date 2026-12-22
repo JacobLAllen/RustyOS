@@ -3274,6 +3274,36 @@ mod platform {
         Ok((base, server))
     }
 
+    /// Run the installed-app seccomp probes on a fresh file in the app's
+    /// writable temp folder. The per-PID name and `create_new` avoid following
+    /// a symlink the app could leave behind, and the file is always removed.
+    fn probe_installed_app_seccomp(
+        policy: &rustyos_shell::compat::LaunchPolicy,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        let probe_path = policy
+            .tmp_dir
+            .join(format!(".seccomp-probe-{}", std::process::id()));
+        let _ = fs::remove_file(&probe_path);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_path)
+            .map_err(|err| format!("create seccomp probe file: {err}"))?;
+        if let Err(err) = file.write_all(b"probe") {
+            let _ = fs::remove_file(&probe_path);
+            return Err(format!("write seccomp probe file: {err}"));
+        }
+        drop(file);
+        let probe_path_text = probe_path.to_string_lossy().to_string();
+        let signal_probe = rustyos_sys::probe_installed_app_signals_denied();
+        let metadata_probe = rustyos_sys::probe_installed_app_metadata_denied(&probe_path_text);
+        let _ = fs::remove_file(&probe_path);
+        signal_probe.map_err(|err| format!("signal probe failed: {err}"))?;
+        metadata_probe.map_err(|err| format!("metadata probe failed: {err}"))?;
+        Ok(())
+    }
+
     /// Apply a per-app Landlock profile and either run a native helper
     /// operation or exec a command. This is an additional layer over the
     /// already-hardened session; `terminal` keeps its strict device policy and
@@ -3434,6 +3464,20 @@ mod platform {
                 }
             }
         };
+        // Installed apps must also deny signal and metadata syscalls. Probe
+        // them under the live filter before exec; fail closed if any call is
+        // allowed or fails for a reason other than EPERM.
+        if let Some(policy) = installed_policy.as_ref() {
+            if let Err(error) = probe_installed_app_seccomp(policy) {
+                return app_sandbox_fail(
+                    &mut status_file,
+                    &format!(
+                        "app={} profile=installed probe-failed error=\"{error}\"",
+                        policy.app_id
+                    ),
+                );
+            }
+        }
         // Probe raw /dev access, which every app profile must deny.
         let probe = match fs::File::open("/dev/zero") {
             Ok(_) => "allowed",
@@ -3483,7 +3527,7 @@ mod platform {
         }
         let status_text = if let Some(policy) = installed_policy.as_ref() {
             format!(
-                "app={} profile=installed landlock_abi={} probe=/dev/zero:{probe} write={write_probe} seccomp={} approved={}\n",
+                "app={} profile=installed landlock_abi={} probe=/dev/zero:{probe} write={write_probe} seccomp={} signals=blocked metadata=blocked approved={}\n",
                 policy.app_id,
                 status.landlock_abi,
                 if policy.allow_unix_sockets {

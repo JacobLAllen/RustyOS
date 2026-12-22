@@ -10,9 +10,9 @@ records what was tried and the next concrete step. M0 history is kept in
   with software rendering".
 - **Status:** Open. The desktop boots and is interactive; measured time still
   misses the target on this host. Latest `test.iso` (2026-12-22 installed-sandbox
-  build) reached desktop-ready at 23,740 ms under the same TCG
-  profile (Rust init 17,228 ms; first frame render 182.48 ms, present 87.83 ms;
-  persistence reboot 23,102 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
+  build) reached desktop-ready at 23,050 ms under the same TCG
+  profile (Rust init 16,455 ms; first frame render 172.72 ms, present 98.38 ms;
+  persistence reboot 29,604 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
   the bundled Wine runtime and raises pre-init and boot time. Earlier
   2026-12-19 numbers below remain historical.
 - **Evidence (2026-12-18, Windows host, official QEMU 11.1.0 installer in a
@@ -562,14 +562,19 @@ records what was tried and the next concrete step. M0 history is kept in
     private `/tmp/rustyos-apps/<id>` temp folder are writable (plus the Wine
     prefix and the app's own `/tmp/.wine-1000/server-<dev>-<ino>` directory for
     Wine; Wine also gets `/tmp` directory creation only and base name reads),
-    and `rustyos-run approve/revoke` control read-only home files. Native apps
-    deny sockets, signal syscalls (including same-process signals), and
-    metadata syscalls with seccomp; Wine allows only AF_UNIX sockets. On
-    Landlock ABI 9+ the installed-app layer also handles `RESOLVE_UNIX`,
-    granted only on writable app paths. QEMU smoke runs
-    `SandboxProbe-1.0-linux.tar.gz` to check blocked reads, writes, chmod,
-    manifest writes, and `/tmp` reads, own-folder/private-temp writes, and
-    approved-file read-only access before and after revoke.
+    and `rustyos-run approve/revoke` control read-only home files. Every
+    installed app denies signal syscalls (including same-process signals) and
+    metadata syscalls with seccomp; native apps also deny all sockets, while
+    Wine and other adapters allow only AF_UNIX sockets. The helper probes
+    `kill`/`tgkill`, `fchmodat`/`fchmodat2`/`utimensat`, `/dev/zero`, and a
+    home-root write under the live filter. On Landlock ABI 9+ the installed-app layer also
+    handles `RESOLVE_UNIX`, granted only on writable app paths. QEMU smoke
+    runs `SandboxProbe-1.0-linux.tar.gz` to check blocked reads, writes,
+    chmod, manifest writes, and `/tmp` reads, own-folder/private-temp writes,
+    approved-file read-only access before and after revoke, and the helper's
+    `signals=blocked metadata=blocked` status for the native probe app and Wine
+    `hello-windows` in CLI and UI runs while Wine still runs `Hello-Windows.exe`
+    and times out `Sleep-Windows.exe`.
   - Broker failure VM tests use `rustyos.test=broker-disconnect` (broker exits
     after frame 1 ACK; session logs `WARN: broker input channel closed; exiting
     session` and `RUSTYOS_SESSION_EXIT code=Some(12)`),
@@ -590,8 +595,11 @@ records what was tried and the next concrete step. M0 history is kept in
     per-app Landlock + seccomp policies, but they still run as uid 1000 with
     no mount or user namespaces; system paths (`/etc`, `/proc`, `/sys`, tools)
     stay readable; Wine apps get `/tmp` directory creation, can list shared
-    Wine base names, and have a weaker seccomp filter (AF_UNIX sockets only,
-    no signal or metadata syscall denial).
+    Wine base names, and allow AF_UNIX sockets for wineserver, while denying
+    signal and metadata syscalls like native apps. Wine was runtime-tested
+    with this filter; Windows APIs that need denied metadata or signal
+    syscalls can fail with a permission error, and no Darling or Waydroid/ADB
+    runtime is bundled to test those adapters.
 - **Remaining gaps:** no mount namespaces or separate app users for installed
   apps; no multi-user/login manager or service supervision; no Wayland/GPU
   stack. Calculator/Gallery profiles have no app file work routed through
@@ -601,8 +609,8 @@ records what was tried and the next concrete step. M0 history is kept in
   shared-memory zero-copy or damage regions). The session Landlock+seccomp
   policy is not isolation against a hostile user inside the allowed
   home/tmp/channel surface, and the seccomp filter remains a denylist.
-- **Next step:** add mount namespaces and separate app users, tighten the
-  Wine filter, move to a minimal seccomp allowlist, replace the frame file
+- **Next step:** add mount namespaces and separate app users, move to a
+  minimal seccomp allowlist, replace the frame file
   with a shared-memory buffer protocol with damage regions, add a multi-user
   authentication service and service supervision, and click-test the restore
   UI.
