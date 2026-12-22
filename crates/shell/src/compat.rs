@@ -25,9 +25,9 @@ use archive::{
     set_executable,
 };
 pub use archive::{
-    test_android_apk, test_bad_appimage, test_darwin_dmg, test_msi_package, test_sleep_windows_exe,
-    welcome_alpine_package, welcome_package, welcome_rpm_package, welcome_windows_exe,
-    welcome_xz_package, welcome_zstd_package,
+    sandbox_probe_package, test_android_apk, test_bad_appimage, test_darwin_dmg, test_msi_package,
+    test_sleep_windows_exe, welcome_alpine_package, welcome_package, welcome_rpm_package,
+    welcome_windows_exe, welcome_xz_package, welcome_zstd_package,
 };
 pub use formats::{detect_bytes, ApkManifestInfo, Backend, PackageFormat, MAX_PACKAGE_BYTES};
 use formats::{
@@ -101,6 +101,20 @@ pub struct InstalledApp {
     /// Package identifier (Debian/RPM/Alpine name or Android package id).
     pub package: String,
     pub notes: Vec<String>,
+    /// User-approved home files, relative to the home folder (read-only).
+    pub approved_files: Vec<String>,
+}
+
+/// Launch policy read from an installed app's manifest for the sandbox helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchPolicy {
+    pub app_id: String,
+    pub app_dir: PathBuf,
+    pub files_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub wine_prefix: Option<PathBuf>,
+    pub approved_reads: Vec<PathBuf>,
+    pub allow_unix_sockets: bool,
 }
 
 /// Result of launching an installed app.
@@ -298,6 +312,9 @@ fn write_manifest(app_dir: &Path, app: &InstalledApp) -> Result<(), String> {
     for note in &app.notes {
         line("note", note);
     }
+    for path in &app.approved_files {
+        line("allow", path);
+    }
     fs::write(manifest_path(app_dir), text).map_err(|error| format!("write app manifest: {error}"))
 }
 
@@ -318,6 +335,7 @@ fn parse_manifest(text: &str) -> Result<InstalledApp, String> {
     let mut package = String::new();
     let mut args = Vec::new();
     let mut notes = Vec::new();
+    let mut approved_files = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
@@ -355,6 +373,15 @@ fn parse_manifest(text: &str) -> Result<InstalledApp, String> {
             "arg" => args.push(value.to_string()),
             "package" => package = value.trim().to_string(),
             "note" => notes.push(value.trim().to_string()),
+            "allow" => {
+                let value = value.trim();
+                let rel = safe_rel_path(value)
+                    .ok_or_else(|| "unsafe approved path in manifest".to_string())?;
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel.split('/').next() != Some(APPS_DIR) && !approved_files.contains(&rel) {
+                    approved_files.push(rel);
+                }
+            }
             _ => {}
         }
     }
@@ -380,6 +407,7 @@ fn parse_manifest(text: &str) -> Result<InstalledApp, String> {
         args,
         package,
         notes,
+        approved_files,
     })
 }
 
@@ -726,14 +754,184 @@ pub fn remove_installed(home: &Path, query: &str) -> Result<InstalledApp, String
             let _ = remove_path(&prefix);
         }
     }
+    let tmp = app_tmp_dir(&app.id);
+    if tmp.exists() {
+        let _ = remove_path(&tmp);
+    }
     Ok(app)
+}
+
+/// Temporary root for installed-app files. The guest and Unix hosts use
+/// `/tmp`, independent of `TMPDIR`, so the launcher and sandbox helper agree.
+fn tmp_base(name: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/tmp").join(name)
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(name)
+    }
+}
+
+/// Private temporary folder for one installed app.
+pub fn app_tmp_dir(app_id: &str) -> PathBuf {
+    tmp_base("rustyos-apps").join(app_id)
 }
 
 /// Wine prefixes are large (~230 MiB), while the default persistent home disk
 /// is 64 MiB. Keep each generated prefix on the writable tmpfs under /tmp;
 /// installed app files stay in `~/Applications`.
 fn wine_prefix_dir(app_id: &str) -> PathBuf {
-    std::env::temp_dir().join("rustyos-wine").join(app_id)
+    tmp_base("rustyos-wine").join(app_id)
+}
+
+fn approved_relative_path(home: &Path, path: &Path, require_file: bool) -> Result<String, String> {
+    let home_canon =
+        fs::canonicalize(home).map_err(|error| format!("resolve home folder: {error}"))?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        home.join(path)
+    };
+    let resolved = if candidate.exists() {
+        fs::canonicalize(&candidate)
+            .map_err(|error| format!("resolve {}: {error}", candidate.display()))?
+    } else if require_file {
+        return Err(format!("file does not exist: {}", candidate.display()));
+    } else {
+        // Revoke can name a file that was deleted after approval. Canonicalize
+        // the nearest existing ancestor, then append the missing names so the
+        // result has the same prefix form as the canonical home.
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut ancestor = candidate.clone();
+        while !ancestor.exists() {
+            let Some(name) = ancestor.file_name().map(|name| name.to_os_string()) else {
+                break;
+            };
+            suffix.push(name);
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            ancestor = parent.to_path_buf();
+        }
+        let mut resolved = fs::canonicalize(&ancestor).unwrap_or(ancestor);
+        for name in suffix.iter().rev() {
+            resolved.push(name);
+        }
+        resolved
+    };
+    if !resolved.starts_with(&home_canon) {
+        return Err("approved path must be inside your home folder".to_string());
+    }
+    let relative = resolved
+        .strip_prefix(&home_canon)
+        .map_err(|_| "approved path must be inside your home folder".to_string())?;
+    let text = relative.to_string_lossy().replace('\\', "/");
+    let safe = safe_rel_path(&text).ok_or_else(|| "approved path is not safe".to_string())?;
+    let safe_text = safe.to_string_lossy().replace('\\', "/");
+    if safe_text.split('/').next() == Some(APPS_DIR) {
+        return Err("cannot approve files inside Applications".to_string());
+    }
+    if require_file && !resolved.is_file() {
+        return Err("only regular files can be approved".to_string());
+    }
+    Ok(safe_text)
+}
+
+/// Approve read-only access to one home file for an installed app. The path
+/// must be a regular file inside the user's home and outside `Applications`.
+/// The approval is stored in the app manifest and takes effect on next launch.
+pub fn approve_path(home: &Path, query: &str, path: &Path) -> Result<InstalledApp, String> {
+    let mut app = find_installed(home, query)
+        .ok_or_else(|| format!("installed app '{query}' was not found"))?;
+    let relative = approved_relative_path(home, path, true)?;
+    if !app.approved_files.contains(&relative) {
+        app.approved_files.push(relative);
+        app.approved_files.sort();
+    }
+    let dir = home.join(APPS_DIR).join(&app.id);
+    write_manifest(&dir, &app)?;
+    Ok(app)
+}
+
+/// Revoke a previously approved file from an installed app's manifest.
+pub fn revoke_path(home: &Path, query: &str, path: &Path) -> Result<InstalledApp, String> {
+    let mut app = find_installed(home, query)
+        .ok_or_else(|| format!("installed app '{query}' was not found"))?;
+    let relative = approved_relative_path(home, path, false)?;
+    let before = app.approved_files.len();
+    app.approved_files.retain(|item| item != &relative);
+    if app.approved_files.len() == before {
+        return Err(format!("path is not approved for {}: {relative}", app.name));
+    }
+    let dir = home.join(APPS_DIR).join(&app.id);
+    write_manifest(&dir, &app)?;
+    Ok(app)
+}
+
+/// Read the launch policy for an installed app. The sandbox helper calls this
+/// before it restricts itself, so only approvals stored in the manifest (not
+/// caller-supplied paths) become read-only rules.
+pub fn launch_policy(home: &Path, app_id: &str) -> Result<LaunchPolicy, String> {
+    if !valid_id(app_id) {
+        return Err("installed app has an invalid id".to_string());
+    }
+    let home_canon =
+        fs::canonicalize(home).map_err(|error| format!("resolve home folder: {error}"))?;
+    let apps_canon = fs::canonicalize(home_canon.join(APPS_DIR))
+        .map_err(|error| format!("resolve Applications folder: {error}"))?;
+    let app = find_installed(home, app_id)
+        .filter(|candidate| candidate.id == app_id)
+        .ok_or_else(|| format!("installed app '{app_id}' was not found"))?;
+    let app_dir = fs::canonicalize(apps_canon.join(&app.id))
+        .map_err(|error| format!("resolve app folder: {error}"))?;
+    if !app_dir.starts_with(&apps_canon) || app_dir == apps_canon {
+        return Err("app folder escapes Applications".to_string());
+    }
+    let files_dir = fs::canonicalize(app_dir.join("files"))
+        .map_err(|error| format!("resolve app files folder: {error}"))?;
+    if !files_dir.starts_with(&app_dir) {
+        return Err("app files folder escapes app folder".to_string());
+    }
+    let mut approved_reads = Vec::new();
+    for relative in &app.approved_files {
+        let Some(rel) = safe_rel_path(relative) else {
+            continue;
+        };
+        let path = home_canon.join(rel);
+        let Ok(resolved) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !resolved.starts_with(&home_canon) {
+            continue;
+        }
+        let Ok(stripped) = resolved.strip_prefix(&home_canon) else {
+            continue;
+        };
+        if stripped
+            .to_string_lossy()
+            .replace('\\', "/")
+            .split('/')
+            .next()
+            == Some(APPS_DIR)
+        {
+            continue;
+        }
+        if !resolved.is_file() || approved_reads.contains(&resolved) {
+            continue;
+        }
+        approved_reads.push(resolved);
+    }
+    Ok(LaunchPolicy {
+        app_id: app.id.clone(),
+        app_dir,
+        files_dir,
+        tmp_dir: app_tmp_dir(&app.id),
+        wine_prefix: (app.backend == Backend::Wine).then(|| wine_prefix_dir(&app.id)),
+        approved_reads,
+        allow_unix_sockets: app.backend != Backend::Native,
+    })
 }
 
 // ---------- Installation ----------
@@ -1101,6 +1299,7 @@ pub fn install_package(home: &Path, source: &Path) -> Result<InstalledApp, Strin
             args: payload.args,
             package: payload.package,
             notes: payload.notes,
+            approved_files: Vec::new(),
         };
         write_manifest(&staging, &app)?;
         Ok(app)
@@ -1224,14 +1423,32 @@ fn preflight_native_executable(path: &Path) -> Result<(), String> {
     Err("installed entry is not an executable ELF file or script".to_string())
 }
 
-fn build_launch_command(home: &Path, program: &Path, args: &[String], cwd: &Path) -> Command {
-    let mut command = if Path::new("/init").exists() && Path::new("/etc/rustyos-release").exists() {
+fn installed_helper_available() -> bool {
+    Path::new("/init").exists() && Path::new("/etc/rustyos-release").exists()
+}
+
+fn helper_launch_args(app_id: &str, program: &Path, args: &[String]) -> Vec<String> {
+    let mut out = vec![
+        "--app-sandbox".to_string(),
+        "installed".to_string(),
+        app_id.to_string(),
+        program.to_string_lossy().to_string(),
+    ];
+    out.extend(args.iter().cloned());
+    out
+}
+
+fn build_launch_command(
+    home: &Path,
+    app_id: &str,
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+) -> Command {
+    let helper = installed_helper_available();
+    let mut command = if helper {
         let mut command = Command::new("/init");
-        command
-            .arg("--app-sandbox")
-            .arg("compat")
-            .arg(program)
-            .args(args);
+        command.args(helper_launch_args(app_id, program, args));
         command
     } else {
         let mut command = Command::new(program);
@@ -1243,6 +1460,12 @@ fn build_launch_command(home: &Path, program: &Path, args: &[String], cwd: &Path
         .env("HOME", home)
         .env("PATH", "/bin:/sbin:/usr/bin:/usr/sbin")
         .env("TERM", "dumb");
+    if helper {
+        let tmp = app_tmp_dir(app_id);
+        command
+            .env("TMPDIR", tmp.join("tmp"))
+            .env("HOME", tmp.join("home"));
+    }
     command
 }
 
@@ -1390,7 +1613,7 @@ pub fn launch_installed(home: &Path, query: &str) -> Result<LaunchOutcome, Strin
         Backend::Native => {
             let program = native_executable_path(&app_dir, &app)?;
             preflight_native_executable(&program)?;
-            let mut command = build_launch_command(home, &program, &app.args, &files_dir);
+            let mut command = build_launch_command(home, &app.id, &program, &app.args, &files_dir);
             command.env("PATH", native_path(&files_dir));
             let (exit_code, timed_out, output) = run_bounded(command, LAUNCH_TIMEOUT)?;
             let ok = !timed_out && exit_code == Some(0);
@@ -1424,7 +1647,7 @@ pub fn launch_installed(home: &Path, query: &str) -> Result<LaunchOutcome, Strin
             fs::create_dir_all(&prefix).map_err(|error| format!("create Wine prefix: {error}"))?;
             let payload_text = payload.to_string_lossy().to_string();
             let args = vec![payload_text];
-            let mut command = build_launch_command(home, &runtime, &args, &files_dir);
+            let mut command = build_launch_command(home, &app.id, &runtime, &args, &files_dir);
             command
                 .env("WINEPREFIX", &prefix)
                 .env("WINEDEBUG", "-all")
@@ -1447,7 +1670,7 @@ pub fn launch_installed(home: &Path, query: &str) -> Result<LaunchOutcome, Strin
             })?;
             let payload = staged_payload_path(&app_dir, &app)?;
             let args = vec![payload.to_string_lossy().to_string()];
-            let command = build_launch_command(home, &runtime, &args, &files_dir);
+            let command = build_launch_command(home, &app.id, &runtime, &args, &files_dir);
             let (exit_code, timed_out, output) = run_bounded(command, LAUNCH_TIMEOUT)?;
             let ok = !timed_out && exit_code == Some(0);
             Ok(outcome(exit_code, timed_out, output, ok))
@@ -1492,7 +1715,7 @@ pub fn launch_installed(home: &Path, query: &str) -> Result<LaunchOutcome, Strin
             let mut all_ok = true;
             let mut any_timeout = false;
             for args in commands {
-                let command = build_launch_command(home, &runtime, &args, &files_dir);
+                let command = build_launch_command(home, &app.id, &runtime, &args, &files_dir);
                 let (exit_code, timed_out, output) = run_bounded(command, LAUNCH_TIMEOUT)?;
                 if !output.is_empty() {
                     if !combined.is_empty() {

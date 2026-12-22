@@ -9,10 +9,10 @@ records what was tried and the next concrete step. M0 history is kept in
 - **Blocks:** boot-time target "QEMU boots to a graphical desktop in under 5 s
   with software rendering".
 - **Status:** Open. The desktop boots and is interactive; measured time still
-  misses the target on this host. Latest `test.iso` (2026-12-22 App Installer
-  follow-up build) reached desktop-ready at 20,383 ms under the same TCG
-  profile (Rust init 14,090 ms; first frame render 163.27 ms, present 87.74 ms;
-  persistence reboot 23,970 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
+  misses the target on this host. Latest `test.iso` (2026-12-22 installed-sandbox
+  build) reached desktop-ready at 23,740 ms under the same TCG
+  profile (Rust init 17,228 ms; first frame render 182.48 ms, present 87.83 ms;
+  persistence reboot 23,102 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
   the bundled Wine runtime and raises pre-init and boot time. Earlier
   2026-12-19 numbers below remain historical.
 - **Evidence (2026-12-18, Windows host, official QEMU 11.1.0 installer in a
@@ -450,8 +450,9 @@ records what was tried and the next concrete step. M0 history is kept in
 
 - **Blocks:** full privilege-separation, login, and sandbox claims.
 - **Status:** Partially addressed. A single-user lock screen, a uid 1001
-  display/input broker, and Landlock profiles for all six apps exist; mount
-  namespaces, separate app processes, multi-user/login service, and service
+  display/input broker, Landlock profiles for all six apps, and a dedicated
+  per-app sandbox process with Landlock + seccomp for installed apps exist;
+  mount namespaces, separate app users, multi-user/login service, and service
   supervision remain open.
 - **Current state:** the default desktop no longer runs inside the root PID 1
   process. PID 1 keeps privileged boot work (mounts, modules, `/home`,
@@ -555,7 +556,20 @@ records what was tried and the next concrete step. M0 history is kept in
     Calculator and Gallery profiles are only exercised by the self-test
     because those apps perform no file I/O. Boot logs
     `RUSTYOS_APP_SANDBOX_SELFTEST profile=<name> ...`, and
-    `RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=6`.
+    `RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=6`. Installed apps run
+    through a separate `--app-sandbox installed <id>` helper process: the app
+    root and manifest are read-only, only `Applications/<id>/files` and the
+    private `/tmp/rustyos-apps/<id>` temp folder are writable (plus the Wine
+    prefix and the app's own `/tmp/.wine-1000/server-<dev>-<ino>` directory for
+    Wine; Wine also gets `/tmp` directory creation only and base name reads),
+    and `rustyos-run approve/revoke` control read-only home files. Native apps
+    deny sockets, signal syscalls (including same-process signals), and
+    metadata syscalls with seccomp; Wine allows only AF_UNIX sockets. On
+    Landlock ABI 9+ the installed-app layer also handles `RESOLVE_UNIX`,
+    granted only on writable app paths. QEMU smoke runs
+    `SandboxProbe-1.0-linux.tar.gz` to check blocked reads, writes, chmod,
+    manifest writes, and `/tmp` reads, own-folder/private-temp writes, and
+    approved-file read-only access before and after revoke.
   - Broker failure VM tests use `rustyos.test=broker-disconnect` (broker exits
     after frame 1 ACK; session logs `WARN: broker input channel closed; exiting
     session` and `RUSTYOS_SESSION_EXIT code=Some(12)`),
@@ -570,22 +584,25 @@ records what was tried and the next concrete step. M0 history is kept in
     code 12). PID 1 then logs `RUSTYOS_NO_FRAMEBUFFER: continuing to shell`,
     runs the shell self-test, and powers off. Both post-frame failure paths
     are VM-tested.
-  - These are per-operation file-access profiles inside the session process,
-    not separate app processes, mount namespaces, or a Wayland client
-    boundary. App UI state, uid 1000, `/home/rusty`, and `/tmp` remain shared;
-    the shell process still does some non-helper file work and reads/writes
-    through the session policy.
-- **Remaining gaps:** no mount namespaces, separate per-app processes, or
-  per-app seccomp profiles; no multi-user/login manager or service
-  supervision; no Wayland/GPU stack. Calculator/Gallery profiles have no app
-  file work routed through them, and the Settings restore button is not
-  clicked in QEMU. The broker is a single fixed-protocol client loop, shares
-  gid 1000 and device DAC group access with the session user, and uses a
-  full-frame file copy (not shared-memory zero-copy or damage regions). The
-  session Landlock+seccomp policy is not isolation against a hostile user
-  inside the allowed home/tmp/channel surface, and the seccomp filter remains
-  a denylist.
-- **Next step:** run each app with its own process, add mount namespaces and
-  a minimal seccomp allowlist, replace the frame file with a shared-memory
-  buffer protocol with damage regions, add a multi-user authentication
-  service and service supervision, and click-test the restore UI.
+  - The six built-in app profiles are per-operation file-access profiles inside
+    the session process, not separate app processes, mount namespaces, or a
+    Wayland client boundary. Installed apps have separate helper processes and
+    per-app Landlock + seccomp policies, but they still run as uid 1000 with
+    no mount or user namespaces; system paths (`/etc`, `/proc`, `/sys`, tools)
+    stay readable; Wine apps get `/tmp` directory creation, can list shared
+    Wine base names, and have a weaker seccomp filter (AF_UNIX sockets only,
+    no signal or metadata syscall denial).
+- **Remaining gaps:** no mount namespaces or separate app users for installed
+  apps; no multi-user/login manager or service supervision; no Wayland/GPU
+  stack. Calculator/Gallery profiles have no app file work routed through
+  them, and the Settings restore button is not clicked in QEMU. The broker is
+  a single fixed-protocol client loop, shares gid 1000 and device DAC group
+  access with the session user, and uses a full-frame file copy (not
+  shared-memory zero-copy or damage regions). The session Landlock+seccomp
+  policy is not isolation against a hostile user inside the allowed
+  home/tmp/channel surface, and the seccomp filter remains a denylist.
+- **Next step:** add mount namespaces and separate app users, tighten the
+  Wine filter, move to a minimal seccomp allowlist, replace the frame file
+  with a shared-memory buffer protocol with damage regions, add a multi-user
+  authentication service and service supervision, and click-test the restore
+  UI.

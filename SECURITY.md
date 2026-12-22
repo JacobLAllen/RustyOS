@@ -90,9 +90,10 @@ security claim.
   only the broker opens them. `/dev/zero` is probed blocked (a non-permission
   error fails the probe) and the helper status is logged as
   `RUSTYOS_APP_SANDBOX`. The same helper supports additive `files`, `notes`,
-  `settings`, `calculator`, `gallery`, and `compat` profiles; `compat` is an
-  alias for the Terminal Landlock rules used to launch installed apps and
-  runtime adapters (it is not in the six-profile boot self-test list). Files may write only
+  `settings`, `calculator`, `gallery`, and `compat` profiles; `compat` is a
+  legacy alias for the Terminal Landlock rules kept for manual use (it is not
+  in the six-profile boot self-test list). App Installer and `rustyos-run`
+  use the stricter `installed` profile described below. Files may write only
   `/home/rusty`, Notes only `Documents`/`Projects`, Settings only
   `.config/rustyos`, and Calculator/Gallery are read-only; all keep
   `/dev/null` and deny raw `/dev`.   Files listing, reading, folder/file creation,
@@ -113,30 +114,61 @@ security claim.
   checksums are not verified; `.deb`, `.rpm`, and Alpine `.apk` probes and
   installed manifests include the note `Package signatures are not verified.`
   Installed apps and runtime
-  adapters launch through `/init --app-sandbox compat`, which applies the
-  Terminal Landlock rules (read/write on `/home/rusty` and `/tmp`, `/dev/null`
-  only from `/dev`, raw devices denied); native launches stop after 12
-  seconds, Wine launches after 120 seconds, and launches capture at most
-  64 KiB of output. The initramfs bundles x86-64 Wine 11.21 (Alpine v3.25)
-  for 64-bit console `.exe` apps; 32-bit `.exe` files are rejected. `.msi`
-  packages are staged only; launch is disabled and returns a clear error
-  because `wine msiexec /i` on a stub compound file ended the desktop session
-  during testing. QEMU smoke checks the disabled-launch error (CLI exit 1)
-  and removal; real MSI installs are not supported. A timed-out Wine launch
-  kills the direct launcher
-  and stops waiting for its pipes after a short grace period; QEMU smoke runs
-  a 10-minute sleeper to verify the 120 s timeout marker, and helper processes
+  adapters launch through `/init --app-sandbox installed <id> <program> ...`
+  in a dedicated helper process per app. The helper reads the app manifest,
+  then stacks an additive Landlock layer over the session policy: the app
+  root and manifest are read-only, only `Applications/<id>/files` and the
+  private `/tmp/rustyos-apps/<id>` temp folder are writable (plus
+  `/tmp/rustyos-wine/<id>` and the app's own Wine server directory
+  `/tmp/.wine-1000/server-<dev>-<ino>` for Wine), the app's `HOME` and
+  `TMPDIR` point inside that private temp folder, `/dev/null` is the only
+  device, and other
+  home files are blocked except files the user approved with
+  `rustyos-run approve <app> <file>` (stored in the manifest as `allow=`
+  entries, limited to regular files inside the home folder outside
+  `Applications`, read-only, and revoked with `rustyos-run revoke` or a
+  reinstall). Native apps also install a seccomp filter that denies all
+  sockets, signal syscalls (`kill`, `tkill`, `tgkill`, and related calls,
+  including same-process signals), and metadata syscalls not mediated by
+  Landlock (`chmod`, `chown`, `utime`, xattrs); Wine and other adapters allow
+  only AF_UNIX sockets. On kernels with Landlock ABI 9+, the installed-app
+  ruleset also handles pathname Unix socket lookup (`RESOLVE_UNIX`); only the
+  app's writable directories grant it, so Wine can reach its own wineserver
+  socket but not `/run/rustyos` broker sockets or another app's Wine server
+  directory. QEMU
+  smoke runs `SandboxProbe-1.0-linux.tar.gz` and checks that a sandboxed app
+  cannot read, write, or chmod other home files, cannot write its manifest or
+  another `/tmp` path, can write its own folder and private temp folder, can
+  read an approved file read-only, and loses that access after revoke. Apps
+  still share uid 1000 with the session, there are no mount or user
+  namespaces, system paths (`/etc`, `/proc`, `/sys`, tools) stay readable,
+  and Wine's seccomp filter is less strict than native (no signal or metadata
+  syscall denial). Wine needs its hard-coded `/tmp/.wine-<uid>` base, so
+  Wine apps get directory creation on `/tmp` (no file read/write), can list
+  names under `/tmp/.wine-1000`, and can read/write only their own
+  `server-<dev>-<ino>` directory there; native apps have no `/tmp` rule
+  beyond their private folder. A legacy `compat` helper profile (Terminal Landlock
+  rules) remains available for manual use but App Installer does not use it.
+  Native launches stop after 12 seconds, Wine launches after 120 seconds,
+  and launches capture at most 64 KiB of output. The initramfs bundles
+  x86-64 Wine 11.21 (Alpine v3.25) for 64-bit console `.exe` apps; 32-bit
+  `.exe` files are rejected. `.msi` packages are staged only; launch is
+  disabled and returns a clear error because `wine msiexec /i` on a stub
+  compound file ended the desktop session during testing. QEMU smoke checks
+  the disabled-launch error (CLI exit 1) and removal; real MSI installs are
+  not supported. A timed-out Wine launch kills the direct launcher and stops
+  waiting for its pipes after a short grace period; QEMU smoke runs a
+  10-minute sleeper to verify the 120 s timeout marker, and helper processes
   such as `wineserver` can stay alive until app removal or reboot. macOS
   `.dmg` and Android `.apk` packages are only validated and staged; no
   Darling or Waydroid/ADB runtime is bundled, and QEMU smoke checks that
   launch fails cleanly without them. Wine prefixes are created under
-  `/tmp/rustyos-wine/<id>` in writable tmpfs and removed with the app. Wine
+  `/tmp/rustyos-wine/<id>` in writable tmpfs and removed with the app; its
+  server socket and lock live in `/tmp/.wine-1000/server-<dev>-<ino>`
+  (removed only when `/tmp` is cleared). Wine
   is a large third-party LGPL runtime with its own security history; only
   x86-64 console apps were verified, with no display server, fonts, or
-  network. Installed apps still share uid 1000, `/home`, and `/tmp` with the
-  session: `compat` narrows file access and blocks raw devices, but it is not
-  a separate process sandbox, user, or namespace, and an installed app can
-  modify user files in `/home/rusty` and `/tmp`.
+  network.
 - The built-in **Terminal** app checks its effective UID from
   `/proc/self/status`. In the default non-root session it runs
   `/bin/busybox sh -c <cmd>` directly as `rusty`; BusyBox
@@ -276,15 +308,19 @@ security claim.
   128 MiB decompressed, and an over-limit xz child process is killed. macOS and Android packages show a Missing-runtime error until
   a compatible executable is placed under
   `~/.local/share/rustyos/runtimes/<engine>/bin/` or a system path; such a
-  runtime is user-supplied and executes with the same `compat` Landlock rules
-  and uid 1000 as other installed apps. Most GUI and dependency-heavy apps
-  will not run without a display server or network.
-- No mount namespace, separate per-app processes, multi-user login service,
-  or service supervision. The desktop session and Terminal run as non-root
-  `rusty` under session-wide Landlock + seccomp and share uid,
-  `/home/rusty`, and `/tmp`; per-app Landlock profiles are additive helper
-  operations, not separate processes, and Calculator/Gallery have no file
-  work routed through them. The uid 1001 broker owns display/input devices,
+  runtime is user-supplied and executes through the same `installed` helper
+  profile and uid 1000 as other installed apps (adapters use the AF_UNIX-only
+  socket filter). Most GUI and dependency-heavy apps will not run without a
+  display server or network.
+- No mount namespace, separate app users, multi-user login service, or service
+  supervision. Installed apps run in their own helper process
+  (`--app-sandbox installed`) with per-app Landlock + seccomp policies, but
+  they share uid 1000 with the desktop session and Terminal; there are no
+  user namespaces. The desktop session and Terminal run as non-root `rusty`
+  under session-wide Landlock + seccomp and share uid, `/home/rusty`, and
+  `/tmp`; the six static built-in app profiles are additive helper operations
+  in the session, and Calculator/Gallery have no file work routed through
+  them. The uid 1001 broker owns display/input devices,
   shares gid 1000 and `root:rusty` `0660` device DAC access, and exposes
   checksummed full-frame file transfers plus input over Unix sockets. The
   session has no broad `/dev` rule (only `/dev/null` and `/run/rustyos`). The

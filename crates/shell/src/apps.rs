@@ -1606,6 +1606,12 @@ impl InstallerState {
         self.confirm_remove = None;
         match crate::compat::launch_installed(home, &app.id) {
             Ok(outcome) => {
+                if let Ok(status) = std::fs::read_to_string("/tmp/rustyos-app-sandbox.status") {
+                    let status = status.trim();
+                    if !status.is_empty() {
+                        eprintln!("RUSTYOS_APP_SANDBOX {status}");
+                    }
+                }
                 let code = outcome
                     .exit_code
                     .map(|code| code.to_string())

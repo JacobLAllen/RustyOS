@@ -1187,6 +1187,128 @@ fn elf_install_and_dynamic_linker_preflight() {
 }
 
 #[test]
+fn approved_files_are_validated_revoked_and_used_by_launch_policy() {
+    let home = TempDir::new("approvals");
+    let bytes = sandbox_probe_package().expect("build sandbox probe");
+    let source = write_home_file(
+        home.path(),
+        "Documents/.rustyos-test/SandboxProbe-1.0-linux.tar.gz",
+        &bytes,
+    );
+    let app = install_package(home.path(), &source).expect("install sandbox probe");
+    assert_eq!(app.id, "sandbox-probe");
+    assert_eq!(app.exec.as_deref(), Some("usr/bin/sandbox-probe"));
+    assert!(app.approved_files.is_empty());
+    let script = fs::read_to_string(
+        home.path()
+            .join("Applications/sandbox-probe/files/usr/bin/sandbox-probe"),
+    )
+    .expect("probe script");
+    assert!(script.contains("rustyos-sandbox-secret.txt"), "{script}");
+    assert!(script.contains("rustyos-approved.txt"), "{script}");
+    assert!(script.contains("command -v"), "{script}");
+    assert!(script.contains("${0%/*}"), "{script}");
+
+    let note = write_home_file(
+        home.path(),
+        "Documents/rustyos-approved.txt",
+        b"approved-ok\n",
+    );
+    let approved = approve_path(
+        home.path(),
+        "sandbox-probe",
+        Path::new("Documents/rustyos-approved.txt"),
+    )
+    .expect("approve relative path");
+    assert_eq!(
+        approved.approved_files,
+        vec!["Documents/rustyos-approved.txt"]
+    );
+    let duplicate = approve_path(home.path(), "sandbox-probe", &note).expect("approve absolute");
+    assert_eq!(duplicate.approved_files.len(), 1);
+    let manifest = fs::read_to_string(
+        home.path()
+            .join("Applications/sandbox-probe/rustyos-app.conf"),
+    )
+    .expect("manifest");
+    assert!(
+        manifest.contains("allow=Documents/rustyos-approved.txt"),
+        "{manifest}"
+    );
+    assert_eq!(
+        parse_manifest(&manifest).expect("parse manifest"),
+        duplicate
+    );
+
+    let policy = launch_policy(home.path(), "sandbox-probe").expect("launch policy");
+    assert_eq!(policy.app_id, "sandbox-probe");
+    assert_eq!(
+        policy.approved_reads,
+        vec![fs::canonicalize(&note).expect("canonical note")]
+    );
+    assert!(!policy.allow_unix_sockets);
+    assert_eq!(policy.tmp_dir, app_tmp_dir("sandbox-probe"));
+
+    let outside_home = TempDir::new("outside");
+    let outside = write_home_file(outside_home.path(), "secret.txt", b"secret");
+    let err = approve_path(home.path(), "sandbox-probe", &outside).expect_err("outside");
+    assert!(err.contains("inside your home"), "{err}");
+    let other_app = write_home_file(
+        home.path(),
+        "Applications/other/rustyos-app.conf",
+        b"id=other\n",
+    );
+    let err = approve_path(home.path(), "sandbox-probe", &other_app).expect_err("apps");
+    assert!(err.contains("Applications"), "{err}");
+    let err =
+        approve_path(home.path(), "sandbox-probe", Path::new("Documents")).expect_err("directory");
+    assert!(err.contains("regular file"), "{err}");
+    let err = approve_path(
+        home.path(),
+        "sandbox-probe",
+        Path::new("Documents/missing.txt"),
+    )
+    .expect_err("missing");
+    assert!(err.contains("does not exist"), "{err}");
+
+    let revoked = revoke_path(home.path(), "sandbox-probe", &note).expect("revoke");
+    assert!(revoked.approved_files.is_empty());
+    assert!(launch_policy(home.path(), "sandbox-probe")
+        .expect("policy after revoke")
+        .approved_reads
+        .is_empty());
+    let err = revoke_path(home.path(), "sandbox-probe", &note).expect_err("revoke twice");
+    assert!(err.contains("not approved"), "{err}");
+
+    // A deleted approved file can still be revoked by its path.
+    approve_path(home.path(), "sandbox-probe", &note).expect("approve again");
+    fs::remove_file(&note).expect("delete approved file");
+    assert!(launch_policy(home.path(), "sandbox-probe")
+        .expect("policy with deleted file")
+        .approved_reads
+        .is_empty());
+    let revoked = revoke_path(home.path(), "sandbox-probe", &note).expect("revoke deleted");
+    assert!(revoked.approved_files.is_empty());
+}
+
+#[test]
+fn installed_app_launch_uses_sandbox_helper_profile() {
+    let program = Path::new("/home/rusty/Applications/demo/files/usr/bin/demo");
+    let args = vec!["--flag".to_string(), "value".to_string()];
+    assert_eq!(
+        helper_launch_args("demo", program, &args),
+        vec![
+            "--app-sandbox".to_string(),
+            "installed".to_string(),
+            "demo".to_string(),
+            program.to_string_lossy().to_string(),
+            "--flag".to_string(),
+            "value".to_string(),
+        ]
+    );
+}
+
+#[test]
 fn welcome_package_scans_installs_and_cleans_up() {
     let home = TempDir::new("welcome");
     let bytes = welcome_package().expect("build sample package");

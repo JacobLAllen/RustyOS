@@ -44,7 +44,7 @@ Guest commands (also installed as /bin/rustyos-restore, /bin/rustyos-install, an
                                   List, restore, prune, or delete reset backups
   rustyos-init install [/dev/vda]
                                   Format a data disk as ext4 (root only)
-  rustyos-init compat <list | scan | info <file> | install <file> | run <app> | remove <app> | runtimes>
+  rustyos-init compat <list | scan | info <file> | install <file> | run <app> | remove <app> | approve <app> <file> | revoke <app> <file> | runtimes>
                                   Install and launch apps in ~/Applications (alias: rustyos-run)
 
 Host options:
@@ -70,6 +70,8 @@ Usage:
   rustyos-run install <file>       Install a package into ~/Applications
   rustyos-run run <app>            Launch an installed app (id or name)
   rustyos-run remove <app>         Remove an installed app
+  rustyos-run approve <app> <file> Approve read-only access to a home file
+  rustyos-run revoke <app> <file>  Revoke an approved home file
   rustyos-run runtimes             Show Wine, Darling, and Android runtimes
   rustyos-init compat ...          Same commands through the init binary
 

@@ -253,26 +253,48 @@ operations:
   gate; the hash file is readable by uid 1000 and is not a secure login
   service.
 - `rustyos-init --app-sandbox <profile> <op>` supports `terminal`, `files`,
-  `notes`, `settings`, `calculator`, `gallery`, and `compat`. `compat` is an
-  alias for the Terminal Landlock rules used to launch installed apps and
-  runtime adapters; it is accepted by the helper but is not in the six-profile
-  boot self-test list. Each helper accepts only
-  uid 1000, applies an additive Landlock layer over the session policy, keeps
-  `/dev/null` usable, denies raw `/dev` nodes by probe (`/dev/zero` blocked),
-  writes `/tmp/rustyos-app-sandbox.status`, and runs the command or native op
+  `notes`, `settings`, `calculator`, `gallery`, `compat`, and `installed`.
+  `compat` is a legacy alias for the Terminal Landlock rules and is not used
+  by App Installer; neither `compat` nor `installed` is in the six-profile
+  boot self-test list. The static profiles accept only uid 1000, apply an
+  additive Landlock layer over the session policy, keep `/dev/null` usable,
+  deny raw `/dev` nodes by probe (`/dev/zero` blocked), write
+  `/tmp/rustyos-app-sandbox.status`, and run the command or native op
   (`--list`, `--read`, `--mkdir`, `--write`, `--rename`, `--write-bytes`).
   Terminal may write `/home/rusty` and `/tmp` and read both backup roots;
   Files only `/home/rusty`; Notes only `Documents`/`Projects`; Settings only
   `.config/rustyos`; Calculator and Gallery are read-only. `--write-bytes`
   accepts at most 16 MiB of binary data and is used for PNG screenshots.
-  Parent/self-test logs use `RUSTYOS_APP_SANDBOX` and
-  `RUSTYOS_APP_SANDBOX_SELFTEST ... profiles=6`. Files listing, reads, folder
-  and file creation, renames, Trash moves, and screenshot writes, Notes save,
-  and Settings save go through helpers; Calculator/Gallery profiles are only
-  exercised by the self-test because those apps do no file I/O.
-- Still missing: mount namespaces, separate app processes, per-app seccomp
-  profiles, multi-user session manager, and service supervision. The shell,
-  app UI, and helpers share uid 1000, `/home/rusty`, and `/tmp`. The broker
+- `--app-sandbox installed <app-id> <program> ...` is the installed-app
+  profile. It reads the manifest and approvals before restricting itself,
+  creates `/tmp/rustyos-apps/<id>/{home,tmp}` (and, for Wine, the prefix and
+  `/tmp/.wine-1000/server-<dev>-<ino>` when needed), then applies
+  `harden_installed_app`: read-only app root and manifest, read-only system
+  tools and `/etc`, `/proc`, `/sys`, writable only `Applications/<id>/files`,
+  `/tmp/rustyos-apps/<id>`, the Wine prefix, and the app's own Wine server
+  directory `/tmp/.wine-1000/server-<dev>-<ino>`, `/dev/null` read/write
+  only, and each approved file read-only. Wine also gets directory creation
+  on `/tmp` (no file read/write) and can list names in the shared base,
+  because Wine 11 hard-codes `/tmp/.wine-<uid>` for wineserver sockets and
+  locks. On Landlock ABI 9+ the installed-app ruleset also handles
+  `RESOLVE_UNIX`, granted only by the app's writable directory rules, so
+  pathname Unix socket connections to broker sockets or other Wine server
+  directories are denied. Native apps stack a
+  seccomp filter denying all sockets, signal syscalls (including same-process
+  signals), and `chmod`/`chown`/`utime`/xattr metadata syscalls; Wine and
+  other adapters allow AF_UNIX sockets only and keep signal/metadata syscalls. The helper probes `/dev/zero` and a home-root
+  write (both blocked), writes status `app=<id> profile=installed ...`, and
+  execs the app with `HOME`/`TMPDIR` inside the private temp folder. The app
+  runs in its own process, not inside the shell process. Parent/self-test logs
+  use `RUSTYOS_APP_SANDBOX` and `RUSTYOS_APP_SANDBOX_SELFTEST ... profiles=6`.
+  Files listing, reads, folder and file creation, renames, Trash moves, and
+  screenshot writes, Notes save, and Settings save go through the static
+  helpers; Calculator/Gallery profiles are only exercised by the self-test
+  because those apps do no file I/O.
+- Still missing: mount namespaces, separate app users, multi-user session
+  manager, and service supervision. Installed apps have separate processes
+  and per-app Landlock/seccomp policies but run as uid 1000; the shell, app
+  UI, static helpers, and installed apps share uid 1000. The broker
   shares gid 1000 and `root:rusty` `0660` device DAC access; the session
   blocks raw device opens with Landlock, not device ownership, and the frame
   channel is a checksummed frame-file copy (full frames or damage rectangles).
@@ -414,8 +436,9 @@ supervisor:
   `Downloads/Hello-RustyOS-Alpine-1.0-r0.apk`, and
   `Downloads/Hello-Windows.exe`, plus test-only fixtures under
   `Documents/.rustyos-test/` (`bad-appimage.appimage`, `Sleep-Windows.exe`,
-  `Test-Darwin.dmg`, `HelloDroid.apk`, and `Test-MSI.msi`), only when files
-  are missing, so a populated data disk keeps user changes. The tar.gz demo
+  `Test-Darwin.dmg`, `HelloDroid.apk`, `Test-MSI.msi`, and the generated
+  `SandboxProbe-1.0-linux.tar.gz`), only when files are missing, so a
+  populated data disk keeps user changes. The tar.gz demo
   package is generated at runtime by `compat::welcome_package()` (shell app
   `usr/bin/hello-rustyos` plus a `.desktop` entry); the xz and zstd Debian
   samples, the RPM and Alpine `.apk` samples, the Windows `.exe`, and the
@@ -622,18 +645,24 @@ the non-root session process:
     bundled, so macOS and Android apps stage and show a clear Missing-runtime
     error until a runtime is added. The manifest records `id`, `name`,
     `version`, `format`, `backend`, source name/SHA-256, timestamp, `exec`,
-    `package`, args, and notes; manifest reads re-validate paths. Removal
-    deletes the app directory and the `/tmp/rustyos-wine/<id>` prefix after
-    the UI confirmation.
-  - Launch sets `HOME=/home/rusty`, `PATH` including the payload's bin dirs,
-    `TERM=dumb`, runs in the payload `files/` directory, and on RustyOS goes
-    through `/init --app-sandbox compat <program> ...` (host previews spawn
-    directly). Output and exit status are captured with a 12-second timeout
-    for native launches and 120 seconds for Wine launches, with a 64 KiB
-    output cap; on timeout the direct child is killed, and waiting for its
-    output pipes stops after a short grace period if a helper process keeps
-    them open. Run and Install are synchronous UI calls, so the desktop
-    pauses for the launch (up to 120 seconds for Wine). Explicit bounds:
+    `package`, args, notes, and `allow=` approved read-only home files;
+    manifest reads re-validate paths and approvals. `rustyos-run approve`
+    stores a regular home file outside `Applications` (canonicalized,
+    relative to home) and `rustyos-run revoke` removes it; approvals reset on
+    reinstall. Removal deletes the app directory, the `/tmp/rustyos-wine/<id>`
+    prefix, and `/tmp/rustyos-apps/<id>` after the UI confirmation.
+  - Launch sets `PATH` including the payload's bin dirs and `TERM=dumb`, runs
+    in the payload `files/` directory, and on RustyOS goes through
+    `/init --app-sandbox installed <app-id> <program> ...` (host previews
+    spawn directly). Inside the guest the launcher sets `HOME` and `TMPDIR`
+    inside `/tmp/rustyos-apps/<id>`, and the helper applies the installed-app
+    Landlock and seccomp policy before exec. Output and exit status are
+    captured with a 12-second timeout for native launches and 120 seconds for
+    Wine launches, with a 64 KiB output cap; on timeout the direct child is
+    killed, and waiting for its output pipes stops after a short grace period
+    if a helper process keeps them open. Run and Install are synchronous UI
+    calls, so the desktop pauses for the launch (up to 120 seconds for Wine).
+    Explicit bounds:
     96 MiB package, 128 MiB extraction, 4,096 files, and 8,192 total archive
     entries; absolute paths, `..`, and relative symlinks escaping the payload
     are rejected, and absolute symlinks are skipped. The install stages in
@@ -642,10 +671,11 @@ the non-root session process:
   - CLI: `/bin/rustyos-run` and `/bin/rustyos-init` are symlinks to `../init`;
     `main.rs` dispatches on the `rustyos-run` program name or `compat` as the
     first argument to `run_compat_cli` (`list`, `scan`, `info`, `install`,
-    `run`, `remove`, `runtimes`, `help`). The App Installer UI logs
-    `RUSTYOS_INSTALLER action=install ... ok=...`,
+    `run`, `remove`, `approve`, `revoke`, `runtimes`, `help`). The App
+    Installer UI logs `RUSTYOS_INSTALLER action=install ... ok=...`,
     `RUSTYOS_INSTALLER_RUN ... exit=... ok=... output=...`, and
-    `RUSTYOS_INSTALLER_REMOVE id=... ok=...`.
+    `RUSTYOS_INSTALLER_REMOVE id=... ok=...`; after a UI run it logs the
+    helper status as `RUSTYOS_APP_SANDBOX app=<id> profile=installed ...`.
 - **Self-test**: `Desktop::run_self_test()` runs 12 checks inside the session:
   Terminal command, Notes save, Calculator `6*7`, Settings light theme,
   Reset Appearance defaults, Gallery wallpaper, Files listing, Files
@@ -921,17 +951,21 @@ unsafe code.
   Landlock + seccomp; the session fails closed on error. PID 1 starts no
   network and launches fixed BusyBox commands plus Terminal commands run under
   the session policy and the Terminal Landlock layer; `desktop=off` and
-  `recovery=1` remain root rescue shells. Per-app profiles are additive helper
-  operations in the session, not separate processes or mount namespaces.
+  `recovery=1` remain root rescue shells. Built-in app profiles are additive
+  helper operations in the session; installed apps run in their own helper
+  process with a per-app Landlock and seccomp policy, but there are no mount
+  namespaces.
 - Terminal input is capped (240 chars), Notes/files are read as UTF-8 text
   from `/home/rusty` (FAT16 data disk or RAM), and the calculator uses a safe
   parser rather than evaluating code. The App Installer treats package files
   as untrusted data: bounded reads, archive entry count and byte limits,
   path-traversal and escaping-symlink rejection, manifest path validation,
   and no execution during install; installed apps and runtime adapters launch
-  through `/init --app-sandbox compat` (Terminal Landlock rules) with a
-  12-second timeout (120 seconds for Wine), a 64 KiB output cap, and bundled
-  xz and 64-bit Wine runtime inputs from pinned Alpine APKs.
+  through `/init --app-sandbox installed <id>` (read/write only the app's
+  own folder, private temp folder, and Wine prefix; read-only approved files;
+  narrower seccomp filter) with a 12-second timeout (120 seconds for Wine),
+  a 64 KiB output cap, and bundled xz and 64-bit Wine runtime inputs from
+  pinned Alpine APKs.
 - `cargo-deny` enforces a permissive license allow list, denies unknown
   registries/git sources and yanked advisories, and bans wildcard
   dependencies (workspace crates are `publish = false`).
@@ -948,11 +982,12 @@ unsafe code.
   keep the CPU renderer as the software fallback.
 - Full system installer, disk encryption/key management, restore UI click
   flow/merge restore, real schema migrations, atomic updates, `.rapp`
-  packages, mount namespaces, separate app processes with per-app seccomp,
-  shared-memory/damage display protocol, multi-user login manager, and service
-  supervision (the App Installer installs Linux apps/packages, runs 64-bit
+  packages, mount namespaces, separate app users, shared-memory/damage
+  display protocol, multi-user login manager, and service supervision (the App Installer installs Linux apps/packages, runs 64-bit
   console `.exe` apps with bundled Wine, and stages `.msi`/macOS/Android
-  packages for pluggable runtime adapters, but glibc/musl dynamic-linker
+  packages for pluggable runtime adapters, and runs installed apps in separate
+  processes with per-app Landlock and seccomp policies; mount namespaces and
+  separate app users remain deferred, and glibc/musl dynamic-linker
   userlands, dependency resolution, 32-bit/GUI Wine, FreeType fonts, bundled
   Darling/Android runtimes, and a display server for GUI apps do not exist
   yet; ext4

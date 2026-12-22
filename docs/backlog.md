@@ -239,18 +239,20 @@ are later roadmap work, not requirements to boot or test the current VM.
   environment.
 - Build on the non-root desktop session split, session-wide Landlock +
   seccomp policy, single-user lock screen, uid 1001 display/input broker, and
-  six per-app file profiles: run each app in its own process, add mount
-  namespaces and per-app seccomp profiles, replace the frame file with a
-  shared-memory buffer protocol with damage regions, and add multi-user
-  authentication and service supervision (B-008 remaining gaps; ADR 0012).
+  six per-app file profiles: installed apps now run in their own helper
+  process with per-app Landlock and seccomp policies (own folder, private
+  temp folder, read-only approved files); still open are mount namespaces,
+  separate app users, a shared-memory/damage frame protocol, multi-user
+  authentication, and service supervision (B-008 remaining gaps; ADR 0012).
 - Linux app compatibility corpus expansion: glibc/musl dynamic-linker
   userland or runtime bundles, dependency resolution for `.deb`/`.rpm`/Alpine
-  packages, AppImage/SquashFS support, desktop-entry launch integration, and
-  per-app process isolation for installed apps (the initial `rustyos-run`
-  engine, App Installer, and native static/shell app launch now exist). Still
+  packages, AppImage/SquashFS support, and desktop-entry launch integration
+  (the initial `rustyos-run` engine, App Installer, native static/shell app
+  launch, and per-app process isolation for installed apps now exist). Still
   open: a real-world Debian fixture (the real pinned BusyBox Alpine `.apk` is
   the only real distro package in the host tests), signed-package
-  verification, and per-app process isolation for installed apps.
+  verification, and mount namespaces or separate users for stronger
+  installed-app isolation.
 - Fuller bundled runtimes for the App Installer adapters: a basic 64-bit Wine
   runtime is now bundled in the initramfs (Wine 11.21 from pinned Alpine
   v3.25 APKs, never vendored; x86-64 console `.exe` apps with a `/tmp` prefix

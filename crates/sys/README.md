@@ -10,10 +10,21 @@ use by `rustyos-init`, plus the desktop-session sandbox helpers
 `harden_session()` sets `PR_SET_NO_NEW_PRIVS`, applies a Landlock filesystem
 policy (read-only root; read/write `/dev`, `/home/rusty`, and `/tmp`), and
 installs a seccomp-bpf denylist with an x86-64 architecture check, `ENOSYS`
-for `clone3`, and denial of namespace flags on `clone`. On non-Linux hosts
-the functions return `io::ErrorKind::Unsupported` (or do nothing for `sync`)
-so host builds and tests work without Linux. Host tests cover interior-NUL
-rejection, Landlock masks across ABI 1–6, the seccomp filter program shape,
-and the non-Linux stubs.
+for `clone3`, and denial of namespace flags on `clone`. `harden_app()` adds
+the built-in app profiles, and `harden_installed_app()` adds the installed-app
+sandbox: read-only app root and system tools, writable only the app's
+`files/` folder, private temp folder, optional Wine prefix, and read-only
+approved home files, plus a seccomp filter that denies sockets, cross-process
+signals, and metadata syscalls for native apps, or allows only AF_UNIX
+sockets for Wine. Wine also gets directory-only access to `/tmp` (for its
+hard-coded `/tmp/.wine-<uid>` base), read-only names in that base, and
+read/write access only to its own `server-<dev>-<ino>` directory. On
+Landlock ABI 9+ the installed-app layer also handles `RESOLVE_UNIX` and grants
+it only on writable app paths, denying pathname Unix socket connections to
+broker sockets or other apps' Wine server directories. On non-Linux hosts the functions return
+`io::ErrorKind::Unsupported` (or do nothing for `sync`) so host builds and
+tests work without Linux. Host tests cover interior-NUL rejection, Landlock
+masks across ABI 1–6, the built-in and installed-app rule sets, the seccomp
+filter program shapes, and the non-Linux stubs.
 
 Owner: RustyOS platform team.

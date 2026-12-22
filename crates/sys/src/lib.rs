@@ -188,6 +188,29 @@ pub struct SandboxStatus {
     pub landlock_abi: u32,
 }
 
+/// Per-app filesystem and syscall policy for an installed App Installer app.
+#[derive(Clone, Copy, Debug)]
+pub struct InstalledAppSandbox<'a> {
+    /// Read-only app root (manifest and payload tree).
+    pub app_dir: &'a str,
+    /// Writable payload folder inside the app root.
+    pub files_dir: &'a str,
+    /// Private writable temp directory for this app.
+    pub tmp_dir: &'a str,
+    /// Wine prefix for Windows apps (writable when present).
+    pub wine_prefix: Option<&'a str>,
+    /// Shared Wine server base (`/tmp/.wine-1000`): directory-only access,
+    /// created by the helper so Wine's hard-coded base path is usable.
+    pub wine_runtime_base: Option<&'a str>,
+    /// Per-prefix Wine server directory (`server-<dev>-<ino>`) under the base:
+    /// read/write for sockets and locks, without access to other prefixes.
+    pub wine_runtime_dir: Option<&'a str>,
+    /// User-approved home files (read-only).
+    pub approved_reads: &'a [String],
+    /// Allow AF_UNIX sockets (Wine), deny other socket domains.
+    pub allow_unix_sockets: bool,
+}
+
 /// Apply the desktop-session sandbox before the session opens devices or
 /// builds the desktop: `PR_SET_NO_NEW_PRIVS`, a Landlock filesystem policy,
 /// and a seccomp-bpf denylist.
@@ -318,6 +341,42 @@ pub fn harden_app(_profile: &str) -> io::Result<Option<SandboxStatus>> {
     ))
 }
 
+/// Apply the per-app sandbox for an installed App Installer app: Landlock
+/// access only to its own app folder, private temp folder, Wine prefix, and
+/// user-approved home files, plus a narrower seccomp filter.
+#[cfg(target_os = "linux")]
+pub fn harden_installed_app(sandbox: &InstalledAppSandbox<'_>) -> io::Result<SandboxStatus> {
+    // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1) takes scalar arguments and has no
+    // pointer preconditions. It is already set by the session; setting it
+    // again is harmless and keeps the helper safe if invoked alone.
+    let rc = unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let abi = landlock_abi()?;
+    let rules = landlock_installed_app_rules(
+        abi,
+        sandbox.app_dir,
+        sandbox.files_dir,
+        sandbox.tmp_dir,
+        sandbox.wine_prefix,
+        sandbox.wine_runtime_base.zip(sandbox.wine_runtime_dir),
+        sandbox.approved_reads,
+    );
+    apply_landlock_rules_owned(landlock_installed_handled_access(abi), rules)?;
+    install_installed_app_seccomp(sandbox.allow_unix_sockets)?;
+    Ok(SandboxStatus { landlock_abi: abi })
+}
+
+/// Non-Linux stub: installed-app isolation is Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub fn harden_installed_app(_sandbox: &InstalledAppSandbox<'_>) -> io::Result<SandboxStatus> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "installed-app sandbox is only available on Linux",
+    ))
+}
+
 /// Effective UID of the peer connected over a Unix domain socket
 /// (`SO_PEERCRED`). Returns a Linux `EPERM`/`ENOTSUP` error as `io::Error`.
 #[cfg(target_os = "linux")]
@@ -405,6 +464,8 @@ const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
 const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 #[cfg(any(target_os = "linux", test))]
 const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_ACCESS_FS_RESOLVE_UNIX: u64 = 1 << 16;
 
 // Shared Landlock/seccomp helpers are also compiled for host unit tests.
 #[cfg(any(target_os = "linux", test))]
@@ -467,6 +528,30 @@ fn landlock_writable_access(abi: u32) -> u64 {
     }
     if handled & LANDLOCK_ACCESS_FS_TRUNCATE != 0 {
         writable |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    writable
+}
+
+/// Handled rights for the installed-app layer. On ABI 9+ this includes
+/// pathname Unix socket lookup (`RESOLVE_UNIX`), so a Wine app cannot connect
+/// to sockets created outside its own layer (the broker or another app's
+/// Wine server) unless the path is in one of its own writable rules.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_installed_handled_access(abi: u32) -> u64 {
+    let mut handled = landlock_handled_access(abi);
+    if abi >= 9 {
+        handled |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
+    }
+    handled
+}
+
+/// Writable rights for installed-app rules, including Unix socket lookup when
+/// the kernel handles it so own services (wineserver) stay reachable.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_installed_writable_access(abi: u32) -> u64 {
+    let mut writable = landlock_writable_access(abi);
+    if abi >= 9 {
+        writable |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
     }
     writable
 }
@@ -681,6 +766,69 @@ fn landlock_readonly_app_rules(_abi: u32) -> Vec<(&'static str, u64)> {
     ]
 }
 
+/// Landlock rules for an installed app: read-only system tools and app root,
+/// writable only the app's own `files` folder, private temp folder, and Wine
+/// prefix, plus read-only access to user-approved home files. Wine also gets
+/// directory-only access to its server base and read/write to its own server
+/// directory, with `/tmp` limited to directory creation for the base path.
+/// On ABI 9+ the layer also handles `RESOLVE_UNIX` (only writable app paths
+/// grant it), so pathname Unix socket connections to broker sockets or other
+/// apps' Wine server directories are denied. The user's home root, other apps,
+/// other `/tmp` files, and raw device nodes get no rule.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_installed_app_rules(
+    abi: u32,
+    app_dir: &str,
+    files_dir: &str,
+    tmp_dir: &str,
+    wine_prefix: Option<&str>,
+    wine_runtime: Option<(&str, &str)>,
+    approved_reads: &[String],
+) -> Vec<(String, u64)> {
+    let read_dir = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let read_only =
+        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let writable = landlock_installed_writable_access(abi);
+    let mut rules = vec![
+        ("/".to_string(), LANDLOCK_ACCESS_FS_EXECUTE),
+        ("/bin".to_string(), app_read_only_tools()),
+        ("/sbin".to_string(), app_read_only_tools()),
+        ("/usr".to_string(), app_read_only_tools()),
+        ("/lib".to_string(), app_read_only_tools()),
+        ("/etc".to_string(), read_dir),
+        ("/proc".to_string(), read_dir),
+        ("/sys".to_string(), read_dir),
+        (
+            "/dev/null".to_string(),
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+        ),
+        // The app manifest and payload tree are read-only; only `files/`
+        // below the app root is writable.
+        (app_dir.to_string(), read_only),
+        (files_dir.to_string(), writable),
+        (tmp_dir.to_string(), writable),
+    ];
+    if let Some(prefix) = wine_prefix {
+        rules.push((prefix.to_string(), writable));
+    }
+    if let Some((base, runtime)) = wine_runtime {
+        // Wine's wineserver calls mkdir on its hard-coded `/tmp/.wine-<uid>`
+        // base even when the helper already created it. Directory creation is
+        // the only right granted on `/tmp`; base names are readable, and only
+        // this prefix's own server directory is writable.
+        rules.push(("/tmp".to_string(), LANDLOCK_ACCESS_FS_MAKE_DIR));
+        rules.push((
+            base.to_string(),
+            LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_MAKE_DIR,
+        ));
+        rules.push((runtime.to_string(), writable));
+    }
+    for path in approved_reads {
+        rules.push((path.clone(), LANDLOCK_ACCESS_FS_READ_FILE));
+    }
+    rules
+}
+
 /// Resolve a per-app Landlock profile name to its rules.
 #[cfg(any(target_os = "linux", test))]
 pub fn landlock_app_rules(profile: &str, abi: u32) -> Option<Vec<(&'static str, u64)>> {
@@ -848,6 +996,91 @@ fn session_seccomp_filter() -> Vec<BpfInstruction> {
     filter
 }
 
+/// Extra syscalls blocked for native installed apps: all socket calls,
+/// signals to other processes, and metadata changes (chmod/chown/times/xattrs)
+/// that Landlock does not mediate. Wine keeps AF_UNIX sockets for wineserver
+/// and uses the domain-check filter below.
+#[cfg(any(target_os = "linux", test))]
+const INSTALLED_APP_DENIED_SYSCALLS: &[u32] = &[
+    41,  // socket
+    42,  // connect
+    43,  // accept
+    44,  // sendto
+    45,  // recvfrom
+    46,  // sendmsg
+    47,  // recvmsg
+    48,  // shutdown
+    49,  // bind
+    50,  // listen
+    51,  // getsockname
+    52,  // getpeername
+    53,  // socketpair
+    54,  // setsockopt
+    55,  // getsockopt
+    62,  // kill
+    90,  // chmod
+    91,  // fchmod
+    92,  // chown
+    93,  // fchown
+    94,  // lchown
+    129, // rt_sigqueueinfo
+    132, // utime
+    188, // setxattr
+    189, // lsetxattr
+    190, // fsetxattr
+    197, // removexattr
+    198, // lremovexattr
+    199, // fremovexattr
+    200, // tkill
+    234, // tgkill
+    235, // utimes
+    260, // fchownat
+    261, // futimesat
+    268, // fchmodat
+    280, // utimensat
+    288, // accept4
+    297, // rt_tgsigqueueinfo
+    299, // recvmmsg
+    307, // sendmmsg
+    424, // pidfd_send_signal
+    452, // fchmodat2
+];
+
+#[cfg(any(target_os = "linux", test))]
+const SYS_SOCKET: u32 = 41;
+#[cfg(any(target_os = "linux", test))]
+const SYS_SOCKETPAIR: u32 = 53;
+#[cfg(any(target_os = "linux", test))]
+const AF_UNIX: u32 = 1;
+
+/// Seccomp layer for an installed app. Native apps deny all sockets, signals
+/// to other processes, and metadata syscalls. Wine-related backends allow only
+/// AF_UNIX sockets (for wineserver) and deny other socket domains.
+#[cfg(any(target_os = "linux", test))]
+fn installed_app_seccomp_filter(allow_unix_sockets: bool) -> Vec<BpfInstruction> {
+    let mut filter = vec![
+        bpf_stmt(BPF_LD_W_ABS, 4),
+        bpf_jump(BPF_JMP_JEQ_K, AUDIT_ARCH_X86_64, 1, 0),
+        bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+        bpf_stmt(BPF_LD_W_ABS, 0),
+    ];
+    if allow_unix_sockets {
+        for nr in [SYS_SOCKET, SYS_SOCKETPAIR] {
+            filter.push(bpf_jump(BPF_JMP_JEQ_K, nr, 0, 3));
+            filter.push(bpf_stmt(BPF_LD_W_ABS, 16));
+            filter.push(bpf_jump(BPF_JMP_JEQ_K, AF_UNIX, 1, 0));
+            filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM));
+        }
+    } else {
+        for &nr in INSTALLED_APP_DENIED_SYSCALLS {
+            filter.push(bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1));
+            filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM));
+        }
+    }
+    filter.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    filter
+}
+
 #[cfg(target_os = "linux")]
 #[repr(C)]
 struct SockFprog {
@@ -919,7 +1152,17 @@ fn landlock_abi() -> io::Result<u32> {
 
 #[cfg(target_os = "linux")]
 fn apply_landlock_rules(abi: u32, rules: Vec<(&'static str, u64)>) -> io::Result<()> {
-    let handled = landlock_handled_access(abi);
+    apply_landlock_rules_owned(
+        landlock_handled_access(abi),
+        rules
+            .into_iter()
+            .map(|(path, access)| (path.to_string(), access))
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn apply_landlock_rules_owned(handled: u64, rules: Vec<(String, u64)>) -> io::Result<()> {
     let attr = handled.to_le_bytes();
     // SAFETY: attr is a valid 8-byte landlock_ruleset_attr containing only
     // handled_access_fs; the kernel copies it and returns a ruleset fd.
@@ -939,7 +1182,7 @@ fn apply_landlock_rules(abi: u32, rules: Vec<(&'static str, u64)>) -> io::Result
 
     let mut rules_result = Ok(());
     for (path, allowed) in rules {
-        if let Err(error) = landlock_add_path_rule(ruleset_fd, path, allowed) {
+        if let Err(error) = landlock_add_path_rule(ruleset_fd, &path, allowed) {
             rules_result = Err(error);
             break;
         }
@@ -967,8 +1210,7 @@ fn apply_landlock() -> io::Result<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_session_seccomp() -> io::Result<()> {
-    let filter = session_seccomp_filter();
+fn install_seccomp_filter(filter: &[BpfInstruction]) -> io::Result<()> {
     let len = u16::try_from(filter.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "seccomp filter too large"))?;
     let prog = SockFprog {
@@ -991,6 +1233,16 @@ fn install_session_seccomp() -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn install_session_seccomp() -> io::Result<()> {
+    install_seccomp_filter(&session_seccomp_filter())
+}
+
+#[cfg(target_os = "linux")]
+fn install_installed_app_seccomp(allow_unix_sockets: bool) -> io::Result<()> {
+    install_seccomp_filter(&installed_app_seccomp_filter(allow_unix_sockets))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1261,20 @@ mod tests {
         assert_eq!(landlock_handled_access(4), 0x7fff);
         assert_eq!(landlock_handled_access(5), 0xffff);
         assert_eq!(landlock_handled_access(6), 0xffff);
+        assert_eq!(landlock_handled_access(11), 0xffff);
+        assert_eq!(landlock_installed_handled_access(8), 0xffff);
+        assert_eq!(
+            landlock_installed_handled_access(9),
+            0xffff | LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+        );
+        assert_eq!(
+            landlock_installed_writable_access(9) & LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+            LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+        );
+        assert_eq!(
+            landlock_writable_access(9) & LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+            0
+        );
     }
 
     #[test]
@@ -1196,6 +1462,158 @@ mod tests {
         assert_eq!(tail[7], bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
     }
 
+    #[test]
+    fn installed_app_rules_limit_home_to_app_and_approved_files() {
+        let approved = vec!["/home/rusty/Documents/approved.txt".to_string()];
+        let rules = landlock_installed_app_rules(
+            6,
+            "/home/rusty/Applications/demo",
+            "/home/rusty/Applications/demo/files",
+            "/tmp/rustyos-apps/demo",
+            Some("/tmp/rustyos-wine/demo"),
+            Some(("/tmp/.wine-1000", "/tmp/.wine-1000/server-1-2")),
+            &approved,
+        );
+        let rule = |path: &str| {
+            rules
+                .iter()
+                .find(|(candidate, _)| candidate == path)
+                .map(|(_, access)| *access)
+        };
+        let app = rule("/home/rusty/Applications/demo").expect("app root rule");
+        assert_ne!(app & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+        assert_ne!(app & LANDLOCK_ACCESS_FS_EXECUTE, 0);
+        assert_eq!(app & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        for path in [
+            "/home/rusty/Applications/demo/files",
+            "/tmp/rustyos-apps/demo",
+            "/tmp/rustyos-wine/demo",
+            "/tmp/.wine-1000/server-1-2",
+        ] {
+            let access = rule(path).unwrap_or_else(|| panic!("missing {path}"));
+            assert_ne!(access & LANDLOCK_ACCESS_FS_WRITE_FILE, 0, "{path}");
+            assert_ne!(access & LANDLOCK_ACCESS_FS_TRUNCATE, 0, "{path}");
+            assert_ne!(access & LANDLOCK_ACCESS_FS_REFER, 0, "{path}");
+        }
+        assert_eq!(rule("/tmp"), Some(LANDLOCK_ACCESS_FS_MAKE_DIR));
+        assert_eq!(
+            rule("/tmp/.wine-1000"),
+            Some(LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_MAKE_DIR)
+        );
+        assert!(
+            rule("/tmp/.wine-1000/server-other").is_none(),
+            "another Wine app's server directory must have no rule"
+        );
+        assert_eq!(
+            rule("/home/rusty/Documents/approved.txt"),
+            Some(LANDLOCK_ACCESS_FS_READ_FILE)
+        );
+        for denied in [
+            "/home/rusty",
+            "/home",
+            "/home/rusty/Documents",
+            "/home/rusty/Applications",
+            "/init",
+            "/dev",
+        ] {
+            assert!(
+                rule(denied).is_none(),
+                "installed app must not get a rule for {denied}"
+            );
+        }
+        assert_eq!(
+            rule("/dev/null"),
+            Some(LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
+        );
+        // Without a Wine prefix the app gets only its own temp folder.
+        let native = landlock_installed_app_rules(
+            6,
+            "/home/rusty/Applications/demo",
+            "/home/rusty/Applications/demo/files",
+            "/tmp/rustyos-apps/demo",
+            None,
+            None,
+            &[],
+        );
+        assert!(native.iter().all(|(path, _)| path != "/tmp"));
+        assert!(native
+            .iter()
+            .all(|(path, _)| path != "/tmp/rustyos-wine/demo"));
+        // On ABI 9+ the installed layer handles RESOLVE_UNIX: only writable
+        // app paths grant Unix socket lookup, not /tmp or the Wine base.
+        let abi9 = landlock_installed_app_rules(
+            9,
+            "/home/rusty/Applications/demo",
+            "/home/rusty/Applications/demo/files",
+            "/tmp/rustyos-apps/demo",
+            Some("/tmp/rustyos-wine/demo"),
+            Some(("/tmp/.wine-1000", "/tmp/.wine-1000/server-1-2")),
+            &approved,
+        );
+        let rule9 = |path: &str| {
+            abi9.iter()
+                .find(|(candidate, _)| candidate == path)
+                .map(|(_, access)| *access)
+        };
+        for path in [
+            "/home/rusty/Applications/demo/files",
+            "/tmp/rustyos-apps/demo",
+            "/tmp/rustyos-wine/demo",
+            "/tmp/.wine-1000/server-1-2",
+        ] {
+            let access = rule9(path).unwrap_or_else(|| panic!("missing {path}"));
+            assert_ne!(access & LANDLOCK_ACCESS_FS_RESOLVE_UNIX, 0, "{path}");
+        }
+        for no_unix in [
+            "/tmp",
+            "/tmp/.wine-1000",
+            "/home/rusty/Applications/demo",
+            "/home/rusty/Documents/approved.txt",
+        ] {
+            let access = rule9(no_unix).unwrap_or_else(|| panic!("missing {no_unix}"));
+            assert_eq!(access & LANDLOCK_ACCESS_FS_RESOLVE_UNIX, 0, "{no_unix}");
+        }
+        assert!(rule9("/run/rustyos").is_none());
+    }
+
+    #[test]
+    fn installed_app_seccomp_filters_shape() {
+        let native = installed_app_seccomp_filter(false);
+        assert_eq!(
+            native.len(),
+            INSTALLED_APP_DENIED_SYSCALLS.len() * 2 + 5,
+            "header, deny pairs, and allow"
+        );
+        for nr in [41u32, 53, 62, 90, 234, 280, 452] {
+            assert!(INSTALLED_APP_DENIED_SYSCALLS.contains(&nr), "{nr}");
+            assert!(
+                native.windows(2).any(|pair| {
+                    pair[0] == bpf_jump(BPF_JMP_JEQ_K, nr, 0, 1)
+                        && pair[1] == bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO | SYSCALL_EPERM)
+                }),
+                "missing deny pair for {nr}"
+            );
+        }
+        assert_eq!(native.last(), Some(&bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW)));
+        let wine = installed_app_seccomp_filter(true);
+        // Two domain checks (socket and socketpair): each loads args[0] and
+        // allows only AF_UNIX before the final allow.
+        assert_eq!(
+            wine.iter()
+                .filter(|ins| **ins == bpf_jump(BPF_JMP_JEQ_K, AF_UNIX, 1, 0))
+                .count(),
+            2
+        );
+        assert_eq!(
+            wine.iter()
+                .filter(|ins| **ins == bpf_stmt(BPF_LD_W_ABS, 16))
+                .count(),
+            2
+        );
+        assert!(wine.len() < native.len());
+        assert_eq!(wine.last(), Some(&bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW)));
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_stubs_report_unsupported() {
@@ -1236,6 +1654,23 @@ mod tests {
         );
         assert_eq!(
             harden_app("files").expect_err("must fail").kind(),
+            io::ErrorKind::Unsupported
+        );
+        let approved = Vec::new();
+        let installed = InstalledAppSandbox {
+            app_dir: "/home/rusty/Applications/demo",
+            files_dir: "/home/rusty/Applications/demo/files",
+            tmp_dir: "/tmp/rustyos-apps/demo",
+            wine_prefix: None,
+            wine_runtime_base: None,
+            wine_runtime_dir: None,
+            approved_reads: &approved,
+            allow_unix_sockets: false,
+        };
+        assert_eq!(
+            harden_installed_app(&installed)
+                .expect_err("must fail")
+                .kind(),
             io::ErrorKind::Unsupported
         );
         assert_eq!(

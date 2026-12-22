@@ -22,6 +22,11 @@ checks. These are RustyOS original test data, MIT licensed (see root `LICENSE`).
 | `HelloDroid.apk` | Stored ZIP with a minimal binary Android manifest (`com.example.hello`, label `Hello Droid`, versionName `2.5`, INTERNET permission); seeded in `~/Documents/.rustyos-test/` | Host test stages it as `hello-droid` for Android and checks the missing-runtime error; QEMU smoke checks CLI install succeeds, run exits 1 without Waydroid/ADB, and remove succeeds |
 | `Test-MSI.msi` | 1,024-byte OLE compound-file header stub; seeded in `~/Documents/.rustyos-test/` | Host test stages it as `test-msi` for Wine and checks launch is disabled; QEMU smoke checks CLI install, the disabled-launch error (exit 1), and remove. MSI launch is disabled because `wine msiexec /i` on the stub ended the desktop session during testing; no real MSI payload is available |
 
+`SandboxProbe-1.0-linux.tar.gz` is generated at runtime by
+`compat::sandbox_probe_package()` and seeded under
+`~/Documents/.rustyos-test/`; its script exits 0 only when the installed-app
+sandbox blocks other home reads, writes, chmod, manifest changes, and `/tmp`
+reads while allowing its own folder, private `TMPDIR`, and one approved file.
 The zstd, RPM, and Alpine fixtures (including the seeded `Hello-RustyOS-ZSTD`,
 `Hello-RustyOS-RPM`, and `Hello-RustyOS-Alpine` samples) were generated with
 Node.js `zlib` from small shell-app payloads, the same kind of payload the

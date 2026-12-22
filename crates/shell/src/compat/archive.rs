@@ -1019,6 +1019,102 @@ pub fn test_msi_package() -> &'static [u8] {
     include_bytes!("../../assets/Test-MSI.msi")
 }
 
+/// Build the small sandbox-probe app seeded under `~/Documents/.rustyos-test`.
+/// It exits 0 only when the installed-app sandbox blocks other home reads,
+/// writes, metadata changes, and `/tmp` access while allowing its own folder,
+/// its private tmp folder, and any approved file (read-only).
+pub fn sandbox_probe_package() -> Result<Vec<u8>, String> {
+    let script = "#!/bin/sh\n\
+echo \"Sandbox probe\"\n\
+own=\"${0%/*}\"\n\
+for tool in cat chmod rm; do\n\
+  if ! command -v \"$tool\" >/dev/null 2>&1; then\n\
+    echo \"tool=missing-$tool\"\n\
+    exit 1\n\
+  fi\n\
+done\n\
+if ! echo ok > \"$own/probe-own.txt\" 2>/dev/null || [ \"$(cat \"$own/probe-own.txt\" 2>/dev/null)\" != \"ok\" ]; then\n\
+  echo \"own=blocked\"\n\
+  exit 1\n\
+fi\n\
+rm -f \"$own/probe-own.txt\"\n\
+if [ -z \"${TMPDIR:-}\" ] || ! echo ok > \"$TMPDIR/probe-tmp.txt\" 2>/dev/null || [ \"$(cat \"$TMPDIR/probe-tmp.txt\" 2>/dev/null)\" != \"ok\" ]; then\n\
+  echo \"tmp=blocked\"\n\
+  exit 1\n\
+fi\n\
+rm -f \"$TMPDIR/probe-tmp.txt\"\n\
+if cat /tmp/rustyos-app-sandbox.status >/dev/null 2>&1; then\n\
+  echo \"tmp=leaked\"\n\
+  exit 1\n\
+fi\n\
+if echo hacked >> /home/rusty/Applications/sandbox-probe/rustyos-app.conf 2>/dev/null; then\n\
+  echo \"manifest=writable\"\n\
+  exit 1\n\
+fi\n\
+if cat /home/rusty/Documents/rustyos-sandbox-secret.txt >/dev/null 2>&1; then\n\
+  echo \"secret=readable\"\n\
+  exit 1\n\
+fi\n\
+if (echo leak > /home/rusty/Documents/rustyos-sandbox-write.txt) 2>/dev/null; then\n\
+  echo \"secret=writable\"\n\
+  exit 1\n\
+fi\n\
+if [ -e /home/rusty/Documents/rustyos-sandbox-write.txt ]; then\n\
+  echo \"secret=created\"\n\
+  exit 1\n\
+fi\n\
+if chmod 0777 /home/rusty/Documents/rustyos-sandbox-secret.txt 2>/dev/null; then\n\
+  echo \"secret=chmod\"\n\
+  exit 1\n\
+fi\n\
+if [ -e /home/rusty/Documents/rustyos-approved.txt ]; then\n\
+  if [ \"$(cat /home/rusty/Documents/rustyos-approved.txt 2>/dev/null)\" != \"approved-ok\" ]; then\n\
+    echo \"approved=blocked\"\n\
+    exit 1\n\
+  fi\n\
+  if (echo bad >> /home/rusty/Documents/rustyos-approved.txt) 2>/dev/null; then\n\
+    echo \"approved=writable\"\n\
+    exit 1\n\
+  fi\n\
+  if chmod 0777 /home/rusty/Documents/rustyos-approved.txt 2>/dev/null; then\n\
+    echo \"approved=chmod\"\n\
+    exit 1\n\
+  fi\n\
+  echo \"approved=readable\"\n\
+fi\n\
+echo \"sandbox=ok\"\n";
+    let desktop = "[Desktop Entry]\n\
+Type=Application\n\
+Name=Sandbox Probe\n\
+Comment=Sandbox isolation probe for App Installer\n\
+Exec=/usr/bin/sandbox-probe\n\
+Terminal=true\n\
+Categories=Utility;\n";
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    append_tar_file(
+        &mut builder,
+        "usr/bin/sandbox-probe",
+        script.as_bytes(),
+        0o755,
+    )?;
+    append_tar_file(
+        &mut builder,
+        "usr/share/applications/sandbox-probe.desktop",
+        desktop.as_bytes(),
+        0o644,
+    )?;
+    builder
+        .finish()
+        .map_err(|error| format!("finish sandbox probe package: {error}"))?;
+    let encoder = builder
+        .into_inner()
+        .map_err(|error| format!("finish sandbox probe package: {error}"))?;
+    encoder
+        .finish()
+        .map_err(|error| format!("finish sandbox probe package: {error}"))
+}
+
 /// Build the small sample Linux app archive seeded in `~/Downloads`.
 pub fn welcome_package() -> Result<Vec<u8>, String> {
     let script = "#!/bin/sh\n\

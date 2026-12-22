@@ -807,11 +807,43 @@ async function main() {
     await terminalCommand(`rustyos-run install ${testDir}/Test-MSI.msi`, 15000);
     await terminalCommand('rustyos-run run test-msi', 15000, 1);
     await terminalCommand('rustyos-run remove test-msi', 15000);
+    // Installed-app isolation: the probe app exits 0 only when it can write
+    // its own folder and private TMPDIR, cannot read/write other home files,
+    // cannot change their metadata, and can read an approved file only after
+    // approval (read-only). All commands stay within the smoke keyboard map.
+    await terminalCommand(
+      'echo secret-data > /home/rusty/Documents/rustyos-sandbox-secret.txt',
+    );
+    await terminalCommand(`rustyos-run install ${testDir}/SandboxProbe-1.0-linux.tar.gz`, 15000);
+    await terminalCommand('rustyos-run run sandbox-probe', 20000);
+    await terminalCommand(
+      'test -e /home/rusty/Documents/rustyos-sandbox-write.txt',
+      10000,
+      1,
+    );
+    await terminalCommand(
+      'echo approved-ok > /home/rusty/Documents/rustyos-approved.txt',
+    );
+    await terminalCommand('rustyos-run run sandbox-probe', 15000, 1);
+    await terminalCommand(
+      'rustyos-run approve sandbox-probe /home/rusty/Documents/rustyos-approved.txt',
+      10000,
+    );
+    await terminalCommand('rustyos-run run sandbox-probe', 20000);
+    await terminalCommand(
+      'rustyos-run revoke sandbox-probe /home/rusty/Documents/rustyos-approved.txt',
+      10000,
+    );
+    await terminalCommand('rustyos-run run sandbox-probe', 15000, 1);
+    await terminalCommand('rustyos-run remove sandbox-probe', 15000);
+    await terminalCommand(
+      'rm -f /home/rusty/Documents/rustyos-sandbox-secret.txt /home/rusty/Documents/rustyos-approved.txt',
+    );
     // Copy the invalid AppImage and the sleeping Windows app to Downloads for
     // the App Installer UI checks below.
     await terminalCommand(`cp ${testDir}/bad-appimage.appimage /home/rusty/Downloads/`, 10000);
     await terminalCommand(`cp ${testDir}/Sleep-Windows.exe /home/rusty/Downloads/`, 10000);
-    console.log('session: uid=1000; lock screen unlock; Landlock+seccomp active; Terminal app layer denies /dev/zero and /dev/dri/card0; terminal writes /home/rusty and /dev/null, not /etc or /proc/self/comm; rustyos-restore list and rustyos-run CLI cover every seeded format, the invalid AppImage, staged DMG/Android/MSI packages, the missing-runtime failures for DMG/Android, and the disabled MSI launch error');
+    console.log('session: uid=1000; lock screen unlock; Landlock+seccomp active; Terminal app layer denies /dev/zero and /dev/dri/card0; terminal writes /home/rusty and /dev/null, not /etc or /proc/self/comm; rustyos-restore list and rustyos-run CLI cover every seeded format, the invalid AppImage, staged DMG/Android/MSI packages, the missing-runtime failures for DMG/Android, and the disabled MSI launch error; installed-app sandbox probe cannot read, write, or chmod other home files, reads only an approved file, and loses access after revoke');
     await settle(FRAME_SETTLE_MS);
     await screendump('vm-terminal');
 
@@ -1079,6 +1111,7 @@ async function main() {
     for (const flow of flows) {
       await installAvailable(flow);
       if (flow.installedShot) await screendump(flow.installedShot);
+      const serialBeforeRun = cleanSerial().length;
       await runInstalled({
         id: flow.id,
         backend: flow.backend,
@@ -1086,6 +1119,14 @@ async function main() {
         timeout: flow.backend === 'wine' ? 180000 : 30000,
         fullMarker: flow.fullMarker,
       });
+      if (flow.id === 'hello-rustyos') {
+        // Check only serial output produced by this UI launch; the same marker
+        // already appeared earlier for CLI launches.
+        const launchedSerial = cleanSerial().slice(serialBeforeRun);
+        if (!launchedSerial.includes('RUSTYOS_APP_SANDBOX app=hello-rustyos profile=installed')) {
+          fail('UI-launched app did not report the installed-app sandbox profile');
+        }
+      }
       await screendump(flow.shot);
       if (flow.remove !== false) {
         await removeInstalled(flow.id);
@@ -1331,7 +1372,7 @@ async function main() {
       const maxPresent = Math.max(...framesSeen.map((f) => f.present));
       console.log(`frames presented: ${framesSeen.length} (max render ${maxRender} ms, max present ${maxPresent} ms)`);
     }
-    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox and ran every seeded format through the CLI, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, App Installer refreshed, rejected the invalid AppImage, installed and ran every seeded package, timed out Sleep-Windows.exe with Wine, control center toggle, screenshot saved, shutdown confirm, installed app run after reboot');
+    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox and ran every seeded format through the CLI, installed-app sandbox probe blocked other home reads/writes/chmod and allowed only an approved file, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, App Installer refreshed, rejected the invalid AppImage, installed and ran every seeded package through the installed-app sandbox profile, timed out Sleep-Windows.exe with Wine, control center toggle, screenshot saved, shutdown confirm, installed app run after reboot');
     console.log('PASS: QEMU desktop smoke test');
   } catch (error) {
     markersDone = true;

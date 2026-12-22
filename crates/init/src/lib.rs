@@ -1269,6 +1269,12 @@ mod platform {
                 &sample,
             );
         }
+        if let Ok(probe) = rustyos_shell::compat::sandbox_probe_package() {
+            write_bytes_if_missing(
+                &home.join("Documents/.rustyos-test/SandboxProbe-1.0-linux.tar.gz"),
+                &probe,
+            );
+        }
         write_bytes_if_missing(
             &home.join("Downloads/Hello-RustyOS-XZ-1.0-linux.deb"),
             rustyos_shell::compat::welcome_xz_package(),
@@ -2895,7 +2901,7 @@ mod platform {
     /// Installs, lists, launches, and removes apps in `~/Applications`.
     pub fn run_compat_cli(args: &[String]) -> i32 {
         let home = Path::new(HOME);
-        let usage = "usage: rustyos-run <list | scan | info <file> | install <file> | run <app> | remove <app> | runtimes>";
+        let usage = "usage: rustyos-run <list | scan | info <file> | install <file> | run <app> | remove <app> | approve <app> <file> | revoke <app> <file> | runtimes>";
         let Some(command) = args.first().map(String::as_str) else {
             eprintln!("{usage}");
             return 2;
@@ -2906,6 +2912,8 @@ mod platform {
                 println!("{usage}");
                 println!("Formats: static Linux ELF, .deb, .rpm, Alpine .apk, .tar/.tar.gz,");
                 println!("         .exe/.msi (64-bit Wine), staged .dmg (Darling), Android .apk (Waydroid/ADB).");
+                println!("Installed apps run in their own sandbox: only ~/Applications/<id> is");
+                println!("writable, plus read-only files approved with 'approve <app> <file>'.");
                 0
             }
             "list" => {
@@ -3041,6 +3049,38 @@ mod platform {
                     }
                     Err(error) => {
                         eprintln!("rustyos-run: remove failed: {error}");
+                        1
+                    }
+                }
+            }
+            "approve" | "allow" => {
+                let (Some(app), Some(path)) = (args.get(1), args.get(2)) else {
+                    eprintln!("usage: rustyos-run approve <app> <file>");
+                    return 2;
+                };
+                match rustyos_shell::compat::approve_path(home, app, Path::new(path)) {
+                    Ok(app) => {
+                        println!("Approved read-only file for {}: {path}", app.name);
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("rustyos-run: approve failed: {error}");
+                        1
+                    }
+                }
+            }
+            "revoke" | "deny" => {
+                let (Some(app), Some(path)) = (args.get(1), args.get(2)) else {
+                    eprintln!("usage: rustyos-run revoke <app> <file>");
+                    return 2;
+                };
+                match rustyos_shell::compat::revoke_path(home, app, Path::new(path)) {
+                    Ok(app) => {
+                        println!("Revoked read-only file for {}: {path}", app.name);
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("rustyos-run: revoke failed: {error}");
                         1
                     }
                 }
@@ -3215,6 +3255,25 @@ mod platform {
         1
     }
 
+    /// Create the shared Wine server base and this prefix's server directory
+    /// (`server-<dev>-<ino>`) with mode 0700 before Landlock locks the app in.
+    /// Wine 11 hard-codes `/tmp/.wine-<uid>`; the helper needs both paths to
+    /// exist so its per-app rules can cover them.
+    fn prepare_wine_runtime_dir(prefix: &Path) -> Result<(String, String), String> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = format!("/tmp/.wine-{USER_UID}");
+        fs::create_dir_all(&base).map_err(|err| format!("create {base}: {err}"))?;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("chmod {base}: {err}"))?;
+        let meta =
+            fs::metadata(prefix).map_err(|err| format!("stat {}: {err}", prefix.display()))?;
+        let server = format!("{base}/server-{:x}-{:x}", meta.dev(), meta.ino());
+        fs::create_dir_all(&server).map_err(|err| format!("create {server}: {err}"))?;
+        fs::set_permissions(&server, fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("chmod {server}: {err}"))?;
+        Ok((base, server))
+    }
+
     /// Apply a per-app Landlock profile and either run a native helper
     /// operation or exec a command. This is an additional layer over the
     /// already-hardened session; `terminal` keeps its strict device policy and
@@ -3228,7 +3287,14 @@ mod platform {
         };
         let known = matches!(
             profile,
-            "terminal" | "files" | "notes" | "settings" | "calculator" | "gallery" | "compat"
+            "terminal"
+                | "files"
+                | "notes"
+                | "settings"
+                | "calculator"
+                | "gallery"
+                | "compat"
+                | "installed"
         );
         if !known {
             return app_sandbox_fail(
@@ -3236,7 +3302,9 @@ mod platform {
                 &format!("unknown-profile profile={profile}"),
             );
         }
-        if args.len() < 2 {
+        let installed = profile == "installed";
+        let minimum_args = if installed { 3 } else { 2 };
+        if args.len() < minimum_args {
             return app_sandbox_fail(
                 &mut status_file,
                 &format!("missing-command profile={profile}"),
@@ -3260,19 +3328,110 @@ mod platform {
         if let Some(file) = status_file.as_mut() {
             let _ = file.set_len(0);
         }
-        let status = match rustyos_sys::harden_app(profile) {
-            Ok(Some(status)) => status,
-            Ok(None) => {
-                return app_sandbox_fail(
-                    &mut status_file,
-                    &format!("unknown-profile profile={profile}"),
-                )
+        let mut installed_policy = None;
+        let mut wine_runtime: Option<(String, String)> = None;
+        if installed {
+            let app_id = &args[1];
+            let policy = match rustyos_shell::compat::launch_policy(Path::new(HOME), app_id) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    return app_sandbox_fail(
+                        &mut status_file,
+                        &format!("app={app_id} profile=installed policy-failed error=\"{error}\""),
+                    )
+                }
+            };
+            for dir in [
+                policy.tmp_dir.clone(),
+                policy.tmp_dir.join("home"),
+                policy.tmp_dir.join("tmp"),
+            ] {
+                if let Err(error) = fs::create_dir_all(&dir) {
+                    return app_sandbox_fail(
+                        &mut status_file,
+                        &format!(
+                            "app={} profile=installed mkdir-failed path={} error={error}",
+                            policy.app_id,
+                            dir.display()
+                        ),
+                    );
+                }
             }
-            Err(error) => {
-                return app_sandbox_fail(
-                    &mut status_file,
-                    &format!("app={profile} status=failed error={error}"),
-                )
+            if let Some(prefix) = &policy.wine_prefix {
+                if let Err(error) = fs::create_dir_all(prefix) {
+                    return app_sandbox_fail(
+                        &mut status_file,
+                        &format!(
+                            "app={} profile=installed wine-prefix-failed error={error}",
+                            policy.app_id
+                        ),
+                    );
+                }
+                match prepare_wine_runtime_dir(prefix) {
+                    Ok(paths) => wine_runtime = Some(paths),
+                    Err(error) => {
+                        return app_sandbox_fail(
+                            &mut status_file,
+                            &format!(
+                                "app={} profile=installed wine-runtime-failed error=\"{error}\"",
+                                policy.app_id
+                            ),
+                        )
+                    }
+                }
+            }
+            installed_policy = Some(policy);
+        }
+        let status = if let Some(policy) = installed_policy.as_ref() {
+            let app_dir = policy.app_dir.to_string_lossy().to_string();
+            let files_dir = policy.files_dir.to_string_lossy().to_string();
+            let tmp_dir = policy.tmp_dir.to_string_lossy().to_string();
+            let wine_prefix = policy
+                .wine_prefix
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string());
+            let approved: Vec<String> = policy
+                .approved_reads
+                .iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect();
+            let sandbox = rustyos_sys::InstalledAppSandbox {
+                app_dir: &app_dir,
+                files_dir: &files_dir,
+                tmp_dir: &tmp_dir,
+                wine_prefix: wine_prefix.as_deref(),
+                wine_runtime_base: wine_runtime.as_ref().map(|(base, _)| base.as_str()),
+                wine_runtime_dir: wine_runtime.as_ref().map(|(_, server)| server.as_str()),
+                approved_reads: &approved,
+                allow_unix_sockets: policy.allow_unix_sockets,
+            };
+            match rustyos_sys::harden_installed_app(&sandbox) {
+                Ok(status) => status,
+                Err(error) => {
+                    return app_sandbox_fail(
+                        &mut status_file,
+                        &format!(
+                            "app={} profile=installed status=failed error={error}",
+                            policy.app_id
+                        ),
+                    )
+                }
+            }
+        } else {
+            match rustyos_sys::harden_app(profile) {
+                Ok(Some(status)) => status,
+                Ok(None) => {
+                    return app_sandbox_fail(
+                        &mut status_file,
+                        &format!("unknown-profile profile={profile}"),
+                    )
+                }
+                Err(error) => {
+                    return app_sandbox_fail(
+                        &mut status_file,
+                        &format!("app={profile} status=failed error={error}"),
+                    )
+                }
             }
         };
         // Probe raw /dev access, which every app profile must deny.
@@ -3307,7 +3466,9 @@ mod platform {
             }
             Err(_) => "error",
         };
-        let expected_write = if matches!(profile, "terminal" | "files" | "compat") {
+        let expected_write = if installed {
+            "blocked"
+        } else if matches!(profile, "terminal" | "files" | "compat") {
             "allowed"
         } else {
             "blocked"
@@ -3320,20 +3481,34 @@ mod platform {
                 ),
             );
         }
-        let status_text = format!(
-            "app={profile} landlock_abi={} probe=/dev/zero:{probe} write={write_probe}\n",
-            status.landlock_abi
-        );
+        let status_text = if let Some(policy) = installed_policy.as_ref() {
+            format!(
+                "app={} profile=installed landlock_abi={} probe=/dev/zero:{probe} write={write_probe} seccomp={} approved={}\n",
+                policy.app_id,
+                status.landlock_abi,
+                if policy.allow_unix_sockets {
+                    "socket-unix"
+                } else {
+                    "strict"
+                },
+                policy.approved_reads.len()
+            )
+        } else {
+            format!(
+                "app={profile} landlock_abi={} probe=/dev/zero:{probe} write={write_probe}\n",
+                status.landlock_abi
+            )
+        };
         if !write_app_status(&mut status_file, &status_text) {
             eprintln!("rustyos-app-sandbox: status write failed");
             return 1;
         }
-        let command = &args[1];
-        if profile != "terminal" && command.starts_with("--") {
+        let command = if installed { &args[2] } else { &args[1] };
+        if !installed && profile != "terminal" && command.starts_with("--") {
             return run_app_op(profile, &args[1..]);
         }
         let mut process = Command::new(command);
-        process.args(&args[2..]);
+        process.args(if installed { &args[3..] } else { &args[2..] });
         let error = process.exec();
         app_sandbox_fail(
             &mut status_file,
