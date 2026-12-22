@@ -973,6 +973,11 @@ pub fn welcome_xz_package() -> &'static [u8] {
     include_bytes!("../../assets/hello-rustyos-xz_1.0_amd64.deb")
 }
 
+/// Small zstd-compressed Debian sample seeded in `~/Downloads`.
+pub fn welcome_zstd_package() -> &'static [u8] {
+    include_bytes!("../../assets/Hello-RustyOS-ZSTD-1.0-linux.deb")
+}
+
 /// Small 64-bit Windows console executable seeded in `~/Downloads`.
 pub fn welcome_windows_exe() -> &'static [u8] {
     include_bytes!("../../assets/Hello-Windows.exe")

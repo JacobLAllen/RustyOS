@@ -406,12 +406,16 @@ supervisor:
   `/home/rusty` and `/tmp`, the non-root sandboxed session runs it without a
   policy change; the session cannot write the backup directory itself.
 - Init seeds `/home/rusty` with `Documents`, `Projects`, `Music`, `Pictures`,
-  `Downloads`, welcome notes, default settings, and the demo package
-  `Downloads/Hello-RustyOS-1.0-linux.tar.gz` only when files are missing, so a
-  populated data disk keeps user changes. The demo package is generated at
+  `Downloads`, welcome notes, default settings, and the demo packages
+  `Downloads/Hello-RustyOS-1.0-linux.tar.gz`,
+  `Downloads/Hello-RustyOS-XZ-1.0-linux.deb`,
+  `Downloads/Hello-RustyOS-ZSTD-1.0-linux.deb`, and
+  `Downloads/Hello-Windows.exe` only when files are missing, so a populated
+  data disk keeps user changes. The tar.gz demo package is generated at
   runtime by `compat::welcome_package()` (shell app `usr/bin/hello-rustyos`
-  plus a `.desktop` entry). Init recursively sets tmpfs ownership to `1000:1000`
-  (disk ownership comes from the vfat mount options).
+  plus a `.desktop` entry); the xz and zstd Debian samples and the Windows
+  `.exe` are embedded fixtures. Init recursively sets tmpfs ownership to
+  `1000:1000` (disk ownership comes from the vfat mount options).
 - Settings and notes are written immediately to `/home/rusty`. The smoke test
   checks that `hello vm notes` and `light-glass` appear on the raw data disk,
   then reboots a second VM with the same disk and verifies restored
@@ -565,7 +569,7 @@ the non-root session process:
     clear error if none is available; output is capped at 128 MiB with the
     `xz` child killed when the limit is reached; host previews without `xz`
     cannot install xz payloads). The QEMU smoke test installs and runs the
-    seeded xz Debian package; zstd `.deb` and `.rpm` fixtures are covered by
+    seeded xz and zstd Debian packages; zstd `.rpm` payloads are covered by
     host unit tests.
   - **Windows `.exe`/`.msi`**: PE header (machine/subsystem; x86-64 only,
     32-bit images are rejected at install and launch) or OLE/MSI signature
@@ -799,7 +803,9 @@ refuses digest mismatches.
   `Hello-RustyOS-1.0-linux.tar.gz` (`output="Hello from RustyOS!"`), the xz
   Debian package `Hello-RustyOS-XZ-1.0-linux.deb`
   (`id=hello-rustyos-xz backend=native exit=0 ... output="Hello from RustyOS
-  XZ!"`), and `Hello-Windows.exe`
+  XZ!"`), the zstd Debian package `Hello-RustyOS-ZSTD-1.0-linux.deb`
+  (`id=hello-rustyos-zstd backend=native exit=0 ... output="Hello from RustyOS
+  ZSTD!"`), and `Hello-Windows.exe`
   (`id=hello-windows backend=wine exit=0 ... output="Hello from Windows on
   Wine!"`) with the two-click confirmation.
 - **`tests/qemu-bios-boot.mjs`**: boots `test.iso` (or `ISO`) with QEMU's

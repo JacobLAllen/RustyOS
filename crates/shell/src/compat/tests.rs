@@ -702,6 +702,43 @@ fn seeded_xz_package_and_windows_sample_are_valid() {
 }
 
 #[test]
+fn seeded_zstd_package_installs() {
+    let home = TempDir::new("seeded-zstd");
+    let zstd = welcome_zstd_package();
+    assert_eq!(
+        detect_bytes("Hello-RustyOS-ZSTD-1.0-linux.deb", zstd),
+        PackageFormat::LinuxDeb
+    );
+    let members = parse_ar(zstd).expect("zstd sample ar archive");
+    assert!(members
+        .iter()
+        .any(|member| member.name == "control.tar.zst"));
+    assert!(members.iter().any(|member| member.name == "data.tar.zst"));
+    let path = write_home_file(
+        home.path(),
+        "Downloads/Hello-RustyOS-ZSTD-1.0-linux.deb",
+        zstd,
+    );
+    assert_eq!(probe_file(&path).format, PackageFormat::LinuxDeb);
+    let app = install_package(home.path(), &path).expect("install seeded zstd deb");
+    assert_eq!(app.id, "hello-rustyos-zstd");
+    assert_eq!(app.name, "Hello RustyOS ZSTD");
+    assert_eq!(app.version, "1.0");
+    assert_eq!(app.exec.as_deref(), Some("usr/bin/hello-rustyos-zstd"));
+    let script = fs::read_to_string(
+        home.path()
+            .join("Applications/hello-rustyos-zstd/files/usr/bin/hello-rustyos-zstd"),
+    )
+    .expect("zstd script installed");
+    assert!(script.contains("Hello from RustyOS ZSTD!"), "{script}");
+    assert!(
+        script.contains("zstd-compressed control and data archives"),
+        "{script}"
+    );
+    remove_installed(home.path(), "hello-rustyos-zstd").expect("remove seeded zstd deb");
+}
+
+#[test]
 fn xz_decompress_stops_oversized_output() {
     use std::process::{Command, Stdio};
     let Ok(mut child) = Command::new("xz")

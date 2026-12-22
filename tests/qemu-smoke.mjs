@@ -909,7 +909,8 @@ async function main() {
     await removeInstalled('hello-rustyos');
     await screendump('vm-installer-removed');
 
-    // xz-compressed Debian package: Available rows are sorted as tar.gz, deb, exe.
+    // xz-compressed Debian package: Available rows are sorted as tar.gz,
+    // xz deb, zstd deb, exe.
     await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
     const xzRow = installer.rowCenter(1);
     await click(xzRow.x, xzRow.y, 350);
@@ -928,9 +929,28 @@ async function main() {
     await screendump('vm-installer-xz-run');
     await removeInstalled('hello-rustyos-xz');
 
+    // zstd-compressed Debian package: decoded in Rust with ruzstd.
+    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
+    const zstdRow = installer.rowCenter(2);
+    await click(zstdRow.x, zstdRow.y, 350);
+    installerButton = center(installer.primary);
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker(
+      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-ZSTD-1.0-linux.deb" ok=true id=hello-rustyos-zstd',
+      25000,
+    );
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos-zstd backend=native exit=0 ok=true', 30000);
+    if (!cleanSerial().includes('output="Hello from RustyOS ZSTD!"')) {
+      fail('App Installer did not capture output from the zstd-compressed Debian package');
+    }
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-installer-zstd-run');
+    await removeInstalled('hello-rustyos-zstd');
+
     // 64-bit Windows .exe: first Wine launch creates the prefix under TCG.
     await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
-    const exeRow = installer.rowCenter(2);
+    const exeRow = installer.rowCenter(3);
     await click(exeRow.x, exeRow.y, 350);
     installerButton = center(installer.primary);
     await click(installerButton.x, installerButton.y, 350);
@@ -947,7 +967,7 @@ async function main() {
     await screendump('vm-installer-wine-run');
     await removeInstalled('hello-windows');
     await screendump('vm-installer-wine-removed');
-    console.log('installer: installed, ran, and removed the seeded Linux app, the xz Debian package, and the Windows .exe with Wine');
+    console.log('installer: installed, ran, and removed the seeded Linux app, the xz and zstd Debian packages, and the Windows .exe with Wine');
     console.log('new apps: Calendar, Activity Monitor, and App Installer opened from the Dock');
 
     // ---------- Control Center: toggle Reduce Transparency ----------

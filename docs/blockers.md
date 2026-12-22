@@ -9,10 +9,10 @@ records what was tried and the next concrete step. M0 history is kept in
 - **Blocks:** boot-time target "QEMU boots to a graphical desktop in under 5 s
   with software rendering".
 - **Status:** Open. The desktop boots and is interactive; measured time still
-  misses the target on this host. Latest `test.iso` (2026-12-20, bundled
-  Wine/xz) reached desktop-ready at 22,019 ms under the same TCG profile
-  (Rust init 15,980 ms; first frame render 165.48 ms, present 94.76 ms;
-  persistence reboot 21,529 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
+  misses the target on this host. Latest `test.iso` (2026-12-22, bundled
+  Wine/xz/zstd) reached desktop-ready at 22,797 ms under the same TCG profile
+  (Rust init 16,390 ms; first frame render 178.31 ms, present 88.11 ms;
+  persistence reboot 22,053 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
   the bundled Wine runtime and raises pre-init and boot time. Earlier
   2026-12-19 numbers below remain historical.
 - **Evidence (2026-12-18, Windows host, official QEMU 11.1.0 installer in a

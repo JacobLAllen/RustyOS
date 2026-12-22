@@ -24,7 +24,7 @@ use archive::{
     extract_tar, gunzip_bounded, read_alpine_meta, read_tar_control_file, safe_rel_path,
     set_executable,
 };
-pub use archive::{welcome_package, welcome_windows_exe, welcome_xz_package};
+pub use archive::{welcome_package, welcome_windows_exe, welcome_xz_package, welcome_zstd_package};
 pub use formats::{detect_bytes, ApkManifestInfo, Backend, PackageFormat, MAX_PACKAGE_BYTES};
 use formats::{
     detect_file, dmg_summary, elf_interp_from_file, parse_apk_manifest, parse_ar,

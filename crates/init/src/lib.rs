@@ -1273,6 +1273,10 @@ mod platform {
             rustyos_shell::compat::welcome_xz_package(),
         );
         write_bytes_if_missing(
+            &home.join("Downloads/Hello-RustyOS-ZSTD-1.0-linux.deb"),
+            rustyos_shell::compat::welcome_zstd_package(),
+        );
+        write_bytes_if_missing(
             &home.join("Downloads/Hello-Windows.exe"),
             rustyos_shell::compat::welcome_windows_exe(),
         );
