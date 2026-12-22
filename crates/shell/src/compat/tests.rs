@@ -739,6 +739,64 @@ fn seeded_zstd_package_installs() {
 }
 
 #[test]
+fn seeded_rpm_package_installs() {
+    let home = TempDir::new("seeded-rpm");
+    let rpm = welcome_rpm_package();
+    assert_eq!(
+        detect_bytes("Hello-RustyOS-RPM-1.0-1.x86_64.rpm", rpm),
+        PackageFormat::LinuxRpm
+    );
+    let path = write_home_file(
+        home.path(),
+        "Downloads/Hello-RustyOS-RPM-1.0-1.x86_64.rpm",
+        rpm,
+    );
+    assert_eq!(probe_file(&path).format, PackageFormat::LinuxRpm);
+    let app = install_package(home.path(), &path).expect("install seeded rpm");
+    assert_eq!(app.id, "hello-rustyos-rpm");
+    assert_eq!(app.name, "Hello RustyOS RPM");
+    assert_eq!(app.version, "1.0-1");
+    assert_eq!(app.exec.as_deref(), Some("usr/bin/hello-rustyos-rpm"));
+    let script = fs::read_to_string(
+        home.path()
+            .join("Applications/hello-rustyos-rpm/files/usr/bin/hello-rustyos-rpm"),
+    )
+    .expect("rpm script installed");
+    assert!(script.contains("Hello from RustyOS RPM!"), "{script}");
+    assert!(script.contains("zstd-compressed cpio payload"), "{script}");
+    remove_installed(home.path(), "hello-rustyos-rpm").expect("remove seeded rpm");
+}
+
+#[test]
+fn seeded_alpine_package_installs() {
+    let home = TempDir::new("seeded-alpine");
+    let apk = welcome_alpine_package();
+    assert_eq!(
+        detect_bytes("Hello-RustyOS-Alpine-1.0-r0.apk", apk),
+        PackageFormat::LinuxApk
+    );
+    let path = write_home_file(
+        home.path(),
+        "Downloads/Hello-RustyOS-Alpine-1.0-r0.apk",
+        apk,
+    );
+    assert_eq!(probe_file(&path).format, PackageFormat::LinuxApk);
+    let app = install_package(home.path(), &path).expect("install seeded alpine package");
+    assert_eq!(app.id, "hello-rustyos-alpine");
+    assert_eq!(app.name, "Hello RustyOS Alpine");
+    assert_eq!(app.version, "1.0-r0");
+    assert_eq!(app.exec.as_deref(), Some("usr/bin/hello-rustyos-alpine"));
+    let app_dir = home.path().join("Applications/hello-rustyos-alpine/files");
+    let script =
+        fs::read_to_string(app_dir.join("usr/bin/hello-rustyos-alpine")).expect("alpine script");
+    assert!(script.contains("Hello from RustyOS Alpine!"), "{script}");
+    assert!(script.contains("gzip-compressed data archive"), "{script}");
+    assert!(!app_dir.join(".PKGINFO").exists());
+    assert!(!app_dir.join(".SIGN.RSA.rustyos-test").exists());
+    remove_installed(home.path(), "hello-rustyos-alpine").expect("remove seeded alpine package");
+}
+
+#[test]
 fn xz_decompress_stops_oversized_output() {
     use std::process::{Command, Stdio};
     let Ok(mut child) = Command::new("xz")

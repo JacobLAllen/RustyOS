@@ -909,10 +909,48 @@ async function main() {
     await removeInstalled('hello-rustyos');
     await screendump('vm-installer-removed');
 
-    // xz-compressed Debian package: Available rows are sorted as tar.gz,
-    // xz deb, zstd deb, exe.
+    // Alpine .apk: control and data are concatenated gzip members.
     await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
-    const xzRow = installer.rowCenter(1);
+    const alpineRow = installer.rowCenter(1);
+    await click(alpineRow.x, alpineRow.y, 350);
+    installerButton = center(installer.primary);
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker(
+      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-Alpine-1.0-r0.apk" ok=true id=hello-rustyos-alpine',
+      25000,
+    );
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos-alpine backend=native exit=0 ok=true', 30000);
+    if (!cleanSerial().includes('output="Hello from RustyOS Alpine!"')) {
+      fail('App Installer did not capture output from the Alpine package');
+    }
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-installer-apk-run');
+    await removeInstalled('hello-rustyos-alpine');
+
+    // RPM package: cpio payload with zstd compression.
+    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
+    const rpmRow = installer.rowCenter(2);
+    await click(rpmRow.x, rpmRow.y, 350);
+    installerButton = center(installer.primary);
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker(
+      'RUSTYOS_INSTALLER action=install file="Hello-RustyOS-RPM-1.0-1.x86_64.rpm" ok=true id=hello-rustyos-rpm',
+      25000,
+    );
+    await click(installerButton.x, installerButton.y, 350);
+    await waitMarker('RUSTYOS_INSTALLER_RUN id=hello-rustyos-rpm backend=native exit=0 ok=true', 30000);
+    if (!cleanSerial().includes('output="Hello from RustyOS RPM!"')) {
+      fail('App Installer did not capture output from the RPM package');
+    }
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-installer-rpm-run');
+    await removeInstalled('hello-rustyos-rpm');
+
+    // xz-compressed Debian package: Available rows are sorted as tar.gz,
+    // apk, rpm, xz deb, zstd deb, exe.
+    await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
+    const xzRow = installer.rowCenter(3);
     await click(xzRow.x, xzRow.y, 350);
     installerButton = center(installer.primary);
     await click(installerButton.x, installerButton.y, 350);
@@ -931,7 +969,7 @@ async function main() {
 
     // zstd-compressed Debian package: decoded in Rust with ruzstd.
     await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
-    const zstdRow = installer.rowCenter(2);
+    const zstdRow = installer.rowCenter(4);
     await click(zstdRow.x, zstdRow.y, 350);
     installerButton = center(installer.primary);
     await click(installerButton.x, installerButton.y, 350);
@@ -950,7 +988,7 @@ async function main() {
 
     // 64-bit Windows .exe: first Wine launch creates the prefix under TCG.
     await click(center(installer.tabs[0]).x, center(installer.tabs[0]).y, 350);
-    const exeRow = installer.rowCenter(3);
+    const exeRow = installer.rowCenter(5);
     await click(exeRow.x, exeRow.y, 350);
     installerButton = center(installer.primary);
     await click(installerButton.x, installerButton.y, 350);
@@ -967,7 +1005,7 @@ async function main() {
     await screendump('vm-installer-wine-run');
     await removeInstalled('hello-windows');
     await screendump('vm-installer-wine-removed');
-    console.log('installer: installed, ran, and removed the seeded Linux app, the xz and zstd Debian packages, and the Windows .exe with Wine');
+    console.log('installer: installed, ran, and removed the seeded Linux app, the Alpine .apk and RPM packages, the xz and zstd Debian packages, and the Windows .exe with Wine');
     console.log('new apps: Calendar, Activity Monitor, and App Installer opened from the Dock');
 
     // ---------- Control Center: toggle Reduce Transparency ----------

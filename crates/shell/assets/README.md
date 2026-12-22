@@ -1,6 +1,6 @@
 # Compatibility test fixtures
 
-Small binary fixtures used by `crates/shell/src/compat/tests.rs`. Three are
+Small binary fixtures used by `crates/shell/src/compat/tests.rs`. Five are
 seeded into the guest home by `crates/init/src/lib.rs` (`seed_home`). These
 are RustyOS original test data, MIT licensed (see root `LICENSE`).
 
@@ -8,19 +8,23 @@ are RustyOS original test data, MIT licensed (see root `LICENSE`).
 |---|---|---|
 | `Hello-RustyOS-XZ-1.0-linux.deb` | Real Debian package with `control.tar.xz` and `data.tar.xz`; seeded as `~/Downloads/Hello-RustyOS-XZ-1.0-linux.deb` | Installs as `hello-rustyos-xz`; runs natively and prints `Hello from RustyOS XZ!` then `This Debian package used xz-compressed control and data archives.` (QEMU smoke); host test installs it when `xz` is on `PATH` |
 | `Hello-RustyOS-ZSTD-1.0-linux.deb` | Real Debian package with `control.tar.zst` and `data.tar.zst`; seeded as `~/Downloads/Hello-RustyOS-ZSTD-1.0-linux.deb` | Installs as `hello-rustyos-zstd`; runs natively and prints `Hello from RustyOS ZSTD!` then `This Debian package used zstd-compressed control and data archives.` (QEMU smoke); host test `seeded_zstd_package_installs` checks the archives, install, and remove |
+| `Hello-RustyOS-Alpine-1.0-r0.apk` | Alpine package with `.SIGN.RSA.rustyos-test`, `.PKGINFO` control, and data gzip members plus `usr/bin/hello-rustyos-alpine` and a `.desktop` entry; seeded as `~/Downloads/Hello-RustyOS-Alpine-1.0-r0.apk` | Installs as `hello-rustyos-alpine`; runs natively and prints `Hello from RustyOS Alpine!` then `This Alpine package used a gzip-compressed data archive.` (QEMU smoke); host test `seeded_alpine_package_installs` checks metadata skipping, install, and remove |
+| `Hello-RustyOS-RPM-1.0-1.x86_64.rpm` | RPM package with a zstd-compressed newc cpio payload (`usr/bin/hello-rustyos-rpm` and a `.desktop` entry); seeded as `~/Downloads/Hello-RustyOS-RPM-1.0-1.x86_64.rpm` | Installs as `hello-rustyos-rpm`; runs natively and prints `Hello from RustyOS RPM!` then `This RPM package used a zstd-compressed cpio payload.` (QEMU smoke); host test `seeded_rpm_package_installs` checks the payload, install, and remove |
 | `Hello-Windows.exe` | 2,560-byte `no_std` x86-64 PE console program; seeded as `~/Downloads/Hello-Windows.exe` | Installs as `hello-windows`; Wine runs it with exit 0 and prints `Hello from Windows on Wine!` (QEMU smoke) |
 | `zstd-deb_1.0_amd64.deb` | Debian package with zstd-compressed control and data archives; payload script echoes `hello zstd deb` | Host unit test `zstd_deb_and_rpm_payloads_install`: detects, installs as `zstd-deb-test`, checks the script, and rejects bad zstd frames |
 | `zstd-rpm-1.0-1.x86_64.rpm` | RPM package with a zstd payload; payload script echoes `hello zstd rpm` | Host unit test `zstd_deb_and_rpm_payloads_install`: detects and installs as `zstd-rpm`, checks the script |
 
-The zstd fixtures (including the seeded `Hello-RustyOS-ZSTD` sample) were
-generated with Node.js `zlib.zstdCompressSync` from small shell-app payloads,
-the same kind of payload the other host tests use.
+The zstd, RPM, and Alpine fixtures (including the seeded `Hello-RustyOS-ZSTD`,
+`Hello-RustyOS-RPM`, and `Hello-RustyOS-Alpine` samples) were generated with
+Node.js `zlib` from small shell-app payloads, the same kind of payload the
+other host tests use.
 
 Host tests detect and validate the xz Debian sample and install it when an
 `xz` tool is on `PATH` (the test skips the install step cleanly when none is
-available). The seeded zstd Debian sample installs in a host test without an
-external tool because zstd decode is in Rust. In the guest, xz payloads use
-the bundled Alpine `xz` 5.8.5 tool and `liblzma` in the initramfs. The xz and
-zstd install paths and the Wine run path are verified in the QEMU smoke test.
-A host regression test also feeds an oversized xz stream and checks that
-decompression fails at the 128 MiB limit without hanging.
+available). The seeded zstd Debian, RPM, and Alpine `.apk` samples install and
+remove in host tests without an external tool because zstd and gzip decode are
+in Rust. In the guest, xz payloads use the bundled Alpine `xz` 5.8.5 tool and
+`liblzma` in the initramfs. The xz and zstd Debian, Alpine `.apk`, RPM, and
+Wine paths are verified in the QEMU smoke test. A host regression test also
+feeds an oversized xz stream and checks that decompression fails at the 128
+MiB limit without hanging.

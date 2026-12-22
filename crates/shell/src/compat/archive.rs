@@ -978,6 +978,16 @@ pub fn welcome_zstd_package() -> &'static [u8] {
     include_bytes!("../../assets/Hello-RustyOS-ZSTD-1.0-linux.deb")
 }
 
+/// Small Alpine `.apk` sample seeded in `~/Downloads`.
+pub fn welcome_alpine_package() -> &'static [u8] {
+    include_bytes!("../../assets/Hello-RustyOS-Alpine-1.0-r0.apk")
+}
+
+/// Small zstd-payload RPM sample seeded in `~/Downloads`.
+pub fn welcome_rpm_package() -> &'static [u8] {
+    include_bytes!("../../assets/Hello-RustyOS-RPM-1.0-1.x86_64.rpm")
+}
+
 /// Small 64-bit Windows console executable seeded in `~/Downloads`.
 pub fn welcome_windows_exe() -> &'static [u8] {
     include_bytes!("../../assets/Hello-Windows.exe")

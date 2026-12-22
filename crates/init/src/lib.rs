@@ -1277,6 +1277,14 @@ mod platform {
             rustyos_shell::compat::welcome_zstd_package(),
         );
         write_bytes_if_missing(
+            &home.join("Downloads/Hello-RustyOS-RPM-1.0-1.x86_64.rpm"),
+            rustyos_shell::compat::welcome_rpm_package(),
+        );
+        write_bytes_if_missing(
+            &home.join("Downloads/Hello-RustyOS-Alpine-1.0-r0.apk"),
+            rustyos_shell::compat::welcome_alpine_package(),
+        );
+        write_bytes_if_missing(
             &home.join("Downloads/Hello-Windows.exe"),
             rustyos_shell::compat::welcome_windows_exe(),
         );

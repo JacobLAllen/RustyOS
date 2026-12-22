@@ -46,9 +46,11 @@ are later roadmap work, not requirements to boot or test the current VM.
 - **App Installer and compatibility engine (2026-12-22):** ninth built-in app
   (Available / Installed / Runtimes), `/bin/rustyos-run` CLI (`list`, `scan`,
   `info`, `install`, `run`, `remove`, `runtimes`), `/init --app-sandbox
-  compat`, and four seeded samples under `Downloads/`:
+  compat`, and six seeded samples under `Downloads/`:
   `Hello-RustyOS-1.0-linux.tar.gz`, `Hello-RustyOS-XZ-1.0-linux.deb`,
-  `Hello-RustyOS-ZSTD-1.0-linux.deb`, and `Hello-Windows.exe`. Installs static x86-64 Linux ELF and shell apps,
+  `Hello-RustyOS-ZSTD-1.0-linux.deb`, `Hello-RustyOS-RPM-1.0-1.x86_64.rpm`,
+  `Hello-RustyOS-Alpine-1.0-r0.apk`, and `Hello-Windows.exe`. Installs static
+  x86-64 Linux ELF and shell apps,
   `.deb` (gzip/xz/zstd/uncompressed), `.rpm` (gzip/xz/zstd/uncompressed),
   Alpine `.apk`, `.tar`, and `.tar.gz` into
   `/home/rusty/Applications/<id>/` with a `rustyos-app.conf` manifest; dynamic
@@ -60,10 +62,12 @@ are later roadmap work, not requirements to boot or test the current VM.
   MSI and the macOS/Android adapters need a runtime. Safety bounds: 96 MiB
   package, 128 MiB extraction and zstd/xz decompression, 4,096 files,
   path-traversal/symlink-escape rejection, no maintainer scripts. QEMU smoke
-  installs, runs, and removes the Linux tar.gz (`Hello from RustyOS!`), the xz
-  `.deb` (`Hello from RustyOS XZ!`), the zstd `.deb` (`Hello from RustyOS
-  ZSTD!`), and `Hello-Windows.exe` via Wine (`Hello from Windows on Wine!`)
-  through the UI, and tests the CLI in Terminal.
+  installs, runs, and removes the Linux tar.gz (`Hello from RustyOS!`), the
+  Alpine `.apk` (`Hello from RustyOS Alpine!`), the zstd-payload RPM (`Hello
+  from RustyOS RPM!`), the xz `.deb` (`Hello from RustyOS XZ!`), the zstd
+  `.deb` (`Hello from RustyOS ZSTD!`), and `Hello-Windows.exe` via Wine
+  (`Hello from Windows on Wine!`) through the UI, and tests the CLI in
+  Terminal.
 - Interactive software-rendered shell: menu bar, Dock with hover labels,
   desktop icons, Launcher search, Control Center, About dialog, confirm
   dialogs.

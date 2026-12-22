@@ -409,13 +409,16 @@ supervisor:
   `Downloads`, welcome notes, default settings, and the demo packages
   `Downloads/Hello-RustyOS-1.0-linux.tar.gz`,
   `Downloads/Hello-RustyOS-XZ-1.0-linux.deb`,
-  `Downloads/Hello-RustyOS-ZSTD-1.0-linux.deb`, and
+  `Downloads/Hello-RustyOS-ZSTD-1.0-linux.deb`,
+  `Downloads/Hello-RustyOS-RPM-1.0-1.x86_64.rpm`,
+  `Downloads/Hello-RustyOS-Alpine-1.0-r0.apk`, and
   `Downloads/Hello-Windows.exe` only when files are missing, so a populated
   data disk keeps user changes. The tar.gz demo package is generated at
   runtime by `compat::welcome_package()` (shell app `usr/bin/hello-rustyos`
-  plus a `.desktop` entry); the xz and zstd Debian samples and the Windows
-  `.exe` are embedded fixtures. Init recursively sets tmpfs ownership to
-  `1000:1000` (disk ownership comes from the vfat mount options).
+  plus a `.desktop` entry); the xz and zstd Debian samples, the RPM and
+  Alpine `.apk` samples, and the Windows `.exe` are embedded fixtures. Init
+  recursively sets tmpfs ownership to `1000:1000` (disk ownership comes from
+  the vfat mount options).
 - Settings and notes are written immediately to `/home/rusty`. The smoke test
   checks that `hello vm notes` and `light-glass` appear on the raw data disk,
   then reboots a second VM with the same disk and verifies restored
@@ -569,8 +572,8 @@ the non-root session process:
     clear error if none is available; output is capped at 128 MiB with the
     `xz` child killed when the limit is reached; host previews without `xz`
     cannot install xz payloads). The QEMU smoke test installs and runs the
-    seeded xz and zstd Debian packages; zstd `.rpm` payloads are covered by
-    host unit tests.
+    seeded xz and zstd Debian packages, the Alpine `.apk`, and the
+    zstd-payload RPM; the gzip-payload RPM path is covered by host unit tests.
   - **Windows `.exe`/`.msi`**: PE header (machine/subsystem; x86-64 only,
     32-bit images are rejected at install and launch) or OLE/MSI signature
     checked, payload staged, backend `wine`. Nine Wine assets (Wine 11.21 plus
@@ -800,8 +803,12 @@ refuses digest mismatches.
   same disk. It also types `rustyos-run info/scan/install/run/list/remove`
   and `/init compat runtimes` in Terminal (all exit 0), opens App Installer
   from the Dock, installs/runs/removes the seeded
-  `Hello-RustyOS-1.0-linux.tar.gz` (`output="Hello from RustyOS!"`), the xz
-  Debian package `Hello-RustyOS-XZ-1.0-linux.deb`
+  `Hello-RustyOS-1.0-linux.tar.gz` (`output="Hello from RustyOS!"`), the
+  Alpine `.apk` package `Hello-RustyOS-Alpine-1.0-r0.apk`
+  (`id=hello-rustyos-alpine backend=native exit=0 ... output="Hello from
+  RustyOS Alpine!"`), the RPM package `Hello-RustyOS-RPM-1.0-1.x86_64.rpm`
+  (`id=hello-rustyos-rpm backend=native exit=0 ... output="Hello from RustyOS
+  RPM!"`), the xz Debian package `Hello-RustyOS-XZ-1.0-linux.deb`
   (`id=hello-rustyos-xz backend=native exit=0 ... output="Hello from RustyOS
   XZ!"`), the zstd Debian package `Hello-RustyOS-ZSTD-1.0-linux.deb`
   (`id=hello-rustyos-zstd backend=native exit=0 ... output="Hello from RustyOS
