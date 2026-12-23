@@ -43,6 +43,15 @@ are later roadmap work, not requirements to boot or test the current VM.
   allowing `/dev/null`, home/tmp writes, and read-only backups; boot
   self-tests include `RUSTYOS_APP_SANDBOX_SELFTEST` and smoke checks the
   lock/app-sandbox markers and outcomes.
+- **Reminders app (2026-12-23):** tenth built-in app with an input field, Add
+  button, clickable done toggles, delete controls, and open/done counts.
+  Tasks save as `[ ]`/`[x]` lines in
+  `/home/rusty/.config/rustyos/reminders.txt` through a new `reminders`
+  Landlock helper profile (the seventh profile, config directory writable like
+  Settings); the boot app-sandbox self-test now covers seven profiles. QEMU
+  smoke adds and completes a reminder through the UI, checks the saved line
+  on the raw data disk, and after reboot reopens Reminders and toggles the
+  restored task back to open.
 - **App Installer and compatibility engine (2026-12-22):** ninth built-in app
   (Available / Installed / Runtimes), `/bin/rustyos-run` CLI (`list`, `scan`,
   `info`, `install`, `run`, `remove`, `runtimes`), `/init --app-sandbox
@@ -88,20 +97,21 @@ are later roadmap work, not requirements to boot or test the current VM.
 - Built-in apps: Files, Terminal (real BusyBox `sh`), Notes, Calculator,
   six-page System Settings (Appearance, Desktop, Display, Accessibility,
   Date & Time, System), Wallpaper Gallery (four original procedural
-  wallpapers), Calendar, Activity Monitor, and App Installer. Files adds New File, Rename,
-  row selection, and Move to Trash; Notes adds Ctrl+A/C/X/V clipboard edits;
-  Terminal adds Up/Down history; Control Center adds **Take Screenshot**
-  (clean desktop PNG in `Pictures/`).
+  wallpapers), Calendar, Activity Monitor, App Installer, and Reminders.
+  Files adds New File, Rename, row selection, and Move to Trash; Notes adds
+  Ctrl+A/C/X/V clipboard edits; Terminal adds Up/Down history; Reminders adds
+  a saved checklist; Control Center adds **Take Screenshot** (clean desktop
+  PNG in `Pictures/`).
 - Real evdev input: virtio keyboard, virtio tablet, PS/2 mouse, USB HID
   modules; US keymap and modifier handling; event-driven idle loop.
 - Live theme, desktop, display, accessibility, and clock settings with
   settings saved to `/home/rusty/.config/rustyos/settings.toml`; Reset
   Appearance resets appearance options, Reset All Settings restores all
   defaults, and Restore Latest Backup reloads settings and the clock.
-- `rustyos.test=1` desktop self-test verified in QEMU (12/12 checks, including
+- `rustyos.test=1` desktop self-test verified in QEMU (13/13 checks, including
   Reset Appearance, Files create/rename/Trash, Calendar month navigation,
-  Activity Monitor refresh, and screenshot PNG save), automated in
-  `tests/qemu-boot-modes.mjs`.
+  Activity Monitor refresh, Reminders add/complete save, and screenshot PNG
+  save), automated in `tests/qemu-boot-modes.mjs`.
 - Direct DRM/KMS dumb-buffer presentation on `/dev/dri/card0`
   (`SETCRTC`, XRGB8888, `DIRTYFB`) with `/dev/fb0` fallback (ADR 0007; ADR
   0012 replaced this with double-buffered page flips and a broker).
@@ -147,12 +157,16 @@ are later roadmap work, not requirements to boot or test the current VM.
 - Direct `mount(2)`, `sethostname(2)`, `finit_module(2)`, and `sync(2)` calls
   through the marked `rustyos-sys` FFI crate, ordered module loading with a
   BusyBox fallback, and splash/desktop startup overlap.
-- Automated `tests/qemu-boot-modes.mjs` coverage: DRM/disk self-test 12/12,
-  fbdev/RAM fallback 12/12, reset-on-disk 12/12, restore-command self-test under
-  the session sandbox, legacy FAT16 superfloppy on `/dev/vda` 12/12, interactive
-  `desktop=off` shell; Launcher open state marked
-  with   `RUSTYOS_LAUNCHER_OPEN` to avoid flaky pixel-only retries. Full-range
-  FAT16 geometry tests cover 8..=1024 MiB.
+- Automated `tests/qemu-boot-modes.mjs` coverage (script expectations):
+  DRM/disk self-test 13/13, fbdev/RAM fallback 13/13, reset-on-disk 13/13,
+  restore-command self-test under the session sandbox, legacy FAT16 superfloppy
+  on `/dev/vda` 13/13, interactive `desktop=off` shell; seven-profile
+  app-sandbox self-test; Launcher open state marked with
+  `RUSTYOS_LAUNCHER_OPEN` to avoid flaky pixel-only retries. On the 2026-12-23
+  Reminders build, the DRM/disk and fbdev/RAM self-test modes passed directly
+  in QEMU (13/13, `profiles=7`); the full 21-mode rerun is blocked by Windows
+  Defender on temporary ISOs. Full-range FAT16 geometry tests cover
+  8..=1024 MiB.
 - Interactive VM launcher `tests/run-vm.mjs`: auto-detects QEMU and UEFI
   firmware, uses a temporary copy of `rustyos-data.img` by default, and
   supports `--no-disk`, `--data-out <path>`, `--serial`, `--display`,
@@ -209,11 +223,11 @@ are later roadmap work, not requirements to boot or test the current VM.
   navigation/focus ring, desktop/context menus, Alt+Tab app switcher,
   drag-and-drop files. (A single-user lock screen, Control Center screenshots,
   Terminal history, and Notes clipboard shortcuts exist.)
-- More built-in apps and settings: Text Editor, Preview, Clock, Reminders,
-  Weather, Music, Photos, Archive Utility, Disk Utility, Installer, Software
-  Update, Help, web browser, mail client, terminal tabs; localization catalog;
-  sound; screen reader and contrast settings. (Calendar and Activity Monitor
-  now exist.)
+- More built-in apps and settings: Text Editor, Preview, Clock, Weather,
+  Music, Photos, Archive Utility, Disk Utility, Installer, Software Update,
+  Help, web browser, mail client, terminal tabs; localization catalog;
+  sound; screen reader and contrast settings. (Calendar, Activity Monitor,
+  App Installer, and Reminders now exist.)
 - Networking and connectivity: TCP/IP stack setup, Wi-Fi/Ethernet manager,
   DHCP, DNS, firewall, remote access, and browser engine. The preview boots
   with no network configuration.
@@ -239,7 +253,7 @@ are later roadmap work, not requirements to boot or test the current VM.
   environment.
 - Build on the non-root desktop session split, session-wide Landlock +
   seccomp policy, single-user lock screen, uid 1001 display/input broker, and
-  six per-app file profiles: installed apps now run in their own helper
+  seven per-app file profiles: installed apps now run in their own helper
   process with per-app Landlock and seccomp policies (own folder, private
   temp folder, read-only approved files); still open are mount namespaces,
   separate app users, a shared-memory/damage frame protocol, multi-user

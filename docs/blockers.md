@@ -9,10 +9,10 @@ records what was tried and the next concrete step. M0 history is kept in
 - **Blocks:** boot-time target "QEMU boots to a graphical desktop in under 5 s
   with software rendering".
 - **Status:** Open. The desktop boots and is interactive; measured time still
-  misses the target on this host. Latest `test.iso` (2026-12-22 installed-sandbox
-  build) reached desktop-ready at 25,349 ms under the same TCG
-  profile (Rust init 17,241 ms; first frame render 192.05 ms, present 170.17 ms;
-  persistence reboot 28,246 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
+  misses the target on this host. Latest `test.iso` (2026-12-23 Reminders
+  build) reached desktop-ready at 21,971 ms under the same TCG
+  profile (Rust init 15,785 ms; first frame render 171.06 ms, present 82.33 ms;
+  persistence reboot 21,914 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
   the bundled Wine runtime and raises pre-init and boot time. Earlier
   2026-12-19 numbers below remain historical.
 - **Evidence (2026-12-18, Windows host, official QEMU 11.1.0 installer in a
@@ -57,7 +57,8 @@ records what was tried and the next concrete step. M0 history is kept in
   - Automated boot-mode regression coverage: DRM/disk, fbdev/RAM, reset,
     restore, session crash recovery, session timeout recovery, splash hold
     timing, legacy superfloppy, and desktop=off passed (9/9 at that point;
-    the later ext4/recovery/lock work expanded coverage to 12/12).
+    the later ext4/recovery/lock work expanded coverage to 21 modes; the
+    current self-test expectations are 13/13 with seven app profiles).
   - Earlier attempts: `-machine pc` and `-machine q35` (an earlier M0 run
     needed `no_timer_check` under TCG; that workaround was removed after the
     clean 2026-12-18 runs, and B-002 is mitigated for TCG tests by
@@ -68,10 +69,10 @@ records what was tried and the next concrete step. M0 history is kept in
     accelerator found`). QEMU 11.2.0-rc4 portable hung at startup; official
     QEMU 11.1.0 works (B-006). No KVM on Windows and no other accelerated
     host.
-- **Cause assessment:** 9,093 ms passed before Rust init started in the latest
+- **Cause assessment:** 15,785 ms passed before Rust init started in the latest
   smoke run, dominated by QEMU/OVMF boot and loader/kernel startup under TCG.
-  Init, session handoff, and the first frame add about 7.0 s on this host
-  (16,055 ms desktop-ready); the TCG startup floor remains above 5 s by
+  Init, session handoff, and the first frame add about 6.2 s on this host
+  (21,971 ms desktop-ready); the TCG startup floor remains above 5 s by
   itself.
 - **Pre-init investigation (2026-12-19, QEMU 11.1.0 TCG, `-cpu qemu64,-tsc`,
   clean command line):** warm standalone runs of `test.iso` reached
@@ -450,8 +451,9 @@ records what was tried and the next concrete step. M0 history is kept in
 
 - **Blocks:** full privilege-separation, login, and sandbox claims.
 - **Status:** Partially addressed. A single-user lock screen, a uid 1001
-  display/input broker, Landlock profiles for all six apps, and a dedicated
-  per-app sandbox process with Landlock + seccomp for installed apps exist;
+  display/input broker, Landlock profiles for all seven file apps (including
+  Reminders), and a dedicated per-app sandbox process with Landlock + seccomp
+  for installed apps exist;
   mount namespaces, separate app users, multi-user/login service, and service
   supervision remain open.
 - **Current state:** the default desktop no longer runs inside the root PID 1
@@ -556,7 +558,9 @@ records what was tried and the next concrete step. M0 history is kept in
     Calculator and Gallery profiles are only exercised by the self-test
     because those apps perform no file I/O. Boot logs
     `RUSTYOS_APP_SANDBOX_SELFTEST profile=<name> ...`, and
-    `RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=6`. Installed apps run
+    `RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=7`. Reminders loads and
+    saves `~/.config/rustyos/reminders.txt` through its own `reminders`
+    profile, which grants only the RustyOS config directory. Installed apps run
     through a separate `--app-sandbox installed <id>` helper process: the app
     root and manifest are read-only, only `Applications/<id>/files` and the
     private `/tmp/rustyos-apps/<id>` temp folder are writable (plus the Wine
@@ -594,7 +598,7 @@ records what was tried and the next concrete step. M0 history is kept in
     code 12). PID 1 then logs `RUSTYOS_NO_FRAMEBUFFER: continuing to shell`,
     runs the shell self-test, and powers off. Both post-frame failure paths
     are VM-tested.
-  - The six built-in app profiles are per-operation file-access profiles inside
+  - The seven built-in app profiles are per-operation file-access profiles inside
     the session process, not separate app processes, mount namespaces, or a
     Wayland client boundary. Installed apps have separate helper processes and
     per-app Landlock + seccomp policies, but they still run as uid 1000 with

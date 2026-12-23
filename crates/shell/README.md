@@ -18,6 +18,10 @@ state, window manager, menu bar, Dock, overlays, and built-in apps:
 - Notes: editable text editor with save to the writable home directory
   through the `notes` helper profile (`Documents`/`Projects` only), persisted
   on an attached FAT16 data disk or ext4 install target when present.
+- Reminders: checklist with an input field, Add button, done toggles, delete
+  controls, and open/done counts. Tasks save as `[ ]`/`[x]` lines in
+  `/home/rusty/.config/rustyos/reminders.txt` through the `reminders` helper
+  profile.
 - Lock screen: `/home/.rustyos-auth` holds a salted iterated SHA-256 record
   (fresh password `rusty`); the normal desktop starts locked, wrong passwords
   are denied, and System menu → Lock Screen re-locks. `rustyos.lock=0` skips
@@ -42,16 +46,18 @@ cached layers presented through the DRM/KMS (or `/dev/fb0`) backend. It
 starts no timers; the session loop in `rustyos-init` blocks on input events
 and wakes at the next minute boundary only to update the clock.
 
-`Desktop::run_self_test()` (used by `rustyos.test=1`) checks 8 items:
+`Desktop::run_self_test()` (used by `rustyos.test=1`) checks 13 items:
 Terminal command execution, Notes save, Calculator `6*7`, Settings light
-theme, Reset Appearance defaults, Gallery wallpaper, Files listing, and
-non-empty frame composition. It returns `(DesktopAction::PowerOff, all_ok)`;
+theme, Reset Appearance defaults, Gallery wallpaper, Files listing, Files
+create/rename/Trash, Calendar month navigation, Activity Monitor refresh,
+Reminders add/complete save, screenshot PNG save, and non-empty frame
+composition. It returns `(DesktopAction::PowerOff, all_ok)`;
 `rustyos-init` maps a failed check run to session exit code 13 and logs
 `RUSTYOS_TEST_DONE ... ok=false`. The desktop runs as uid/gid 1000 in a
 separate session process; display frames and input pass through the uid
 1001 broker (`DisplayClient`/`InputClient`). Terminal, Files, Notes,
-Settings, Calculator, and Gallery each have an additive per-app Landlock
-helper profile; these are operation-level file profiles, not separate app
+Settings, Reminders, Calculator, and Gallery each have an additive per-app
+Landlock helper profile; these are operation-level file profiles, not separate app
 processes or mount namespaces. Calculator and Gallery have no file I/O routed
 through their profiles yet.
 

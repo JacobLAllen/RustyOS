@@ -90,18 +90,19 @@ security claim.
   only the broker opens them. `/dev/zero` is probed blocked (a non-permission
   error fails the probe) and the helper status is logged as
   `RUSTYOS_APP_SANDBOX`. The same helper supports additive `files`, `notes`,
-  `settings`, `calculator`, `gallery`, and `compat` profiles; `compat` is a
-  legacy alias for the Terminal Landlock rules kept for manual use (it is not
-  in the six-profile boot self-test list). App Installer and `rustyos-run`
-  use the stricter `installed` profile described below. Files may write only
-  `/home/rusty`, Notes only `Documents`/`Projects`, Settings only
-  `.config/rustyos`, and Calculator/Gallery are read-only; all keep
-  `/dev/null` and deny raw `/dev`.   Files listing, reading, folder/file creation,
-  renames, Trash moves, and screenshot PNG writes (16 MiB cap) run through
-  helper ops (`--list/--read/--mkdir/--write/--rename/--write-bytes`);
-  Notes save and Settings save use their own profiles; Calculator/Gallery
+  `settings`, `reminders`, `calculator`, `gallery`, and `compat` profiles;
+  `compat` is a legacy alias for the Terminal Landlock rules kept for manual
+  use (it is not in the seven-profile boot self-test list). App Installer
+  and `rustyos-run` use the stricter `installed` profile described below.
+  Files may write only `/home/rusty`, Notes only `Documents`/`Projects`,
+  Settings and Reminders only `.config/rustyos`, and Calculator/Gallery are
+  read-only; all keep `/dev/null` and deny raw `/dev`. Files listing,
+  reading, folder/file creation, renames, Trash moves, and screenshot PNG
+  writes (16 MiB cap) run through helper ops
+  (`--list/--read/--mkdir/--write/--rename/--write-bytes`); Notes save,
+  Settings save, and Reminders save use their own profiles; Calculator/Gallery
   profiles are exercised by the self-test only. Smoke tests verify `/dev/zero` and `/dev/dri/card0`
-  denial, `/dev/null` access, Notes/Settings saves, Files listing, and
+  denial, `/dev/null` access, Notes/Settings/Reminders saves, Files listing, and
   `rustyos-restore list` exit 0 through helpers; `echo x > /proc/self/comm`
   exits 1.
 - **App Installer and compatibility engine:** package files are treated as
@@ -334,7 +335,7 @@ security claim.
   they share uid 1000 with the desktop session and Terminal; there are no
   user namespaces. The desktop session and Terminal run as non-root `rusty`
   under session-wide Landlock + seccomp and share uid, `/home/rusty`, and
-  `/tmp`; the six static built-in app profiles are additive helper operations
+  `/tmp`; the seven static built-in app profiles are additive helper operations
   in the session, and Calculator/Gallery have no file work routed through
   them. The uid 1001 broker owns display/input devices,
   shares gid 1000 and `root:rusty` `0660` device DAC access, and exposes

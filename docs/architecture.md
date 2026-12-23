@@ -20,10 +20,11 @@ seccomp-bpf denylist before it builds the desktop; `rustyos.reset=1` backs up
 reset backup into `/home/rusty` from Terminal (ADR 0010). ADR 0011 added the
 lock screen, blank ext4 install target (`rustyos.install=1`/`e2fsck`), and
 `rustyos.recovery=1` rescue shell. ADR 0012 adds DRM page flips, the
-broker, six per-app Landlock profiles, off-disk ext4 backup mirror/retention,
-boot-time restore, a home schema v2 marker, and a Settings restore button.
-The App Installer and compatibility engine (`crates/shell/src/compat/`, the
-ninth built-in app, `/bin/rustyos-run`, and the `compat` app-sandbox profile)
+broker, per-app Landlock profiles (now seven including Reminders), off-disk
+ext4 backup mirror/retention, boot-time restore, a home schema v2 marker,
+and a Settings restore button. The App Installer and compatibility engine
+(`crates/shell/src/compat/`, `/bin/rustyos-run`, and the `compat` app-sandbox
+profile)
 install Linux apps and packages under `/home/rusty/Applications/<id>/`, launch
 them natively, run 64-bit Windows console `.exe` apps with a bundled Wine
 runtime, and validate/stage `.msi`, macOS `.dmg`, and Android `.apk` packages
@@ -130,8 +131,8 @@ Boot options:
   not mounted in this mode, so `rustyos-restore` needs a normal desktop boot
   (Terminal). `rustyos.poweroff_on_shell_exit=1` powers off when that shell
   exits.
-- `rustyos.test=1` runs the app-sandbox self-test for all six profiles plus
-  `Desktop::run_self_test()` (12 checks) inside the non-root session, prints
+- `rustyos.test=1` runs the app-sandbox self-test for all seven profiles plus
+  `Desktop::run_self_test()` (13 checks) inside the non-root session, prints
   `RUSTYOS_APP_SANDBOX_SELFTEST`, `RUSTYOS_SELFTEST_*`, and `RUSTYOS_TEST_DONE`,
   then exits for poweroff. On ext4 test sessions it also seeds the hidden 0600
   private restore fixture that a later reset boot backs up for the restore
@@ -253,18 +254,19 @@ operations:
   gate; the hash file is readable by uid 1000 and is not a secure login
   service.
 - `rustyos-init --app-sandbox <profile> <op>` supports `terminal`, `files`,
-  `notes`, `settings`, `calculator`, `gallery`, `compat`, and `installed`.
-  `compat` is a legacy alias for the Terminal Landlock rules and is not used
-  by App Installer; neither `compat` nor `installed` is in the six-profile
-  boot self-test list. The static profiles accept only uid 1000, apply an
+  `notes`, `settings`, `reminders`, `calculator`, `gallery`, `compat`, and
+  `installed`. `compat` is a legacy alias for the Terminal Landlock rules and
+  is not used by App Installer; neither `compat` nor `installed` is in the
+  seven-profile boot self-test list. The static profiles accept only uid 1000, apply an
   additive Landlock layer over the session policy, keep `/dev/null` usable,
   deny raw `/dev` nodes by probe (`/dev/zero` blocked), write
   `/tmp/rustyos-app-sandbox.status`, and run the command or native op
   (`--list`, `--read`, `--mkdir`, `--write`, `--rename`, `--write-bytes`).
   Terminal may write `/home/rusty` and `/tmp` and read both backup roots;
-  Files only `/home/rusty`; Notes only `Documents`/`Projects`; Settings only
-  `.config/rustyos`; Calculator and Gallery are read-only. `--write-bytes`
-  accepts at most 16 MiB of binary data and is used for PNG screenshots.
+  Files only `/home/rusty`; Notes only `Documents`/`Projects`; Settings and
+  Reminders only `.config/rustyos`; Calculator and Gallery are read-only.
+  `--write-bytes` accepts at most 16 MiB of binary data and is used for PNG
+  screenshots.
 - `--app-sandbox installed <app-id> <program> ...` is the installed-app
   profile. It reads the manifest and approvals before restricting itself,
   creates `/tmp/rustyos-apps/<id>/{home,tmp}` (and, for Wine, the prefix and
@@ -294,11 +296,11 @@ operations:
   while `CreateProcessW` and `TerminateProcess` stop a live child
   (`signal=terminate-ok:pre=258:wait=0:exit=7`); no syscall was relaxed. The app
   runs in its own process, not inside the shell process. Parent/self-test logs
-  use `RUSTYOS_APP_SANDBOX` and `RUSTYOS_APP_SANDBOX_SELFTEST ... profiles=6`.
+  use `RUSTYOS_APP_SANDBOX` and `RUSTYOS_APP_SANDBOX_SELFTEST ... profiles=7`.
   Files listing, reads, folder and file creation, renames, Trash moves, and
-  screenshot writes, Notes save, and Settings save go through the static
-  helpers; Calculator/Gallery profiles are only exercised by the self-test
-  because those apps do no file I/O.
+  screenshot writes, Notes save, Settings save, and Reminders save go through
+  the static helpers; Calculator/Gallery profiles are only exercised by the
+  self-test because those apps do no file I/O.
 - Still missing: mount namespaces, separate app users, multi-user session
   manager, and service supervision. Installed apps have separate processes
   and per-app Landlock/seccomp policies but run as uid 1000; the shell, app
@@ -406,7 +408,7 @@ supervisor:
 - **RAM fallback** (no disk or `rustyos.persistence=off`): init mounts tmpfs
   on `/home` and logs   `RUSTYOS_HOME mode=ram`. The smoke and DRM self-test
   runs used the data disk; the automated fallback self-test mode verified
-  `RUSTYOS_HOME mode=ram device=tmpfs fs=tmpfs` and 12/12 checks.
+  `RUSTYOS_HOME mode=ram device=tmpfs fs=tmpfs` and 13/13 checks.
 - **Reset**: `rustyos.reset=1` first copies `/home/rusty` to
   `/home/.rustyos-backups/reset-<uptime_ms>`, syncs the filesystem, and logs
   `RUSTYOS_HOME_BACKUP path=... files=<n> bytes=<n>`. If the copy fails
@@ -491,11 +493,11 @@ the non-root session process:
   inside the workspace above the Dock.
 - **Chrome**: menu bar (RustyOS system menu, focused app menu, Launcher search,
   Control Center, clock), Dock (Files, Terminal, Notes, Calculator, Settings,
-  Gallery, Calendar, Activity Monitor, App Installer, Trash; hover labels,
-  running indicators), desktop icons (Home, Documents, Trash).
+  Gallery, Calendar, Activity Monitor, App Installer, Reminders, Trash; hover
+  labels, running indicators), desktop icons (Home, Documents, Trash).
 - **Overlays**: system menu (About, Settings, Gallery, Restart, Shut Down),
   app menu, Launcher with substring app filter and a 4-column tile grid (three
-  rows for nine apps), Control
+  rows for ten apps), Control
   Center (theme, accent, Reduce Transparency, Gallery/Settings shortcuts,
   **Take Screenshot**), About dialog, and a confirmation dialog for
   Restart/Shut Down.
@@ -541,6 +543,13 @@ the non-root session process:
   - **Activity Monitor**: reads `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`,
     `/proc/uptime`, and `/proc/<pid>/stat` for CPU busy percentage, memory,
     load average, uptime, and process count/resident memory, with Refresh.
+  - **Reminders**: input field, Add button, and checklist. Enter or Add saves
+    a task, clicking a task toggles it done, and the x control deletes it.
+    Tasks load and save through `/init --app-sandbox reminders` as `[ ]` and
+    `[x]` lines in `/home/rusty/.config/rustyos/reminders.txt`; the header
+    shows open/done counts and the footer shows save status. It logs
+    `RUSTYOS_REMINDER_ADDED`, `RUSTYOS_REMINDER_TOGGLED`, and
+    `RUSTYOS_REMINDER_DELETED` markers.
   - **App Installer**: tabs **Available**, **Installed**, and **Runtimes**.
     Available scans `~/Downloads`, `~/Desktop`, and home for package files,
     shows format/size/runtime/notes, and installs on **Install**. Installed
@@ -685,12 +694,12 @@ the non-root session process:
     `RUSTYOS_INSTALLER_RUN ... exit=... ok=... output=...`, and
     `RUSTYOS_INSTALLER_REMOVE id=... ok=...`; after a UI run it logs the
     helper status as `RUSTYOS_APP_SANDBOX app=<id> profile=installed ...`.
-- **Self-test**: `Desktop::run_self_test()` runs 12 checks inside the session:
+- **Self-test**: `Desktop::run_self_test()` runs 13 checks inside the session:
   Terminal command, Notes save, Calculator `6*7`, Settings light theme,
   Reset Appearance defaults, Gallery wallpaper, Files listing, Files
   create/rename/Trash flow, Calendar month navigation, Activity Monitor
-  refresh (live `/proc` sample on Linux), screenshot PNG save, and non-empty
-  frame composition.
+  refresh (live `/proc` sample on Linux), Reminders add/complete save,
+  screenshot PNG save, and non-empty frame composition.
 
 ### Rendering and caching
 
@@ -902,7 +911,7 @@ refuses digest mismatches.
   subsets, VRAM, 3D, artifact prefix, and `ARTIFACTS_DIR`.
 - **`tests/qemu-boot-modes.mjs`**: builds temporary ISOs with
   `rustyos-image-builder iso --cmdline ...` and verifies 21 cases: DRM/disk
-  self-test with broker sandbox/frame-1 page-flip probes and six-profile
+  self-test with broker sandbox/frame-1 page-flip probes and seven-profile
   `RUSTYOS_APP_SANDBOX_SELFTEST`, fbdev/RAM fallback, reset-on-existing-disk
   with prune, restore-command self-test on that backup, ext4 install
   self-test, ext4 reboot fsck self-test, ext4 reset backup with a 0600 private

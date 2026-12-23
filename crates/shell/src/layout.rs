@@ -119,7 +119,7 @@ pub struct DockLayout {
 }
 
 impl DockLayout {
-    /// Returns 0..=8 for apps and 9 for Trash.
+    /// Returns 0..=9 for apps and 10 for Trash.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         for (index, rect) in self.app_rects.iter().enumerate() {
             if rect.contains(x, y) {
@@ -161,7 +161,7 @@ pub fn dock_layout(width: u32, height: u32) -> DockLayout {
     }
 }
 
-/// Screen center of a Dock icon (0..=7 apps, 8 Trash).
+/// Screen center of a Dock icon (0..=9 apps, 10 Trash).
 pub fn dock_icon_center(layout: &DockLayout, index: usize) -> (f32, f32) {
     if index >= DOCK_APP_COUNT {
         (layout.trash_rect.center_x(), layout.dock.y + 31.0)
@@ -680,6 +680,67 @@ pub fn installer_layout(inner: RectF) -> InstallerLayout {
         secondary,
         status,
         row_height: 50.0,
+    }
+}
+
+// ---------- Reminders ----------
+
+pub struct RemindersLayout {
+    pub input: RectF,
+    pub add: RectF,
+    pub list: RectF,
+    pub status: RectF,
+    pub row_height: f32,
+}
+
+impl RemindersLayout {
+    pub fn visible_rows(&self) -> usize {
+        (((self.list.h - 8.0) / self.row_height).floor() as usize).max(1)
+    }
+
+    pub fn row_rect(&self, visible_row: usize) -> RectF {
+        RectF::new(
+            self.list.x + 6.0,
+            self.list.y + 4.0 + visible_row as f32 * self.row_height,
+            (self.list.w - 12.0).max(10.0),
+            self.row_height - 4.0,
+        )
+    }
+
+    pub fn delete_rect(&self, visible_row: usize) -> RectF {
+        let row = self.row_rect(visible_row);
+        RectF::new(row.right() - 34.0, row.center_y() - 14.0, 28.0, 28.0)
+    }
+}
+
+pub fn reminders_layout(inner: RectF) -> RemindersLayout {
+    let pad = 20.0;
+    let input = RectF::new(
+        inner.x + pad,
+        inner.y + 70.0,
+        (inner.w - 2.0 * pad - 80.0).max(60.0),
+        32.0,
+    );
+    let add = RectF::new(input.right() + 8.0, input.y, 72.0, 32.0);
+    let status = RectF::new(
+        inner.x + pad,
+        inner.bottom() - 34.0,
+        (inner.w - 2.0 * pad).max(40.0),
+        24.0,
+    );
+    let list_top = input.bottom() + 14.0;
+    let list = RectF::new(
+        inner.x + pad,
+        list_top,
+        (inner.w - 2.0 * pad).max(80.0),
+        (status.y - 10.0 - list_top).max(60.0),
+    );
+    RemindersLayout {
+        input,
+        add,
+        list,
+        status,
+        row_height: 44.0,
     }
 }
 

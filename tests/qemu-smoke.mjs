@@ -232,10 +232,10 @@ function workspace() {
   return { x: 10, y: top, w: WIDTH - 20, h: bottom - top };
 }
 
-const DOCK_APP_COUNT = 9;
+const DOCK_APP_COUNT = 10;
 
 function dockCenter(index) {
-  // Nine apps plus Trash: 10 icons, 8 gaps between app icons, divider zone.
+  // Ten apps plus Trash: 11 icons, 9 gaps between app icons, divider zone.
   const dockW = DOCK_PADDING_X * 2 + DOCK_ICON * (DOCK_APP_COUNT + 1) + DOCK_GAP * (DOCK_APP_COUNT - 1) + 16;
   const dockX = (WIDTH - dockW) / 2;
   const dockY = HEIGHT - DOCK_BOTTOM_MARGIN - DOCK_HEIGHT;
@@ -255,6 +255,7 @@ function nextWindowRect(kind, cascade) {
     calendar: [760, 600],
     activity: [760, 560],
     installer: [860, 600],
+    reminders: [620, 560],
   };
   const [w, h] = sizes[kind];
   const ws = workspace();
@@ -321,6 +322,19 @@ function installerLayout(rect) {
   const secondary = { x: primary.x + 122, y: primary.y, w: 118, h: 34 };
   const rowCenter = (i) => ({ x: list.x + 60, y: list.y + 4 + i * 50 + 23 });
   return { tabs, refresh, list, details, primary, secondary, status, rowCenter };
+}
+
+function remindersLayout(rect) {
+  const inner = content(rect);
+  const pad = 20;
+  const input = { x: inner.x + pad, y: inner.y + 70, w: Math.max(60, inner.w - 2 * pad - 80), h: 32 };
+  const add = { x: input.x + input.w + 8, y: input.y, w: 72, h: 32 };
+  const status = { x: inner.x + pad, y: inner.y + inner.h - 34, w: Math.max(40, inner.w - 2 * pad), h: 24 };
+  const listTop = input.y + input.h + 14;
+  const list = { x: inner.x + pad, y: listTop, w: Math.max(80, inner.w - 2 * pad), h: Math.max(60, status.y - 10 - listTop) };
+  const rowCenter = (i) => ({ x: list.x + 6 + (list.w - 12) / 2, y: list.y + 4 + i * 44 + 20 });
+  const deleteCenter = (i) => ({ x: list.x + 6 + (list.w - 12) - 34 + 14, y: list.y + 4 + i * 44 + 20 });
+  return { input, add, list, status, rowCenter, deleteCenter };
 }
 
 function filesControls(rect) {
@@ -693,6 +707,7 @@ async function main() {
     const dockCalendar = dock(6);
     const dockActivity = dock(7);
     const dockInstaller = dock(8);
+    const dockReminders = dock(9);
 
     // The guest renders in software under TCG, so a full redraw with several
     // open windows can take a couple of seconds. Wait for each state to reach
@@ -1199,6 +1214,22 @@ async function main() {
     await terminalCommand('rm -f /home/rusty/Documents/wine-probe.txt');
     console.log('wine probe: SetFileTime and SetFileAttributesW failed with error 5; TerminateProcess stopped the live child (pre=258, wait=0, exit=7); Wine helper reported signals=blocked metadata=blocked');
 
+    // ---------- Reminders: add and complete a reminder ----------
+    // Reminders is the tenth new window in this flow, so it uses cascade 9.
+    await click(dockReminders.x, dockReminders.y, 350);
+    await waitMarker('RUSTYOS_APP_OPEN app=reminders', 15000);
+    await typeText('Review RustyOS');
+    await sendKey(['ret']);
+    await waitMarker('RUSTYOS_REMINDER_ADDED saved=true count=1 open=1 done=0', 15000);
+    const remindersRect = nextWindowRect('reminders', 9);
+    const reminders = remindersLayout(remindersRect);
+    const reminderRow = reminders.rowCenter(0);
+    await click(reminderRow.x, reminderRow.y, 350);
+    await waitMarker('RUSTYOS_REMINDER_TOGGLED index=0 done=true saved=true open=0 done_count=1', 15000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-reminders');
+    console.log('reminders: added and completed a reminder saved to ~/.config/rustyos/reminders.txt');
+
     // ---------- Control Center: toggle Reduce Transparency ----------
     // Use the menu-bar control center reported by the shell; toggle center is
     // (1236, 207).
@@ -1286,7 +1317,10 @@ async function main() {
     ) {
       fail('installed app manifest was not written to rustyos-data.img');
     }
-    console.log('persistence: note text, light-glass settings, and the installed app manifest are on the data disk');
+    if (!diskBytes.includes(Buffer.from('[x] Review RustyOS'))) {
+      fail('saved reminder was not written to rustyos-data.img');
+    }
+    console.log('persistence: note text, light-glass settings, installed app manifest, and completed reminder are on the data disk');
 
     // ---------- Second boot: same data disk, verify restored settings ----------
     const serialPort2 = await getFreePort();
@@ -1382,6 +1416,19 @@ async function main() {
           'installed app run after reboot',
         );
         console.log('persistence reboot: hello-rustyos was still installed and ran from ~/Applications');
+        const dockReminders2 = dockCenter(9);
+        await qmp2Click(dockReminders2.x, dockReminders2.y, 350);
+        await wait2('RUSTYOS_APP_OPEN app=reminders', 'Reminders open after reboot');
+        await sleep(1000);
+        const remindersRect2 = nextWindowRect('reminders', 1);
+        const reminders2 = remindersLayout(remindersRect2);
+        const reminderRow2 = reminders2.rowCenter(0);
+        await qmp2Click(reminderRow2.x, reminderRow2.y, 350);
+        await wait2(
+          'RUSTYOS_REMINDER_TOGGLED index=0 done=false saved=true open=1 done_count=0',
+          'restored reminder toggled after reboot',
+        );
+        console.log('persistence reboot: restored reminder loaded its done state and toggled back');
       } finally {
         qmp2.close();
       }
@@ -1418,7 +1465,7 @@ async function main() {
       const maxPresent = Math.max(...framesSeen.map((f) => f.present));
       console.log(`frames presented: ${framesSeen.length} (max render ${maxRender} ms, max present ${maxPresent} ms)`);
     }
-    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox and ran every seeded format through the CLI, installed-app sandbox probe blocked other home reads/writes/chmod and allowed only an approved file, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, App Installer refreshed, rejected the invalid AppImage, installed and ran every seeded package through the installed-app sandbox profile, timed out Sleep-Windows.exe with Wine, control center toggle, screenshot saved, shutdown confirm, installed app run after reboot');
+    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox and ran every seeded format through the CLI, installed-app sandbox probe blocked other home reads/writes/chmod and allowed only an approved file, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, App Installer refreshed, rejected the invalid AppImage, installed and ran every seeded package through the installed-app sandbox profile, timed out Sleep-Windows.exe with Wine, Reminders added and completed a saved task, control center toggle, screenshot saved, shutdown confirm, installed app and reminder restored after reboot');
     console.log('PASS: QEMU desktop smoke test');
   } catch (error) {
     markersDone = true;

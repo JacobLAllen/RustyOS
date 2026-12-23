@@ -309,8 +309,8 @@ pub fn harden_broker() -> io::Result<SandboxStatus> {
 
 /// Apply and self-check a named per-app Landlock profile on top of the
 /// session policy. Supported profiles: `terminal`, `files`, `notes`,
-/// `settings`, `calculator`, and `gallery`. Returns `None` for an unknown
-/// profile.
+/// `settings`, `reminders`, `calculator`, and `gallery`. Returns `None` for
+/// an unknown profile.
 #[cfg(target_os = "linux")]
 pub fn harden_app(profile: &str) -> io::Result<Option<SandboxStatus>> {
     // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1) takes scalar arguments and has no
@@ -843,6 +843,13 @@ fn landlock_settings_rules(abi: u32) -> Vec<(&'static str, u64)> {
     ]
 }
 
+/// Profile rules for Reminders: only the RustyOS config directory is writable,
+/// matching Settings.
+#[cfg(any(target_os = "linux", test))]
+fn landlock_reminders_rules(abi: u32) -> Vec<(&'static str, u64)> {
+    landlock_settings_rules(abi)
+}
+
 /// Profile rules for Calculator and Gallery: read-only tools, no writable
 /// user paths except `/dev/null`.
 #[cfg(any(target_os = "linux", test))]
@@ -943,6 +950,7 @@ pub fn landlock_app_rules(profile: &str, abi: u32) -> Option<Vec<(&'static str, 
         "files" => Some(landlock_files_rules(abi)),
         "notes" => Some(landlock_notes_rules(abi)),
         "settings" => Some(landlock_settings_rules(abi)),
+        "reminders" => Some(landlock_reminders_rules(abi)),
         "calculator" | "gallery" => Some(landlock_readonly_app_rules(abi)),
         _ => None,
     }
@@ -1518,7 +1526,7 @@ mod tests {
         assert!(rule("files", "/tmp").is_none());
         assert!(rule("files", "/dev").is_none());
         assert_eq!(rule("files", "/"), Some(LANDLOCK_ACCESS_FS_READ_DIR));
-        for profile in ["notes", "settings", "calculator", "gallery"] {
+        for profile in ["notes", "settings", "reminders", "calculator", "gallery"] {
             assert_eq!(
                 rule(profile, "/"),
                 Some(LANDLOCK_ACCESS_FS_EXECUTE),
@@ -1541,16 +1549,19 @@ mod tests {
             0
         );
         assert!(rule("notes", "/tmp").is_none());
-        // Settings writes only its config directory.
-        assert!(
-            rule("settings", "/home/rusty/.config/rustyos").unwrap()
-                & LANDLOCK_ACCESS_FS_WRITE_FILE
-                != 0
-        );
-        assert_eq!(
-            rule("settings", "/home/rusty").unwrap() & LANDLOCK_ACCESS_FS_WRITE_FILE,
-            0
-        );
+        // Settings and Reminders write only their app files in the config
+        // directory, never the home root.
+        for profile in ["settings", "reminders"] {
+            assert!(
+                rule(profile, "/home/rusty/.config/rustyos").unwrap()
+                    & LANDLOCK_ACCESS_FS_WRITE_FILE
+                    != 0
+            );
+            assert_eq!(
+                rule(profile, "/home/rusty").unwrap() & LANDLOCK_ACCESS_FS_WRITE_FILE,
+                0
+            );
+        }
         // Calculator and Gallery are read-only.
         for profile in ["calculator", "gallery"] {
             let rules = landlock_app_rules(profile, 6).expect("profile");

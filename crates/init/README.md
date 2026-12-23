@@ -156,16 +156,17 @@ Modes:
   `rustyos.test=present-fail-after-first-clock` (accept frame 1, then reject
   later frames). All make the session exit with no-display code 12.
 - App-sandbox helpers: `/init --app-sandbox <profile> <command...>` supports
-  `terminal`, `files`, `notes`, `settings`, `calculator`, and `gallery`.
-  Requires uid 1000, applies an additive Landlock layer over the session
-  policy (raw `/dev` denied, `/dev/null` kept), probes `/dev/zero` blocked and
-  a write outside the profile, writes `/tmp/rustyos-app-sandbox.status`, and
-  execs the command. Terminal writes home and `/tmp` and reads both backup
-  roots; Files writes only `/home/rusty`; Notes writes `Documents`/`Projects`;
-  Settings writes `.config/rustyos`; Calculator/Gallery are read-only. Native
-  ops `--list`, `--read`, `--mkdir`, `--write` let the shell pass file work to
-  the helper. `rustyos.test=1` runs all six profiles and logs
-  `RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=6` before the 8 desktop
+  `terminal`, `files`, `notes`, `settings`, `reminders`, `calculator`, and
+  `gallery`. Requires uid 1000, applies an additive Landlock layer over the
+  session policy (raw `/dev` denied, `/dev/null` kept), probes `/dev/zero`
+  blocked and a write outside the profile, writes
+  `/tmp/rustyos-app-sandbox.status`, and execs the command. Terminal writes
+  home and `/tmp` and reads both backup roots; Files writes only
+  `/home/rusty`; Notes writes `Documents`/`Projects`; Settings and Reminders
+  write `.config/rustyos`; Calculator/Gallery are read-only. Native ops
+  `--list`, `--read`, `--mkdir`, `--write` let the shell pass file work to the
+  helper. `rustyos.test=1` runs all seven profiles and logs
+  `RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=7` before the 13 desktop
   checks.
 - `rustyos.test=crash`: the sandboxed session signals display handoff, logs
   `RUSTYOS_SESSION_CRASH_TEST`, and exits with code 1 without a power action.

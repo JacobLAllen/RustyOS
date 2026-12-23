@@ -7,12 +7,12 @@ use glass_render::{Canvas, FontWeight, Fonts, RectF};
 
 use crate::apps::{
     format_uptime, AppState, CalendarState, FilesState, InstallerState, InstallerTab, MonitorState,
-    NotesState, SettingsState,
+    NotesState, RemindersState, SettingsState,
 };
 use crate::clock;
 use crate::layout::{
     calc_layout, calendar_layout, files_layout, gallery_layout, installer_layout, monitor_layout,
-    notes_layout, settings_layout, terminal_rect, CALC_KEYS,
+    notes_layout, reminders_layout, settings_layout, terminal_rect, CALC_KEYS,
 };
 use crate::settings::{
     accent_id, Brightness, SessionSettings, SettingsPage, ThemePreset, WallpaperStyle,
@@ -54,6 +54,7 @@ pub fn render_app(
         }
         AppState::Activity(monitor) => render_activity(canvas, inner, monitor, theme, fonts),
         AppState::Installer(installer) => render_installer(canvas, inner, installer, theme, fonts),
+        AppState::Reminders(reminders) => render_reminders(canvas, inner, reminders, theme, fonts),
     }
 }
 
@@ -1706,6 +1707,213 @@ fn render_calendar(
         info.y + 208.0,
         10.5,
         p.text_tertiary,
+    );
+}
+
+fn render_reminders(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &RemindersState,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    let rl = reminders_layout(inner);
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        "Reminders",
+        inner.x + 22.0,
+        inner.y + 34.0,
+        20.0,
+        p.text_primary,
+    );
+    fonts.draw(
+        canvas,
+        FontWeight::Regular,
+        &state.summary(),
+        inner.x + 22.0,
+        inner.y + 55.0,
+        11.5,
+        p.text_tertiary,
+    );
+
+    draw_card(canvas, rl.input, 10.0, theme);
+    let text_x = rl.input.x + 14.0;
+    let max_input_w = (rl.input.w - 28.0).max(20.0);
+    let placeholder = state.input.is_empty();
+    let input_text = if placeholder {
+        "Add a reminder...".to_string()
+    } else {
+        state.input.clone()
+    };
+    let shown = truncate_tail_to_width(fonts, FontWeight::Regular, &input_text, 13.0, max_input_w);
+    fonts.draw_middle(
+        canvas,
+        FontWeight::Regular,
+        &shown,
+        text_x,
+        rl.input.center_y(),
+        13.0,
+        if placeholder {
+            p.text_tertiary
+        } else {
+            p.text_primary
+        },
+    );
+    let full_input_w = fonts.width(FontWeight::Regular, &state.input, 13.0);
+    let caret_x = if placeholder {
+        text_x
+    } else if full_input_w > max_input_w {
+        text_x + max_input_w
+    } else {
+        text_x + full_input_w
+    };
+    canvas.fill_rect(
+        RectF::new(caret_x, rl.input.center_y() - 9.0, 1.6, 18.0),
+        if placeholder {
+            p.accent.with_alpha(150)
+        } else {
+            p.accent.lighten(0.2)
+        },
+    );
+    draw_button(
+        canvas,
+        rl.add,
+        "Add",
+        !state.input.trim().is_empty(),
+        theme,
+        fonts,
+        11.5,
+    );
+
+    draw_card(canvas, rl.list, 14.0, theme);
+    let capacity = rl.visible_rows();
+    if state.items.is_empty() {
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Medium,
+            "No reminders yet",
+            rl.list.center_x(),
+            rl.list.center_y() - 10.0,
+            13.0,
+            p.text_secondary,
+        );
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Regular,
+            "Type a reminder above and press Enter.",
+            rl.list.center_x(),
+            rl.list.center_y() + 12.0,
+            11.0,
+            p.text_tertiary,
+        );
+    } else {
+        for row in 0..capacity {
+            let index = state.scroll + row;
+            let Some(item) = state.items.get(index) else {
+                break;
+            };
+            let row_rect = rl.row_rect(row);
+            let row_cy = row_rect.center_y();
+            canvas.fill_round_rect(
+                row_rect,
+                9.0,
+                p.fill_subtle.with_alpha(if item.done { 60 } else { 120 }),
+            );
+            let circle_x = row_rect.x + 22.0;
+            if item.done {
+                canvas.fill_circle(circle_x, row_cy, 9.0, p.accent);
+                draw_glyph(
+                    canvas,
+                    Glyph::Check,
+                    circle_x,
+                    row_cy,
+                    12.0,
+                    p.text_on_accent,
+                );
+            } else {
+                canvas.stroke_circle(circle_x, row_cy, 8.5, 1.5, p.text_tertiary);
+            }
+            let delete = rl.delete_rect(row);
+            let item_x = row_rect.x + 44.0;
+            let max_item_w = (delete.x - 8.0 - item_x).max(20.0);
+            let shown_item =
+                truncate_to_width(fonts, FontWeight::Medium, &item.text, 12.5, max_item_w);
+            fonts.draw_middle(
+                canvas,
+                FontWeight::Medium,
+                &shown_item,
+                item_x,
+                row_cy,
+                12.5,
+                if item.done {
+                    p.text_tertiary
+                } else {
+                    p.text_primary
+                },
+            );
+            if item.done {
+                let line_w = fonts.width(FontWeight::Medium, &shown_item, 12.5);
+                canvas.draw_line(
+                    item_x,
+                    row_cy,
+                    item_x + line_w,
+                    row_cy,
+                    1.2,
+                    p.text_tertiary.with_alpha(180),
+                );
+            }
+            draw_glyph(
+                canvas,
+                Glyph::Close,
+                delete.center_x(),
+                delete.center_y(),
+                11.0,
+                p.text_tertiary,
+            );
+            if row + 1 < capacity && index + 1 < state.items.len() {
+                canvas.fill_rect(
+                    RectF::new(
+                        rl.list.x + 14.0,
+                        row_rect.bottom() + 2.0,
+                        rl.list.w - 28.0,
+                        1.0,
+                    ),
+                    p.separator.with_alpha(16),
+                );
+            }
+        }
+    }
+
+    let status_error = state.status.starts_with("Cannot")
+        || state.status.starts_with("Too many")
+        || state.status.starts_with("Reminder is");
+    canvas.fill_circle(
+        rl.status.x + 6.0,
+        rl.status.center_y(),
+        3.5,
+        if status_error {
+            p.control_close
+        } else {
+            p.accent
+        },
+    );
+    let status = truncate_to_width(
+        fonts,
+        FontWeight::Medium,
+        &state.status,
+        11.0,
+        (rl.status.w - 20.0).max(20.0),
+    );
+    fonts.draw_middle(
+        canvas,
+        FontWeight::Medium,
+        &status,
+        rl.status.x + 18.0,
+        rl.status.center_y(),
+        11.0,
+        p.text_secondary,
     );
 }
 

@@ -3,7 +3,7 @@
 //! Inside RustyOS each app's file I/O runs through
 //! `/init --app-sandbox <profile> --<op>` so the operation is restricted to
 //! that app's policy (for example Notes can write only Documents/Projects and
-//! Settings only its config directory). On the host, where `/init` is absent,
+//! Settings and Reminders their config files). On the host, where `/init` is absent,
 //! the same helpers fall back to direct filesystem calls for previews and
 //! unit tests.
 

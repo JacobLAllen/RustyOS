@@ -37,7 +37,8 @@ use crate::animation::{
 };
 use crate::apps::{
     filter_apps, AppKind, AppState, CalculatorState, CalendarState, FilesPromptAction, FilesState,
-    InstallerState, InstallerTab, MonitorState, NotesState, SettingsState, TerminalState,
+    InstallerState, InstallerTab, MonitorState, NotesState, RemindersState, SettingsState,
+    TerminalState,
 };
 use crate::keys::{DesktopInput, Key, Modifiers, MouseButton};
 use crate::layout::*;
@@ -716,6 +717,7 @@ impl Desktop {
             AppKind::Calendar => (760.0, 600.0, 560.0, 460.0),
             AppKind::Activity => (760.0, 560.0, 560.0, 420.0),
             AppKind::Installer => (860.0, 600.0, 680.0, 440.0),
+            AppKind::Reminders => (620.0, 560.0, 400.0, 340.0),
         }
     }
 
@@ -1082,6 +1084,7 @@ impl Desktop {
             }
             AppKind::Activity => AppState::Activity(MonitorState::new()),
             AppKind::Installer => AppState::Installer(InstallerState::new(&self.home)),
+            AppKind::Reminders => AppState::Reminders(RemindersState::load(&self.home)),
         };
         self.push_window(kind, state);
     }
@@ -1651,6 +1654,33 @@ impl Desktop {
                                 file_marker = installer.remove_selected(&home);
                                 layer_dirty = true;
                             }
+                        }
+                    }
+                }
+                AppState::Reminders(reminders) => {
+                    let rl = reminders_layout(content);
+                    if rl.add.contains(x, y) {
+                        if let Some(marker) = reminders.submit_input() {
+                            file_marker = Some(marker);
+                        }
+                        layer_dirty = true;
+                    } else if rl.list.contains(x, y) {
+                        let visible = rl.visible_rows();
+                        let row = (((y - (rl.list.y + 4.0)) / rl.row_height).floor().max(0.0)
+                            as usize)
+                            .min(visible.saturating_sub(1));
+                        let index = reminders.scroll + row;
+                        if index < reminders.items.len() {
+                            let marker = if rl.delete_rect(row).contains(x, y) {
+                                reminders.delete(index)
+                            } else {
+                                reminders.toggle(index)
+                            };
+                            reminders.clamp_scroll(visible);
+                            if let Some(marker) = marker {
+                                file_marker = Some(marker);
+                            }
+                            layer_dirty = true;
                         }
                     }
                 }
@@ -2317,6 +2347,26 @@ impl Desktop {
                         layer_dirty = true;
                     }
                 }
+                AppState::Reminders(reminders) => {
+                    let mut changed = false;
+                    match key {
+                        Key::Enter => {
+                            if let Some(marker) = reminders.submit_input() {
+                                file_marker = Some(marker);
+                            }
+                            changed = true;
+                        }
+                        Key::Escape => changed = reminders.clear_input(),
+                        Key::Backspace => changed = reminders.backspace(),
+                        Key::Char(ch) if !mods.ctrl && !mods.alt && !ch.is_control() => {
+                            changed = reminders.push_input(ch);
+                        }
+                        _ => {}
+                    }
+                    if changed {
+                        layer_dirty = true;
+                    }
+                }
                 AppState::Settings(_)
                 | AppState::Gallery
                 | AppState::Calendar(_)
@@ -2467,6 +2517,12 @@ impl Desktop {
                         window.layer_dirty = true;
                         self.mark_dirty();
                     }
+                }
+            } else if let AppState::Reminders(reminders) = &mut window.state {
+                let rl = reminders_layout(content);
+                if rl.list.contains(x, y) && reminders.scroll_by(delta, rl.visible_rows()) {
+                    window.layer_dirty = true;
+                    self.mark_dirty();
                 }
             }
             return;
@@ -3119,7 +3175,27 @@ impl Desktop {
             passed += 1;
         }
 
-        // 11. Screenshot: save the clean desktop from the Control Center.
+        // 11. Reminders: add and complete a reminder, saved through its profile.
+        total += 1;
+        let (rem_x, rem_y) = dock_icon_center(&dock, AppKind::Reminders.dock_index());
+        self.synthetic_click(rem_x, rem_y);
+        self.synthetic_type("Self test reminder");
+        let _ = self.synthetic_key(Key::Enter, Modifiers::default());
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Reminders) {
+            let rl = reminders_layout(window_content_rect(rect));
+            let row = rl.row_rect(0);
+            self.synthetic_click(row.center_x(), row.center_y());
+        }
+        let reminders_text =
+            fs::read_to_string(self.home.join(crate::apps::REMINDERS_RELATIVE_PATH))
+                .unwrap_or_default();
+        let reminders_ok = reminders_text.contains("[x] Self test reminder");
+        self.log(&format!("RUSTYOS_SELFTEST_REMINDERS ok={reminders_ok}"));
+        if reminders_ok {
+            passed += 1;
+        }
+
+        // 12. Screenshot: save the clean desktop from the Control Center.
         total += 1;
         let mb = self.menu_bar();
         self.synthetic_click(mb.control.center_x(), mb.control.center_y());
@@ -3152,7 +3228,7 @@ impl Desktop {
             passed += 1;
         }
 
-        // 12. Compose a frame to prove layers render.
+        // 13. Compose a frame to prove layers render.
         total += 1;
         let width = self.width;
         let height = self.height;
@@ -4059,6 +4135,95 @@ mod tests {
                 _ => None,
             });
         assert_eq!(selected, Some((2026, 12, 19)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reminders_ui_adds_toggles_and_deletes_reminders() {
+        let (mut desktop, dir) = test_desktop("reminders-ui");
+        desktop.open_app(AppKind::Reminders);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Reminders).unwrap());
+        let rl = reminders_layout(content);
+        desktop.type_text("Review RustyOS");
+        desktop.press_key(Key::Enter);
+        let path = dir.join(crate::apps::REMINDERS_RELATIVE_PATH);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[ ] Review RustyOS\n");
+        desktop.type_text("Second task");
+        click(&mut desktop, rl.add.center_x(), rl.add.center_y());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[ ] Review RustyOS\n[ ] Second task\n"
+        );
+        let row = rl.row_rect(0);
+        click(&mut desktop, row.center_x(), row.center_y());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[x] Review RustyOS\n[ ] Second task\n"
+        );
+        let delete = rl.delete_rect(1);
+        click(&mut desktop, delete.center_x(), delete.center_y());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[x] Review RustyOS\n");
+        let reminders = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Reminders(reminders) => Some(reminders),
+                _ => None,
+            })
+            .expect("Reminders window");
+        assert_eq!(reminders.items.len(), 1);
+        assert!(reminders.items[0].done);
+        let _ = desktop.frame();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reminders_ui_scrolls_and_clamps_after_delete() {
+        let (mut desktop, dir) = test_desktop("reminders-scroll");
+        desktop.open_app(AppKind::Reminders);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Reminders).unwrap());
+        let rl = reminders_layout(content);
+        let visible = rl.visible_rows();
+        assert!(visible >= 2);
+        for i in 0..=visible {
+            desktop.type_text(&format!("Task {}", i + 1));
+            desktop.press_key(Key::Enter);
+        }
+        let list = rl.list;
+        let _ = desktop.handle_input(DesktopInput::PointerAbs {
+            x: list.center_x() / desktop.width() as f32,
+            y: list.center_y() / desktop.height() as f32,
+        });
+        let _ = desktop.handle_input(DesktopInput::Wheel { delta: -1 });
+        let reminders = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Reminders(reminders) => Some(reminders),
+                _ => None,
+            })
+            .expect("Reminders window");
+        assert_eq!(reminders.items.len(), visible + 1);
+        assert_eq!(reminders.scroll, 1);
+
+        // Delete the first visible row (Task 2) at scroll 1; the rest fits on one page.
+        let delete = rl.delete_rect(0);
+        click(&mut desktop, delete.center_x(), delete.center_y());
+        let reminders = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Reminders(reminders) => Some(reminders),
+                _ => None,
+            })
+            .expect("Reminders window");
+        assert_eq!(reminders.items.len(), visible);
+        assert_eq!(reminders.scroll, 0);
+        let saved = fs::read_to_string(dir.join(crate::apps::REMINDERS_RELATIVE_PATH)).unwrap();
+        assert!(!saved.contains("Task 2\n"));
+        assert!(saved.starts_with("[ ] Task 1\n"));
+        assert!(saved.contains(&format!("[ ] Task {}\n", visible + 1)));
+        let _ = desktop.frame();
         let _ = fs::remove_dir_all(&dir);
     }
 

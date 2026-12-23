@@ -2287,11 +2287,12 @@ mod platform {
     /// App-sandbox self-test: run the helper for every app profile, check the
     /// `/dev/zero` and write probes, and confirm the wrapped command runs.
     fn app_sandbox_selftest() -> bool {
-        const PROFILES: [(&str, &str); 6] = [
+        const PROFILES: [(&str, &str); 7] = [
             ("terminal", "allowed"),
             ("files", "allowed"),
             ("notes", "blocked"),
             ("settings", "blocked"),
+            ("reminders", "blocked"),
             ("calculator", "blocked"),
             ("gallery", "blocked"),
         ];
@@ -3189,7 +3190,7 @@ mod platform {
                 }
                 out.flush().map(|_| 0).unwrap_or(1)
             }
-            ("files" | "notes" | "settings", "--read") => {
+            ("files" | "notes" | "settings" | "reminders", "--read") => {
                 let metadata = match fs::metadata(path) {
                     Ok(metadata) => metadata,
                     Err(err) => return error(&format!("stat {path}: {err}")),
@@ -3224,7 +3225,7 @@ mod platform {
                     Err(err) => error(&format!("rename {path} -> {target}: {err}")),
                 }
             }
-            ("files" | "notes" | "settings", "--write") => {
+            ("files" | "notes" | "settings" | "reminders", "--write") => {
                 match app_op_write_stdin(path, APP_OP_MAX_BYTES) {
                     Ok(()) => 0,
                     Err(err) => error(&err),
@@ -3325,6 +3326,7 @@ mod platform {
                 | "files"
                 | "notes"
                 | "settings"
+                | "reminders"
                 | "calculator"
                 | "gallery"
                 | "compat"
@@ -3495,7 +3497,7 @@ mod platform {
             );
         }
         // Probe writes in the home root: allowed for Terminal and Files,
-        // blocked for Notes/Settings/Calculator/Gallery.
+        // blocked for Notes/Settings/Reminders/Calculator/Gallery.
         let write_probe_path = format!("/home/rusty/.rustyos-app-probe-{}", std::process::id());
         let write_probe = match fs::OpenOptions::new()
             .write(true)

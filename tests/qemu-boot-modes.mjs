@@ -4,13 +4,13 @@
 // Builds temporary ISOs with different kernel command lines from the current
 // init binary and cached pinned inputs, then boots each in QEMU:
 //
-//   1. self-test: DRM + MBR-partitioned persistent disk, 12/12 checks, sandbox probes
-//   2. fallback:  fbdev + RAM home (rustyos.persistence=off), 12/12 checks, sandbox
+//   1. self-test: DRM + MBR-partitioned persistent disk, 13/13 checks, sandbox probes
+//   2. fallback:  fbdev + RAM home (rustyos.persistence=off), 13/13 checks, sandbox
 //   3. reset:     same data disk with rustyos.reset=1, backs up then removes files
 //   4. restore:   same data disk with rustyos.test=restore, restores the backup
 //                 through /bin/rustyos-restore under the session sandbox
-//   5. ext4 install: blank MBR target formatted with ext4, fsck, 12/12 checks
-//   6. ext4 reboot: same ext4 disk, fsck + persistence + 12/12 checks
+//   5. ext4 install: blank MBR target formatted with ext4, fsck, 13/13 checks
+//   6. ext4 reboot: same ext4 disk, fsck + persistence + 13/13 checks
 //   7. ext4 reset: same ext4 disk backs up a 0600 private fixture and mirrors it
 //                 to an ext4 off-disk disk, then resets
 //   8. ext4 restore: uid 1000 restore of that ext4 backup reads the 0600 file
@@ -25,13 +25,13 @@
 //  16. broker clock present failure after frame 1: no input; the minute tick
 //      triggers a rejected second present; session exits code 12
 //  17. splash:    rustyos.splash_ms=2500 holds the splash for at least 2500 ms
-//  18. legacy:    DRM + legacy FAT16 superfloppy mounted as /dev/vda, 12/12 checks
+//  18. legacy:    DRM + legacy FAT16 superfloppy mounted as /dev/vda, 13/13 checks
 //  19. off-disk install+reset: blank /dev/vdb formatted ext4, backup mirrored
 //  20. off-disk boot restore: fresh home disk restored from /mnt/backup backup
 //  21. desktop=off: compatibility shell over serial, runs a command, exits
 //
 // Also checks the display broker (uid 1001, Landlock+seccomp, page-flip) and
-// per-app Landlock helpers for Files/Notes/Settings/Calculator/Gallery.
+// per-app Landlock helpers for Files/Notes/Settings/Reminders/Calculator/Gallery.
 //
 // Environment overrides:
 //   QEMU_BIN            QEMU binary (default: qemu-system-x86_64)
@@ -429,7 +429,7 @@ async function main() {
         iso: buildIso('selftest', `${baseCmdline} rustyos.test=1`),
         artifact: 'qemu-selftest.log',
         checks: [
-          { contains: ['cmdline parsed: desktop=true test=true', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=vfat', 'RUSTYOS_HOME_SCHEMA version=2 status=upgraded', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_TERMINAL_EXEC user=rusty mode=direct', 'RUSTYOS_APP_SANDBOX_SELFTEST ok=true', 'RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=6', 'RUSTYOS_APP_SANDBOX app=notes landlock_abi=', 'RUSTYOS_APP_SANDBOX app=settings landlock_abi=', 'RUSTYOS_APP_SANDBOX app=files landlock_abi=', 'RUSTYOS_APP_SANDBOX app=calculator landlock_abi=', 'RUSTYOS_APP_SANDBOX app=gallery landlock_abi=', 'RUSTYOS_BROKER_SANDBOX applied=landlock+seccomp no_new_privs=1 seccomp_mode=2 landlock_probe=blocked seccomp_probe=blocked home_probe=blocked', 'RUSTYOS_SESSION_SPAWN user=rusty uid=1000', 'RUSTYOS_BROKER_SPAWN user=broker uid=1001 gid=1000', 'RUSTYOS_BROKER_ACCEPT kind=input uid=1000', 'RUSTYOS_BROKER_ACCEPT kind=display uid=1000', 'RUSTYOS_DISPLAY_CLIENT broker=connected backend=drm sync=page-flip', 'RUSTYOS_BROKER_REAPED code=Some(0)', 'RUSTYOS_SELFTEST_RESET ok=true', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
+          { contains: ['cmdline parsed: desktop=true test=true', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=vfat', 'RUSTYOS_HOME_SCHEMA version=2 status=upgraded', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_TERMINAL_EXEC user=rusty mode=direct', 'RUSTYOS_APP_SANDBOX_SELFTEST ok=true', 'RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=7', 'RUSTYOS_APP_SANDBOX app=notes landlock_abi=', 'RUSTYOS_APP_SANDBOX app=settings landlock_abi=', 'RUSTYOS_APP_SANDBOX app=files landlock_abi=', 'RUSTYOS_APP_SANDBOX app=calculator landlock_abi=', 'RUSTYOS_APP_SANDBOX app=gallery landlock_abi=', 'RUSTYOS_APP_SANDBOX app=reminders landlock_abi=', 'RUSTYOS_BROKER_SANDBOX applied=landlock+seccomp no_new_privs=1 seccomp_mode=2 landlock_probe=blocked seccomp_probe=blocked home_probe=blocked', 'RUSTYOS_SESSION_SPAWN user=rusty uid=1000', 'RUSTYOS_BROKER_SPAWN user=broker uid=1001 gid=1000', 'RUSTYOS_BROKER_ACCEPT kind=input uid=1000', 'RUSTYOS_BROKER_ACCEPT kind=display uid=1000', 'RUSTYOS_DISPLAY_CLIENT broker=connected backend=drm sync=page-flip', 'RUSTYOS_BROKER_REAPED code=Some(0)', 'RUSTYOS_SELFTEST_RESET ok=true', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
           { regex: sandboxLine },
           { regex: /RUSTYOS_BROKER_FRAME frames=1 checksum=[0-9a-f]+ sync=page-flip uptime_ms=\d+/ },
           { marker: 'framebuffer ready: 1280x800', contains: ['backend=drm', 'sync=page-flip'] },
@@ -442,7 +442,7 @@ async function main() {
         iso: buildIso('fallback', `${baseCmdline} rustyos.test=1 rustyos.display=fbdev rustyos.persistence=off`),
         artifact: 'qemu-selftest-fallback.log',
         checks: [
-          { contains: ['cmdline parsed: desktop=true test=true', 'persistence=false display=fbdev', 'RUSTYOS_HOME mode=ram device=tmpfs fs=tmpfs', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_DISPLAY_CLIENT broker=connected backend=fbdev sync=fbdev', 'RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=6', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true', 'ok=true'] },
+          { contains: ['cmdline parsed: desktop=true test=true', 'persistence=false display=fbdev', 'RUSTYOS_HOME mode=ram device=tmpfs fs=tmpfs', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_DISPLAY_CLIENT broker=connected backend=fbdev sync=fbdev', 'RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=7', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true', 'ok=true'] },
           { regex: sandboxLine },
           { marker: 'framebuffer ready: 1280x800', contains: ['backend=fbdev', 'sync=fbdev'] },
           { marker: 'RUSTYOS_TEST_DONE', contains: ['RUSTYOS_SHUTDOWN_REQUESTED action=PowerOff'] },
@@ -454,7 +454,7 @@ async function main() {
         iso: buildIso('reset', `${baseCmdline} rustyos.test=1 rustyos.reset=1`),
         artifact: 'qemu-selftest-reset.log',
         checks: [
-          { contains: ['cmdline parsed: desktop=true test=true', 'reset=true', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=vfat', 'RUSTYOS_HOME_BACKUP path=/home/.rustyos-backups/reset-', 'RUSTYOS_HOME_RESET removed=', 'RUSTYOS_BACKUP_PRUNE root=/home/.rustyos-backups keep=3', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true'] },
+          { contains: ['cmdline parsed: desktop=true test=true', 'reset=true', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=vfat', 'RUSTYOS_HOME_BACKUP path=/home/.rustyos-backups/reset-', 'RUSTYOS_HOME_RESET removed=', 'RUSTYOS_BACKUP_PRUNE root=/home/.rustyos-backups keep=3', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true'] },
           { regex: sandboxLine },
           { regex: /RUSTYOS_HOME_BACKUP path=(\/home\/\.rustyos-backups\/reset-\d+) files=[1-9]\d* bytes=[1-9]\d* uptime_ms=\d+[\s\S]*?RUSTYOS_HOME_RESET removed=[1-9]\d* backup=\1 path=\/home\/rusty uptime_ms=\d+/ },
           { marker: 'RUSTYOS_TEST_DONE', contains: ['RUSTYOS_SHUTDOWN_REQUESTED action=PowerOff', 'ok=true'] },
@@ -479,7 +479,7 @@ async function main() {
         dataImage: ext4Target,
         artifact: 'qemu-selftest-ext4-install.log',
         checks: [
-          { contains: ['cmdline parsed: desktop=true test=true', 'install=true', 'RUSTYOS_INSTALL device=/dev/vda partition=/dev/vda1 fs=ext4 status=ok', 'RUSTYOS_FSCK device=/dev/vda1 fs=ext4 status=ok', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=ext4', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_TERMINAL_EXEC user=rusty mode=direct', 'RUSTYOS_APP_SANDBOX_SELFTEST ok=true', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
+          { contains: ['cmdline parsed: desktop=true test=true', 'install=true', 'RUSTYOS_INSTALL device=/dev/vda partition=/dev/vda1 fs=ext4 status=ok', 'RUSTYOS_FSCK device=/dev/vda1 fs=ext4 status=ok', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=ext4', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_TERMINAL_EXEC user=rusty mode=direct', 'RUSTYOS_APP_SANDBOX_SELFTEST ok=true', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
           { regex: sandboxLine },
           { marker: 'RUSTYOS_TEST_DONE', contains: ['RUSTYOS_SHUTDOWN_REQUESTED action=PowerOff'] },
           { notContains: ['Kernel panic', 'RUSTYOS_INSTALL_FAILED', 'fs=vfat', 'fs=tmpfs'] },
@@ -491,7 +491,7 @@ async function main() {
         dataImage: ext4Target,
         artifact: 'qemu-selftest-ext4-reboot.log',
         checks: [
-          { contains: ['cmdline parsed: desktop=true test=true', 'install=false', 'RUSTYOS_FSCK device=/dev/vda1 fs=ext4 status=ok', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=ext4', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
+          { contains: ['cmdline parsed: desktop=true test=true', 'install=false', 'RUSTYOS_FSCK device=/dev/vda1 fs=ext4 status=ok', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=ext4', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
           { regex: sandboxLine },
           { marker: 'RUSTYOS_TEST_DONE', contains: ['RUSTYOS_SHUTDOWN_REQUESTED action=PowerOff'] },
           { notContains: ['Kernel panic', 'RUSTYOS_INSTALL device=', 'fs=vfat', 'fs=tmpfs', 'RUSTYOS_INSTALL_FAILED'] },
@@ -504,7 +504,7 @@ async function main() {
         extraDrives: [ext4BackupImage],
         artifact: 'qemu-selftest-ext4-reset.log',
         checks: [
-          { contains: ['cmdline parsed: desktop=true test=true', 'reset=true', 'backup_install=true', 'RUSTYOS_BACKUP_DISK device=/dev/vdb1 mount=/mnt/backup fs=ext4 status=mounted', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=ext4', 'RUSTYOS_RESTORE_PRIVATE_SEED path=/home/rusty/.restore-private-selftest mode=0600 uid=1000', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
+          { contains: ['cmdline parsed: desktop=true test=true', 'reset=true', 'backup_install=true', 'RUSTYOS_BACKUP_DISK device=/dev/vdb1 mount=/mnt/backup fs=ext4 status=mounted', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=ext4', 'RUSTYOS_RESTORE_PRIVATE_SEED path=/home/rusty/.restore-private-selftest mode=0600 uid=1000', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
           { regex: /RUSTYOS_HOME_BACKUP path=(\/home\/\.rustyos-backups\/reset-\d+) files=[1-9]\d* bytes=[1-9]\d* uptime_ms=\d+[\s\S]*?RUSTYOS_HOME_RESET removed=8 backup=\1 path=\/home\/rusty uptime_ms=\d+/ },
           { regex: /RUSTYOS_OFFDISK_BACKUP path=\/mnt\/backup\/rustyos-backups\/reset-\d+ files=[1-9]\d* bytes=[1-9]\d* uptime_ms=\d+/ },
           { regex: sandboxLine },
@@ -638,7 +638,7 @@ async function main() {
         artifact: 'qemu-selftest-splash.log',
         attachDisk: false,
         checks: [
-          { contains: ['cmdline parsed: desktop=true test=true restore_test=false crash_test=false timeout_test=false splash_ms=2500', 'RUSTYOS_SPLASH_READY', 'boot stage complete in ', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
+          { contains: ['cmdline parsed: desktop=true test=true restore_test=false crash_test=false timeout_test=false splash_ms=2500', 'RUSTYOS_SPLASH_READY', 'boot stage complete in ', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
           { regex: sandboxLine },
           { marker: 'RUSTYOS_TEST_DONE', contains: ['RUSTYOS_SHUTDOWN_REQUESTED action=PowerOff'] },
           { notContains: ['Kernel panic'] },
@@ -656,7 +656,7 @@ async function main() {
         dataImage: legacyData,
         artifact: 'qemu-selftest-legacy.log',
         checks: [
-          { contains: ['RUSTYOS_HOME mode=disk device=/dev/vda fs=vfat', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_TERMINAL_EXEC user=rusty mode=direct', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
+          { contains: ['RUSTYOS_HOME mode=disk device=/dev/vda fs=vfat', 'RUSTYOS_SESSION_START user=rusty uid=1000', 'RUSTYOS_TERMINAL_EXEC user=rusty mode=direct', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
           { regex: sandboxLine },
           { marker: 'framebuffer ready: 1280x800', contains: ['backend=drm'] },
           { marker: 'RUSTYOS_TEST_DONE', contains: ['RUSTYOS_SHUTDOWN_REQUESTED action=PowerOff'] },
@@ -671,7 +671,7 @@ async function main() {
         extraDrives: [offdiskImage],
         artifact: 'qemu-selftest-offdisk-install.log',
         checks: [
-          { contains: ['cmdline parsed: desktop=true test=true', 'reset=true', 'backup_install=true', 'backup_keep=2', 'RUSTYOS_INSTALL device=/dev/vdb partition=/dev/vdb1 fs=ext4 status=ok', 'RUSTYOS_BACKUP_INSTALL device=/dev/vdb partition=/dev/vdb1 fs=ext4 status=ok', 'RUSTYOS_FSCK device=/dev/vdb1 fs=ext4 status=ok', 'RUSTYOS_BACKUP_DISK device=/dev/vdb1 mount=/mnt/backup fs=ext4 status=mounted path=/mnt/backup/rustyos-backups', 'RUSTYOS_OFFDISK_BACKUP path=/mnt/backup/rustyos-backups/reset-', 'RUSTYOS_BACKUP_PRUNE root=/mnt/backup/rustyos-backups keep=2', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
+          { contains: ['cmdline parsed: desktop=true test=true', 'reset=true', 'backup_install=true', 'backup_keep=2', 'RUSTYOS_INSTALL device=/dev/vdb partition=/dev/vdb1 fs=ext4 status=ok', 'RUSTYOS_BACKUP_INSTALL device=/dev/vdb partition=/dev/vdb1 fs=ext4 status=ok', 'RUSTYOS_FSCK device=/dev/vdb1 fs=ext4 status=ok', 'RUSTYOS_BACKUP_DISK device=/dev/vdb1 mount=/mnt/backup fs=ext4 status=mounted path=/mnt/backup/rustyos-backups', 'RUSTYOS_OFFDISK_BACKUP path=/mnt/backup/rustyos-backups/reset-', 'RUSTYOS_BACKUP_PRUNE root=/mnt/backup/rustyos-backups keep=2', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
           { regex: /RUSTYOS_OFFDISK_BACKUP path=(\/mnt\/backup\/rustyos-backups\/reset-\d+(?:-\d+)?) files=[1-9]\d* bytes=[1-9]\d*/ },
           { regex: sandboxLine },
           { marker: 'RUSTYOS_TEST_DONE', contains: ['RUSTYOS_SHUTDOWN_REQUESTED action=PowerOff'] },
@@ -685,7 +685,7 @@ async function main() {
         extraDrives: [offdiskImage],
         artifact: 'qemu-selftest-offdisk-restore.log',
         checks: [
-          { contains: ['cmdline parsed: desktop=true test=true', 'backup_install=true', 'restore=offdisk:latest', 'RUSTYOS_INSTALL device=/dev/vdb partition=/dev/vdb1 fs=ext4 status=existing', 'RUSTYOS_BACKUP_INSTALL device=/dev/vdb partition=/dev/vdb1 fs=ext4 status=existing', 'RUSTYOS_BACKUP_DISK device=/dev/vdb1 mount=/mnt/backup fs=ext4 status=mounted path=/mnt/backup/rustyos-backups', 'RUSTYOS_BOOT_RESTORE backup=/mnt/backup/rustyos-backups/reset-', 'path=/home/rusty', 'status=ok', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=vfat', 'RUSTYOS_SELFTEST_RESULT passed=12 total=12 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
+          { contains: ['cmdline parsed: desktop=true test=true', 'backup_install=true', 'restore=offdisk:latest', 'RUSTYOS_INSTALL device=/dev/vdb partition=/dev/vdb1 fs=ext4 status=existing', 'RUSTYOS_BACKUP_INSTALL device=/dev/vdb partition=/dev/vdb1 fs=ext4 status=existing', 'RUSTYOS_BACKUP_DISK device=/dev/vdb1 mount=/mnt/backup fs=ext4 status=mounted path=/mnt/backup/rustyos-backups', 'RUSTYOS_BOOT_RESTORE backup=/mnt/backup/rustyos-backups/reset-', 'path=/home/rusty', 'status=ok', 'RUSTYOS_HOME mode=disk device=/dev/vda1 fs=vfat', 'RUSTYOS_SELFTEST_RESULT passed=13 total=13 ok=true', 'RUSTYOS_TEST_DONE uptime_ms=', 'ok=true'] },
           { regex: /RUSTYOS_BOOT_RESTORE backup=(\/mnt\/backup\/rustyos-backups\/reset-\d+(?:-\d+)?) path=\/home\/rusty files=[1-9]\d* bytes=[1-9]\d* removed=\d+ status=ok/ },
           { regex: sandboxLine },
           { marker: 'RUSTYOS_TEST_DONE', contains: ['RUSTYOS_SHUTDOWN_REQUESTED action=PowerOff'] },

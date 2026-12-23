@@ -22,13 +22,14 @@ pub enum AppKind {
     Calendar,
     Activity,
     Installer,
+    Reminders,
 }
 
 /// Number of built-in apps; Dock and Launcher sizes derive from this.
 pub const APP_COUNT: usize = AppKind::ALL.len();
 
 impl AppKind {
-    pub const ALL: [AppKind; 9] = [
+    pub const ALL: [AppKind; 10] = [
         AppKind::Files,
         AppKind::Terminal,
         AppKind::Notes,
@@ -38,6 +39,7 @@ impl AppKind {
         AppKind::Calendar,
         AppKind::Activity,
         AppKind::Installer,
+        AppKind::Reminders,
     ];
 
     pub fn name(self) -> &'static str {
@@ -51,6 +53,7 @@ impl AppKind {
             AppKind::Calendar => "Calendar",
             AppKind::Activity => "Activity Monitor",
             AppKind::Installer => "App Installer",
+            AppKind::Reminders => "Reminders",
         }
     }
 
@@ -65,6 +68,7 @@ impl AppKind {
             AppKind::Calendar => "Calendar",
             AppKind::Activity => "Activity",
             AppKind::Installer => "Installer",
+            AppKind::Reminders => "Reminders",
         }
     }
 
@@ -79,6 +83,7 @@ impl AppKind {
             AppKind::Calendar => "calendar",
             AppKind::Activity => "activity",
             AppKind::Installer => "installer",
+            AppKind::Reminders => "reminders",
         }
     }
 
@@ -93,6 +98,7 @@ impl AppKind {
             AppKind::Calendar => AppIcon::Calendar,
             AppKind::Activity => AppIcon::Activity,
             AppKind::Installer => AppIcon::Installer,
+            AppKind::Reminders => AppIcon::Reminders,
         }
     }
 
@@ -893,6 +899,220 @@ impl NotesState {
         self.path = Some(path.clone());
         self.status = "Saved".to_string();
         Ok(path)
+    }
+}
+
+pub const REMINDERS_RELATIVE_PATH: &str = ".config/rustyos/reminders.txt";
+pub const REMINDERS_MAX_ITEMS: usize = 200;
+pub const REMINDERS_MAX_CHARS: usize = 120;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReminderItem {
+    pub text: String,
+    pub done: bool,
+}
+
+/// State of the Reminders app. Tasks are saved as `[ ]`/`[x]` lines in
+/// `~/.config/rustyos/reminders.txt` through the `reminders` helper profile.
+#[derive(Clone, Debug)]
+pub struct RemindersState {
+    pub items: Vec<ReminderItem>,
+    pub input: String,
+    pub status: String,
+    pub scroll: usize,
+    pub path: PathBuf,
+}
+
+pub fn parse_reminders(text: &str) -> Vec<ReminderItem> {
+    let mut items = Vec::new();
+    for raw in text.lines() {
+        if items.len() >= REMINDERS_MAX_ITEMS {
+            break;
+        }
+        let line = raw.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (done, rest) = if let Some(rest) = line
+            .strip_prefix("[x]")
+            .or_else(|| line.strip_prefix("[X]"))
+        {
+            (true, rest)
+        } else if let Some(rest) = line.strip_prefix("[ ]") {
+            (false, rest)
+        } else {
+            (false, line)
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        items.push(ReminderItem {
+            text: rest.chars().take(REMINDERS_MAX_CHARS).collect(),
+            done,
+        });
+    }
+    items
+}
+
+impl RemindersState {
+    pub fn load(home: &Path) -> Self {
+        let path = home.join(REMINDERS_RELATIVE_PATH);
+        let mut state = Self {
+            items: Vec::new(),
+            input: String::new(),
+            status: "No reminders yet".to_string(),
+            scroll: 0,
+            path,
+        };
+        if state.path.exists() {
+            match crate::app_sandbox::read_text("reminders", &state.path) {
+                Ok(text) => {
+                    state.items = parse_reminders(&text);
+                    state.status = state.summary();
+                }
+                Err(error) => {
+                    state.status = format!("Cannot read reminders: {error}");
+                }
+            }
+        }
+        state
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.items.iter().filter(|item| !item.done).count()
+    }
+
+    pub fn done_count(&self) -> usize {
+        self.items.iter().filter(|item| item.done).count()
+    }
+
+    pub fn summary(&self) -> String {
+        if self.items.is_empty() {
+            "No reminders yet".to_string()
+        } else {
+            format!("{} open, {} done", self.open_count(), self.done_count())
+        }
+    }
+
+    pub fn push_input(&mut self, ch: char) -> bool {
+        if ch.is_control() || self.input.chars().count() >= REMINDERS_MAX_CHARS {
+            return false;
+        }
+        self.input.push(ch);
+        true
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        self.input.pop().is_some()
+    }
+
+    pub fn clear_input(&mut self) -> bool {
+        if self.input.is_empty() {
+            false
+        } else {
+            self.input.clear();
+            true
+        }
+    }
+
+    pub fn clamp_scroll(&mut self, visible_rows: usize) {
+        let max_scroll = self.items.len().saturating_sub(visible_rows.max(1));
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    pub fn scroll_by(&mut self, delta: i32, visible_rows: usize) -> bool {
+        let max_scroll = self.items.len().saturating_sub(visible_rows.max(1));
+        let new_scroll = if delta > 0 {
+            self.scroll.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            (self.scroll + delta.unsigned_abs() as usize).min(max_scroll)
+        };
+        if new_scroll != self.scroll {
+            self.scroll = new_scroll;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn serialize(&self) -> String {
+        let mut out = String::new();
+        for item in &self.items {
+            out.push_str(if item.done { "[x] " } else { "[ ] " });
+            out.push_str(&item.text);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        match crate::app_sandbox::write_text("reminders", &self.path, &self.serialize()) {
+            Ok(()) => {
+                self.status = "Saved".to_string();
+                Ok(())
+            }
+            Err(error) => {
+                self.status = format!("Cannot save reminders: {error}");
+                Err(error)
+            }
+        }
+    }
+
+    pub fn submit_input(&mut self) -> Option<String> {
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            self.status = "Type a reminder first".to_string();
+            return None;
+        }
+        if text.chars().count() > REMINDERS_MAX_CHARS {
+            self.status = "Reminder is too long".to_string();
+            return None;
+        }
+        if self.items.len() >= REMINDERS_MAX_ITEMS {
+            self.status = "Too many reminders".to_string();
+            return None;
+        }
+        self.items.push(ReminderItem { text, done: false });
+        self.input.clear();
+        let count = self.items.len();
+        let saved = self.save().is_ok();
+        Some(format!(
+            "RUSTYOS_REMINDER_ADDED saved={saved} count={count} open={} done={}",
+            self.open_count(),
+            self.done_count()
+        ))
+    }
+
+    pub fn toggle(&mut self, index: usize) -> Option<String> {
+        let done = {
+            let item = self.items.get_mut(index)?;
+            item.done = !item.done;
+            item.done
+        };
+        let saved = self.save().is_ok();
+        Some(format!(
+            "RUSTYOS_REMINDER_TOGGLED index={index} done={done} saved={saved} open={} done_count={}",
+            self.open_count(),
+            self.done_count()
+        ))
+    }
+
+    pub fn delete(&mut self, index: usize) -> Option<String> {
+        if index >= self.items.len() {
+            return None;
+        }
+        self.items.remove(index);
+        if self.scroll >= self.items.len() {
+            self.scroll = self.items.len().saturating_sub(1);
+        }
+        let saved = self.save().is_ok();
+        Some(format!(
+            "RUSTYOS_REMINDER_DELETED index={index} saved={saved} count={} open={} done={}",
+            self.items.len(),
+            self.open_count(),
+            self.done_count()
+        ))
     }
 }
 
@@ -1706,6 +1926,7 @@ pub enum AppState {
     Calendar(CalendarState),
     Activity(MonitorState),
     Installer(InstallerState),
+    Reminders(RemindersState),
 }
 
 impl AppState {
@@ -1720,6 +1941,7 @@ impl AppState {
             AppState::Calendar(_) => AppKind::Calendar,
             AppState::Activity(_) => AppKind::Activity,
             AppState::Installer(_) => AppKind::Installer,
+            AppState::Reminders(_) => AppKind::Reminders,
         }
     }
 }
@@ -1859,15 +2081,95 @@ mod tests {
 
     #[test]
     fn app_count_matches_builtin_list() {
-        assert_eq!(APP_COUNT, 9);
+        assert_eq!(APP_COUNT, 10);
         assert_eq!(AppKind::ALL.len(), APP_COUNT);
         assert_eq!(AppKind::ALL[6], AppKind::Calendar);
         assert_eq!(AppKind::ALL[7], AppKind::Activity);
         assert_eq!(AppKind::ALL[8], AppKind::Installer);
+        assert_eq!(AppKind::ALL[9], AppKind::Reminders);
         assert_eq!(AppKind::Installer.id(), "installer");
         assert_eq!(AppKind::Installer.name(), "App Installer");
         assert_eq!(AppKind::Installer.icon(), AppIcon::Installer);
         assert_eq!(AppKind::Installer.dock_index(), 8);
+        assert_eq!(AppKind::Reminders.id(), "reminders");
+        assert_eq!(AppKind::Reminders.name(), "Reminders");
+        assert_eq!(AppKind::Reminders.icon(), AppIcon::Reminders);
+        assert_eq!(AppKind::Reminders.dock_index(), 9);
+    }
+
+    #[test]
+    fn reminders_state_saves_loads_toggles_and_deletes() {
+        let home = std::env::temp_dir().join(format!(
+            "rustyos-reminders-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut state = RemindersState::load(&home);
+        assert!(state.items.is_empty());
+        assert_eq!(state.summary(), "No reminders yet");
+        assert!(state.submit_input().is_none());
+        assert_eq!(state.status, "Type a reminder first");
+
+        for ch in "Buy milk".chars() {
+            assert!(state.push_input(ch));
+        }
+        let marker = state.submit_input().unwrap();
+        assert_eq!(
+            marker,
+            "RUSTYOS_REMINDER_ADDED saved=true count=1 open=1 done=0"
+        );
+        assert_eq!(state.input, "");
+        let path = home.join(REMINDERS_RELATIVE_PATH);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[ ] Buy milk\n");
+
+        for ch in "Read docs".chars() {
+            state.push_input(ch);
+        }
+        state.submit_input().unwrap();
+        let marker = state.toggle(0).unwrap();
+        assert!(
+            marker.contains("done=true saved=true open=1 done_count=1"),
+            "{marker}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[x] Buy milk\n[ ] Read docs\n"
+        );
+
+        let mut loaded = RemindersState::load(&home);
+        assert_eq!(loaded.items.len(), 2);
+        assert!(loaded.items[0].done);
+        assert!(!loaded.items[1].done);
+        assert_eq!(loaded.summary(), "1 open, 1 done");
+        let marker = loaded.delete(1).unwrap();
+        assert!(
+            marker.contains("saved=true count=1 open=0 done=1"),
+            "{marker}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[x] Buy milk\n");
+
+        // Manual edits and unknown prefixes still load as open reminders.
+        let parsed = parse_reminders("plain task\n[x] done task\n[ ] open task\n\n");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0],
+            ReminderItem {
+                text: "plain task".into(),
+                done: false
+            }
+        );
+        assert!(parsed[1].done);
+        assert_eq!(parsed[2].text, "open task");
+
+        // Overlong input is refused without changing the saved list.
+        loaded.input = "x".repeat(REMINDERS_MAX_CHARS + 1);
+        assert!(loaded.submit_input().is_none());
+        assert_eq!(loaded.status, "Reminder is too long");
+        assert_eq!(loaded.items.len(), 1);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

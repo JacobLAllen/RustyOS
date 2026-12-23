@@ -22,6 +22,7 @@ pub enum AppIcon {
     Activity,
     Calendar,
     Installer,
+    Reminders,
     Trash,
 }
 
@@ -39,6 +40,7 @@ impl AppIcon {
             AppIcon::Activity => theme.icons.activity,
             AppIcon::Calendar => theme.icons.calendar,
             AppIcon::Installer => theme.icons.installer,
+            AppIcon::Reminders => theme.icons.reminders,
             AppIcon::Trash => theme.icons.trash,
         }
     }
@@ -408,6 +410,17 @@ fn draw_app_glyph(
                 s * 0.04,
                 ink,
             );
+        }
+        AppIcon::Reminders => {
+            // Checklist with bullets and three task lines.
+            let row = s * 0.15;
+            for index in 0..3 {
+                let row_y = cy + (index as f32 - 1.0) * row;
+                let bullet_x = cx - s * 0.17;
+                canvas.stroke_circle(bullet_x, row_y, s * 0.055, s * 0.03, ink);
+                canvas.draw_line(cx - s * 0.05, row_y, cx + s * 0.21, row_y, s * 0.046, ink);
+            }
+            canvas.fill_circle(cx - s * 0.17, cy - row, s * 0.036, ink);
         }
         AppIcon::Trash => {
             let t = s * 0.048;
