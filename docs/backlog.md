@@ -282,8 +282,8 @@ are later roadmap work, not requirements to boot or test the current VM.
 
 ## Verification and performance
 
-- Run the CI workflow on GitHub; verify Ubuntu OVMF paths, KVM availability,
-  and the cargo-deny action (B-005).
+- Extend CI beyond the smoke and BIOS boot checks (for example the 21-mode
+  boot-mode matrix) and measure boot time on a KVM runner (B-001).
 - Test the ISO on real hardware and multiple UEFI firmwares.
 - Expand benchmarks: idle CPU regression budget, input-to-photon latency,
   memory at rest, full-theme redraw timing, GPU vs software comparison;

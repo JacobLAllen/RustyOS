@@ -16,7 +16,11 @@ sounds, or trademarks are used.
 
 The image builder downloads these inputs into `build/cache/`, verifies their
 SHA-256 digests, and embeds the needed files in the ISO. They are not vendored
-in the source tree.
+in the source tree. Downloads come from the repository's
+`pinned-inputs-2026-12-23` release, which mirrors the unmodified upstream
+files; that mirror exists because Alpine removes older package versions from
+its rolling repositories (the upstream `linux-virt-7.3.9-r0.apk` URL returned
+404 on 2026-12-23). The upstream source URLs are listed below.
 
 | Component | Version / source | License | Pinned SHA-256 |
 |---|---|---|---|

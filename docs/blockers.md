@@ -117,9 +117,11 @@ records what was tried and the next concrete step. M0 history is kept in
   was found with the current pinned UEFI/Limine/kernel inputs; the timer
   mitigation and clean command line were unchanged.
 - **Next step:** run `node tests/qemu-smoke.mjs` on a Linux host with usable
-  KVM (the CI workflow exports `QEMU_ACCEL=kvm` when `/dev/kvm` is writable),
-  record wall times there, then optimize the slowest measured stage (early
-  graphics, module load, or renderer caching). Do not claim the 5 s target
+  KVM (the CI workflow exports `QEMU_ACCEL=kvm` when `/dev/kvm` is writable;
+  the 2026-12-23 CI run `51453743167` passed under TCG only, with desktop
+  ready at 19,822 ms, so no accelerated measurement exists yet), record wall
+  times there, then optimize the slowest measured stage (early graphics,
+  module load, or renderer caching). Do not claim the 5 s target
   until it is measured on an accelerated reference profile. The remaining
   TCG pre-init levers are the M1 kernel/bootloader work (B-003) or an
   accelerated host. Legacy BIOS boot is also supported by the hybrid ISO
@@ -244,35 +246,75 @@ records what was tried and the next concrete step. M0 history is kept in
   of the KMS backend, keep the CPU renderer as fallback, then test page flips
   and fallback paths on real GPU hardware and a KVM host.
 
-## B-005 — CI workflow not executed on GitHub
+## B-005 — CI workflow executed on GitHub
 
 - **Blocks:** "CI green" exit criterion as remotely verified evidence.
-- **Status:** Workflow updated for the desktop; local equivalents pass.
-- **Evidence:** this workspace has no git repository or remote, so the
-  workflow in `.github/workflows/ci.yml` could not run on GitHub. Local
-  checks on 2026-12-18: `cargo fmt --check`, clippy with `-D warnings` for the
-  host and `x86_64-unknown-linux-musl` targets, 148 workspace tests on the
-  Windows host (two additional `#[cfg(unix)]` init tests compile under musl
-  clippy but did not run here), golden images, `cargo deny check`,
-  deterministic `test.iso` build (two identical hashes), `node
-  tests/qemu-boot-modes.mjs` (21/21 boot modes, 8/8 self-tests, six-profile
-  app-sandbox self-test, broker/page-flip checks, sandbox probes, reset backup
-  and prune, restore command, ext4 install and fsck, ext4 0600 backup restore
-  local and off-disk as uid 1000, broker disconnect and present failure
-  (every frame, input-triggered after frame 1, and clock-triggered after frame
-  1) exit 12, off-disk install/mirror/prune,
-  off-disk boot restore, recovery shell, crash/timeout recovery, splash timing;
-  clean default cmdline with TCG `-cpu qemu64,-tsc`), and `node
-  tests/qemu-smoke.mjs` (default `test.iso`, clean default cmdline with TCG
-  `-cpu qemu64,-tsc`, 16,055 ms desktop-ready, persistence reboot 15,124 ms,
-  QEMU exit 0). Exact counts and hashes are in
-  `docs/reports/0.2-desktop-preview.md`.
-- **Untested in CI:** Ubuntu's OVMF file names and variable-store behavior,
-  whether `/dev/kvm` is usable on the runner (TCG fallback is slow),
-  `libarchive-tools`/`bsdtar` file names, and
-  `EmbarkStudios/cargo-deny-action@v2`.
-- **Next step:** push the repository to a remote and run the workflow; adjust
-  the OVMF discovery or KVM fallback only if the runner reports a mismatch.
+- **Status:** Resolved on 2026-12-23. The `CI` workflow in
+  `.github/workflows/ci.yml` passed on `main` at commit `8ad56f4` (run
+  `51453743167`, both jobs). This was the first green run: the workflow had
+  been running on GitHub since 2026-12-19, and its first 13 runs all failed.
+  Earlier notes that said this workspace had no git remote were out of date.
+- **Evidence (run `51453743167`, `ubuntu-latest` runner, 2026-12-23):**
+  - `Licenses, bans, advisories, sources`: `EmbarkStudios/cargo-deny-action@v2`
+    passed.
+  - `Format, lint, test, ISO, QEMU smoke`: `cargo fmt --all -- --check` and
+    clippy with `-D warnings` for the host and `x86_64-unknown-linux-musl`
+    targets passed; 226 workspace tests passed on Linux (two golden-image
+    tests included; Linux adds five `#[cfg(unix)]` init tests and omits the
+    Windows-only stub test in `framebuffer` and in `sys`, against 223 tests on
+    the Windows host); the headless compositor first frame matched checksum
+    `d78133824bed0246`; the 30-frame software render benchmark ran (mean
+    38.9 ms/frame); the one-command ISO build downloaded all 23 pinned inputs
+    from the `pinned-inputs-2026-12-23` release mirror, built `test.iso`
+    (111,405,056 bytes; Linux-built `iso_sha256`
+    `8dd22f7ba62c664dc44ed9a29da2c6b7e7abb188b9b1ac07d890e0e733f236dc`,
+    `initramfs_sha256`
+    `afbee5bb947e15e6a1b3f4b7a09e36d59ddd8a054d7b03e70ab1f59a6a39793e`),
+    and `bsdtar -tf test.iso` succeeded. `tests/qemu-smoke.mjs` passed on that
+    ISO under the clean default command line: desktop ready at 19,822 ms,
+    persistence reboot at 19,817 ms, all 32 screenshots, 15 frames presented,
+    idle +170 ms of QEMU CPU time over 4 s, Reminders and installed-app state
+    restored from the data disk after reboot, and clean shutdown after
+    530,060 ms of guest time. `tests/qemu-bios-boot.mjs` passed (legacy
+    BIOS/SeaBIOS, desktop ready at 17,518 ms, 100.0% non-black 1280×800
+    screenshot).
+  - KVM was not active on the runner for this run (`QEMU_ACCEL=kvm` is set
+    only when `/dev/kvm` is readable and writable): desktop ready took
+    19,822 ms in the smoke test and 17,518 ms in the BIOS boot test, and idle
+    QEMU CPU time was +170 ms over 4 s, all in the TCG range measured on the
+    Windows host. The 5 s boot target is still unverified on an accelerated
+    host (B-001).
+- **Fixed to reach green (2026-12-23):**
+  - Earlier runs `50517646373` through `51429776099` (2026-12-19 to
+    2026-12-23, commits `d362a5b` through `ab48bbe`) had already run on
+    GitHub; all ten failed at step 7, `Unit and golden-image tests`. The
+    Reminders run below (run 11) failed at the same step.
+  - Run `51441398300` (Reminders commit `26e5809`) failed four Linux unit
+    tests: Terminal used a hard-coded `/home/rusty` working folder (that
+    folder existed on the Windows host and hid the bug), and compat tests
+    created fake Wine and ADB runtimes without execute permission. `83e6944`
+    made Terminal use the desktop home folder, marked fake runtimes
+    executable, and added a Terminal home/prompt/cd test.
+  - Run `51450881226` passed the tests but failed the compositor step on the
+    stale M0 checksum in `ci.yml`. `a6a37db` pinned `d78133824bed0246`.
+  - Run `51451676513` passed the compositor step but failed the ISO build:
+    Alpine removed `linux-virt-7.3.9-r0.apk` from the rolling `v3.25/main`
+    repository (HTTP 404; it now carries only `7.3.11-r0`). `8ad56f4` points
+    `crates/image-builder/src/assets.rs` at the unmodified 23-file mirror in
+    the repository's `pinned-inputs-2026-12-23` GitHub release, with the same
+    pinned SHA-256 digests, so fresh builds no longer depend on Alpine keeping
+    old package versions.
+  - Pushing the release tag also triggered run `51453279881` on old commit
+    `a6a37db` (the workflow then triggered on every push, tags included); it
+    was cancelled. `.github/workflows/ci.yml` now limits `push` runs to
+    `main` (`branches: [main]`), so release tags do not start CI.
+- **Not covered by CI:** the 21-mode `tests/qemu-boot-modes.mjs` matrix, the
+  VirtualBox and interactive launcher scripts, KVM/accelerated timing, and
+  real hardware. The local `test.json` and `test.iso` are from `26e5809`
+  (built before `83e6944`), so their hashes differ from the Linux CI build of
+  `8ad56f4` and cross-host byte-for-byte ISO reproducibility is not verified.
+- **Next step:** keep the workflow green; add the boot-mode matrix to CI, and
+  measure boot time on a runner with usable KVM (B-001).
 
 ## B-006 — QEMU portable build hung on the verification host
 

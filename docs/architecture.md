@@ -842,7 +842,10 @@ with QEMU exit code 0 only after the desktop confirm button click.
 two Alpine 3.25 `xz` 5.8.5 APKs (`xz`, `xz-libs`), Wine 11.21
 (`wine-11.21-r0.apk`), and eight shared-library APKs (`libgcc`, `libX11`,
 `libXext`, `libxcb`, `libXau`, `libXdmcp`, `libbsd`, `libmd`). The builder
-refuses digest mismatches.
+refuses digest mismatches. Asset URLs point at this repository's
+`pinned-inputs-2026-12-23` release, which mirrors the unmodified upstream
+files, because Alpine removes older package versions from its rolling
+repositories; upstream sources and licenses are listed in `docs/licenses.md`.
 
 ## Automated verification
 
@@ -925,7 +928,18 @@ refuses digest mismatches.
   off-disk boot restore from a fresh home disk, and interactive `desktop=off`
   serial shell. All self-test modes assert the full session Landlock + seccomp
   log with both blocked probes; the reset mode also requires the backup and
-  reset paths to match. Logs are written to `artifacts/qemu-*.log`.
+  reset paths to match.   Logs are written to `artifacts/qemu-*.log`.
+- **CI (`.github/workflows/ci.yml`)**: on pushes to `main` and on pull
+  requests, `ubuntu-latest` runs two jobs: `cargo-deny` (licenses, bans, advisories,
+  sources), and fmt, host and musl-target clippy with `-D warnings`, unit and
+  golden-image tests, the headless compositor checksum, the 30-frame render
+  benchmark, the one-command ISO build from the pinned-input mirror,
+  `bsdtar -tf test.iso`, `tests/qemu-smoke.mjs`, and
+  `tests/qemu-bios-boot.mjs`. `QEMU_ACCEL=kvm` is exported for the QEMU steps
+  only when `/dev/kvm` is readable and writable; otherwise they run under
+  TCG. The 21-mode boot-mode matrix and `tests/virtualbox-display.mjs` are not
+  in CI. First green run: `main` at `8ad56f4`, run `51453743167`, 2026-12-23
+  (`docs/blockers.md` B-005).
 - **Unit tests** cover MBR/FAT16 generation, full-range geometry and check,
   boot-option parsing, session/device option helpers, test-completion exit
   mapping, Terminal effective-UID/mode parsing and history, Files prompt and
@@ -964,9 +978,11 @@ unsafe code.
 - Toolchain pinned in `rust-toolchain.toml` (Rust 1.100.1, rustfmt, clippy,
   musl target); Rust dependencies pinned in `Cargo.lock`; twenty-three build
   inputs pinned by SHA-256.
-- ISO timestamps and directory ordering are fixed; building twice produces
-  identical bytes. The data image generator is deterministic and is never
-  overwritten by the build script once present.
+- ISO timestamps and directory ordering are fixed; building twice on one
+  host produces identical bytes. The local Windows-host ISO (`26e5809`) and
+  the Linux CI ISO (`8ad56f4`) have different hashes, so cross-host
+  byte-for-byte reproducibility is not verified. The data image generator is
+  deterministic and is never overwritten by the build script once present.
 - PID 1 runs as root for a narrow boot task, then spawns the uid 1001 broker
   and the desktop session with uid/gid 1000. The broker and session each apply
   Landlock + seccomp; the session fails closed on error. PID 1 starts no

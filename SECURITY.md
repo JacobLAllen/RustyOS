@@ -288,7 +288,11 @@ security claim.
   two Alpine 3.25 `xz` 5.8.5 APKs (`xz`, `liblzma`), Wine 11.21
   (`wine-11.21-r0.apk`), and eight shared-library APKs (`libgcc`, `libX11`,
   `libXext`, `libxcb`, `libXau`, `libXdmcp`, `libbsd`, `libmd`); `e2fsprogs`,
-  `xz`, and Wine files are extracted into the initramfs. `rustyos-data.img` is generated locally by
+  `xz`, and Wine files are extracted into the initramfs. Downloads come from
+  this repository's `pinned-inputs-2026-12-23` release mirror of the
+  unmodified upstream files (Alpine removes older package versions from its
+  rolling branches); the pinned SHA-256 digests are unchanged and still
+  enforced. `rustyos-data.img` is generated locally by
   RustyOS code as a blank MBR/FAT16 image; `data --layout ext4` generates a
   blank MBR/ext4 install target instead. `image/build-iso.sh` never overwrites
   an existing data image. `rustyos-image-builder check` validates a FAT16
@@ -370,8 +374,12 @@ security claim.
   Display driver modules for VMware, Hyper-V, and generic UEFI framebuffers
   are present but those hypervisors were not tested here. There is no
   Wayland protocol stack, GPU shader pipeline, XWayland, damage tracking, or
-  real-hardware/KVM GPU verification. B-005 remains open because this
-  workspace has no git remote and the GitHub CI workflow has not run.
+  real-hardware/KVM GPU verification. B-005 is resolved: the GitHub Actions
+  workflow passed on `main` at `8ad56f4` (run `51453743167`, 2026-12-23),
+  including `cargo-deny`, fmt, host and musl clippy, 226 Linux tests, the ISO
+  build from the pinned-input mirror, the QEMU desktop smoke test, and the
+  legacy BIOS boot test under TCG; no accelerated KVM run or real-hardware
+  run is verified yet.
 - No fuzzing or audit of the ISO 9660/initramfs parsers, MBR/FAT16 generator
   and checker, DRM ioctl wrapper, evdev decoder, or the hand-written package
   format parsers (ELF, PE, UDIF DMG, ar/deb, RPM, ZIP, Android binary XML,
@@ -393,6 +401,5 @@ security claim.
 
 ## Reporting
 
-When the repository is published, report vulnerabilities privately through
-the repository's security advisory channel rather than a public issue. Until
-then, this workspace is a local prototype only.
+Report vulnerabilities privately through the repository's security advisory
+channel rather than a public issue.

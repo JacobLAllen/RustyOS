@@ -45,7 +45,11 @@ defaults; the guest `rustyos-restore` command restores those backups.
 ## Pinned inputs
 
 `src/assets.rs` pins each URL, SHA-256, and license; `build/cache/` holds
-verified copies and is never treated as source.
+verified copies and is never treated as source. URLs point at this
+repository's `pinned-inputs-2026-12-23` release, which mirrors the unmodified
+upstream files: Alpine keeps only the latest package version in each rolling
+branch, and `linux-virt-7.3.9-r0.apk` was removed upstream on 2026-12-23.
+Upstream sources, versions, and licenses are listed in `docs/licenses.md`.
 
 - Alpine Linux `vmlinuz-virt` 7.3.9-0-virt kernel
 - Alpine `initramfs-virt` (source of the base `virtio-gpu`, input, and
