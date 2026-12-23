@@ -26,8 +26,8 @@ use archive::{
 };
 pub use archive::{
     sandbox_probe_package, test_android_apk, test_bad_appimage, test_darwin_dmg, test_msi_package,
-    test_sleep_windows_exe, welcome_alpine_package, welcome_package, welcome_rpm_package,
-    welcome_windows_exe, welcome_xz_package, welcome_zstd_package,
+    test_sleep_windows_exe, test_wine_api_probe_exe, welcome_alpine_package, welcome_package,
+    welcome_rpm_package, welcome_windows_exe, welcome_xz_package, welcome_zstd_package,
 };
 pub use formats::{detect_bytes, ApkManifestInfo, Backend, PackageFormat, MAX_PACKAGE_BYTES};
 use formats::{

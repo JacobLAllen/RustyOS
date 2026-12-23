@@ -148,13 +148,17 @@ security claim.
   namespaces, system paths (`/etc`, `/proc`, `/sys`, tools) stay readable,
   and Wine's seccomp filter differs from native only by allowing AF_UNIX
   sockets for wineserver. QEMU smoke checks `signals=blocked metadata=blocked`
-  for Wine `hello-windows` in CLI and UI runs while `Hello-Windows.exe` and
-  the `Sleep-Windows.exe` timeout confirm Wine still works; only Wine was
-  runtime-tested, because no Darling or Waydroid/ADB runtime is bundled.
-  Windows APIs that depend on denied syscalls (for example setting file
-  times, attributes, or ownership, or signaling threads or other processes)
-  can fail with a permission error; the QEMU flow covers Wine startup and
-  console app runs, not those APIs. Wine needs its hard-coded
+  for Wine `hello-windows` in CLI and UI runs and for `Wine-Api-Probe.exe`,
+  while `Hello-Windows.exe`, the `Sleep-Windows.exe` timeout, and the probe
+  confirm Wine still works; only Wine was runtime-tested, because no Darling
+  or Waydroid/ADB runtime is bundled. Under the stricter Wine filter the
+  probe shows that `SetFileTime` (last-write time on a temporary file) and
+  `SetFileAttributesW` (hidden attribute) fail with `ERROR_ACCESS_DENIED`
+  (error 5), while `CreateProcessW` and `TerminateProcess` still stop a live
+  child process (pre-termination wait 258, post-termination wait 0, exit
+  code 7). The filter was not relaxed for these metadata APIs. These two
+  metadata calls are the tested ones; other file metadata APIs, thread
+  signaling, and signaling unrelated processes were not tested. Wine needs its hard-coded
   `/tmp/.wine-<uid>` base, so
   Wine apps get directory creation on `/tmp` (no file read/write), can list
   names under `/tmp/.wine-1000`, and can read/write only their own

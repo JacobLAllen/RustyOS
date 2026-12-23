@@ -1004,6 +1004,12 @@ pub fn test_sleep_windows_exe() -> &'static [u8] {
     include_bytes!("../../assets/Sleep-Windows.exe")
 }
 
+/// 64-bit Windows console probe for `SetFileTime`, `SetFileAttributesW`, and
+/// `TerminateProcess` under the Wine sandbox filter.
+pub fn test_wine_api_probe_exe() -> &'static [u8] {
+    include_bytes!("../../assets/Wine-Api-Probe.exe")
+}
+
 /// Valid UDIF disk-image trailer for guest staging checks.
 pub fn test_darwin_dmg() -> &'static [u8] {
     include_bytes!("../../assets/Test-Darwin.dmg")

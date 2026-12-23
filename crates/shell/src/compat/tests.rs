@@ -828,6 +828,18 @@ fn guest_test_fixtures_detect_and_fail_as_expected() {
     assert_eq!(app.id, "sleep-windows");
     assert_eq!(app.backend, Backend::Wine);
 
+    let wine_api = write_home_file(
+        home.path(),
+        &format!("{dir}/Wine-Api-Probe.exe"),
+        test_wine_api_probe_exe(),
+    );
+    let info = parse_pe(test_wine_api_probe_exe()).expect("Wine API probe PE header");
+    assert_eq!(info.machine, 0x8664);
+    assert_eq!(info.subsystem, 3);
+    let app = install_package(home.path(), &wine_api).expect("install Wine API probe");
+    assert_eq!(app.id, "wine-api-probe");
+    assert_eq!(app.backend, Backend::Wine);
+
     let dmg = write_home_file(
         home.path(),
         &format!("{dir}/Test-Darwin.dmg"),

@@ -1304,6 +1304,10 @@ mod platform {
             rustyos_shell::compat::test_sleep_windows_exe(),
         );
         write_bytes_if_missing(
+            &home.join("Documents/.rustyos-test/Wine-Api-Probe.exe"),
+            rustyos_shell::compat::test_wine_api_probe_exe(),
+        );
+        write_bytes_if_missing(
             &home.join("Documents/.rustyos-test/Test-Darwin.dmg"),
             rustyos_shell::compat::test_darwin_dmg(),
         );

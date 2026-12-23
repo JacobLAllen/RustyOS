@@ -10,9 +10,9 @@ records what was tried and the next concrete step. M0 history is kept in
   with software rendering".
 - **Status:** Open. The desktop boots and is interactive; measured time still
   misses the target on this host. Latest `test.iso` (2026-12-22 installed-sandbox
-  build) reached desktop-ready at 23,050 ms under the same TCG
-  profile (Rust init 16,455 ms; first frame render 172.72 ms, present 98.38 ms;
-  persistence reboot 29,604 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
+  build) reached desktop-ready at 25,349 ms under the same TCG
+  profile (Rust init 17,241 ms; first frame render 192.05 ms, present 170.17 ms;
+  persistence reboot 28,246 ms). Its 94.3 MB initramfs (was 6.3 MB) carries
   the bundled Wine runtime and raises pre-init and boot time. Earlier
   2026-12-19 numbers below remain historical.
 - **Evidence (2026-12-18, Windows host, official QEMU 11.1.0 installer in a
@@ -574,7 +574,12 @@ records what was tried and the next concrete step. M0 history is kept in
     approved-file read-only access before and after revoke, and the helper's
     `signals=blocked metadata=blocked` status for the native probe app and Wine
     `hello-windows` in CLI and UI runs while Wine still runs `Hello-Windows.exe`
-    and times out `Sleep-Windows.exe`.
+    and times out `Sleep-Windows.exe`. The `Wine-Api-Probe.exe` QEMU check shows
+    that under this stricter Wine filter `SetFileTime` and
+    `SetFileAttributesW` fail with `ERROR_ACCESS_DENIED` (error 5), while
+    `CreateProcessW` and `TerminateProcess` stop a live `--sleep` child process
+    (pre-termination wait 258, post-termination wait 0, exit code 7) and the
+    probe exits 0; no syscall was relaxed.
   - Broker failure VM tests use `rustyos.test=broker-disconnect` (broker exits
     after frame 1 ACK; session logs `WARN: broker input channel closed; exiting
     session` and `RUSTYOS_SESSION_EXIT code=Some(12)`),
@@ -597,9 +602,12 @@ records what was tried and the next concrete step. M0 history is kept in
     stay readable; Wine apps get `/tmp` directory creation, can list shared
     Wine base names, and allow AF_UNIX sockets for wineserver, while denying
     signal and metadata syscalls like native apps. Wine was runtime-tested
-    with this filter; Windows APIs that need denied metadata or signal
-    syscalls can fail with a permission error, and no Darling or Waydroid/ADB
-    runtime is bundled to test those adapters.
+    with this filter: `SetFileTime` and `SetFileAttributesW` fail with
+    `ERROR_ACCESS_DENIED` (error 5), while `CreateProcessW` and
+    `TerminateProcess` still stop a live child process (exit 7); other file
+    metadata APIs, thread signaling, and signaling unrelated processes were
+    not tested, and no Darling or Waydroid/ADB runtime is bundled to test those
+    adapters.
 - **Remaining gaps:** no mount namespaces or separate app users for installed
   apps; no multi-user/login manager or service supervision; no Wayland/GPU
   stack. Calculator/Gallery profiles have no app file work routed through

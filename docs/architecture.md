@@ -288,7 +288,11 @@ operations:
   writes status
   `app=<id> profile=installed ... seccomp=<strict|socket-unix> signals=blocked
   metadata=blocked ...`, and execs the app with `HOME`/`TMPDIR` inside the
-  private temp folder. The app
+  private temp folder. The QEMU `Wine-Api-Probe.exe` check shows that under
+  this stricter Wine filter `SetFileTime` returns `filetime=fail:err=5` and
+  `SetFileAttributesW` returns `attr=fail:err=5` (`ERROR_ACCESS_DENIED`),
+  while `CreateProcessW` and `TerminateProcess` stop a live child
+  (`signal=terminate-ok:pre=258:wait=0:exit=7`); no syscall was relaxed. The app
   runs in its own process, not inside the shell process. Parent/self-test logs
   use `RUSTYOS_APP_SANDBOX` and `RUSTYOS_APP_SANDBOX_SELFTEST ... profiles=6`.
   Files listing, reads, folder and file creation, renames, Trash moves, and
@@ -440,8 +444,9 @@ supervisor:
   `Downloads/Hello-RustyOS-Alpine-1.0-r0.apk`, and
   `Downloads/Hello-Windows.exe`, plus test-only fixtures under
   `Documents/.rustyos-test/` (`bad-appimage.appimage`, `Sleep-Windows.exe`,
-  `Test-Darwin.dmg`, `HelloDroid.apk`, `Test-MSI.msi`, and the generated
-  `SandboxProbe-1.0-linux.tar.gz`), only when files are missing, so a
+  `Wine-Api-Probe.exe`, `Test-Darwin.dmg`, `HelloDroid.apk`, `Test-MSI.msi`,
+  and the generated `SandboxProbe-1.0-linux.tar.gz`), only when files are
+  missing, so a
   populated data disk keeps user changes. The tar.gz demo
   package is generated at runtime by `compat::welcome_package()` (shell app
   `usr/bin/hello-rustyos` plus a `.desktop` entry); the xz and zstd Debian
@@ -847,7 +852,10 @@ refuses digest mismatches.
   app (`RUSTYOS_INSTALLER_RUN id=hello-rustyos ... output="Hello from
   RustyOS!"`). It types `rustyos-run info/scan/install/run/list/remove` and
   `/init compat runtimes`; CLI install/run for xz, zstd, RPM, Alpine `.apk`,
-  and `Hello-Windows.exe`; CLI remove for the native formats; an invalid
+  and `Hello-Windows.exe`; CLI remove for the native formats; an installed
+  `Wine-Api-Probe.exe` run under the stricter Wine filter (`SetFileTime` and
+  `SetFileAttributesW` fail with error 5, `TerminateProcess` stops a live
+  child with exit 7, output lines checked by `grep -q` exit 0); an invalid
   AppImage install that exits 1; and install/stage/remove of the DMG, Android
   `.apk`, and MSI stub fixtures (DMG and Android launch exit 1 without a
   runtime; MSI launch exits 1 with the disabled error). It opens App

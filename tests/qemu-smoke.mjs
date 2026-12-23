@@ -1165,6 +1165,40 @@ async function main() {
     console.log('installer: refreshed the package list, rejected the invalid AppImage, installed, ran, and removed the seeded Linux app (kept for the reboot check), Alpine .apk, RPM, xz and zstd Debian packages, the Windows .exe, and timed out Sleep-Windows.exe with Wine');
     console.log('new apps: Calendar, Activity Monitor, and App Installer opened from the Dock');
 
+    // ---------- Wine API probe under the stricter filter ----------
+    // Run after the UI removed hello-windows so only one Wine prefix exists at
+    // a time. Focus Terminal, run the probe, and capture its output to a file.
+    // Under the filter SetFileTime and SetFileAttributesW fail with error 5
+    // (access denied), while CreateProcessW + TerminateProcess still stop the
+    // live child process with exit code 7. Use grep exit codes because CLI
+    // output is not in serial.
+    await click(dockTerminal.x, dockTerminal.y, 350);
+    await settle(FRAME_SETTLE_MS);
+    await terminalCommand(
+      `rustyos-run install ${testDir}/Wine-Api-Probe.exe`,
+      15000,
+    );
+    await terminalCommand(
+      'rustyos-run run wine-api-probe > /home/rusty/Documents/wine-probe.txt',
+      180000,
+    );
+    if (!/RUSTYOS_APP_SANDBOX app=wine-api-probe profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=socket-unix signals=blocked metadata=blocked approved=0/.test(cleanSerial())) {
+      fail('Wine API probe did not report the stricter Wine sandbox profile');
+    }
+    for (const pattern of [
+      'filetime=fail:err=5',
+      'attr=fail:err=5',
+      'signal=terminate-ok:pre=258:wait=0:exit=7',
+      'wine-api-probe=done',
+    ]) {
+      await terminalCommand(
+        `grep -q ${pattern} /home/rusty/Documents/wine-probe.txt`,
+      );
+    }
+    await terminalCommand('rustyos-run remove wine-api-probe', 15000);
+    await terminalCommand('rm -f /home/rusty/Documents/wine-probe.txt');
+    console.log('wine probe: SetFileTime and SetFileAttributesW failed with error 5; TerminateProcess stopped the live child (pre=258, wait=0, exit=7); Wine helper reported signals=blocked metadata=blocked');
+
     // ---------- Control Center: toggle Reduce Transparency ----------
     // Use the menu-bar control center reported by the shell; toggle center is
     // (1236, 207).
