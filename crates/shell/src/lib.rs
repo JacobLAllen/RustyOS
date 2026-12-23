@@ -1071,7 +1071,7 @@ impl Desktop {
         }
         let state = match kind {
             AppKind::Files => AppState::Files(FilesState::new(self.home.clone())),
-            AppKind::Terminal => AppState::Terminal(TerminalState::new()),
+            AppKind::Terminal => AppState::Terminal(TerminalState::new_at(self.home.clone())),
             AppKind::Notes => AppState::Notes(NotesState::new_empty_at(
                 self.home.join("Documents/Untitled.txt"),
             )),

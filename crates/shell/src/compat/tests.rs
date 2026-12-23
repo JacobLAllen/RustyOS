@@ -40,6 +40,17 @@ fn write_home_file(home: &Path, relative: &str, data: &[u8]) -> PathBuf {
     path
 }
 
+/// Fake runtime plug-in. Unix runtime discovery requires an execute bit.
+fn write_home_runtime(home: &Path, relative: &str) -> PathBuf {
+    let path = write_home_file(home, relative, b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod runtime");
+    }
+    path
+}
+
 fn tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = tar::Builder::new(encoder);
@@ -1088,12 +1099,7 @@ fn android_apk_parses_manifest_and_needs_runtime() {
     let err = launch_installed(home.path(), "hello-droid").expect_err("no runtime");
     assert!(err.contains("Android runtime"), "{err}");
     // Runtime plug-in discovery finds an ADB binary in the runtime folder.
-    let adb = write_home_file(
-        home.path(),
-        ".local/share/rustyos/runtimes/android/bin/adb",
-        b"",
-    );
-    let _ = &adb;
+    let adb = write_home_runtime(home.path(), ".local/share/rustyos/runtimes/android/bin/adb");
     let status = runtime_statuses(home.path());
     let android = status
         .iter()
@@ -1139,15 +1145,10 @@ fn windows_msi_and_dmg_stage_for_their_runtimes() {
     let err = launch_installed(home.path(), "fancy").expect_err("no darling");
     assert!(err.contains("Darling"), "{err}");
 
-    write_home_file(
-        home.path(),
-        ".local/share/rustyos/runtimes/wine/bin/wine",
-        b"",
-    );
-    write_home_file(
+    write_home_runtime(home.path(), ".local/share/rustyos/runtimes/wine/bin/wine");
+    write_home_runtime(
         home.path(),
         ".local/share/rustyos/runtimes/darling/bin/darling",
-        b"",
     );
     let status = runtime_statuses(home.path());
     assert!(

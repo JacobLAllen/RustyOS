@@ -499,6 +499,7 @@ pub fn terminal_exec_mode(uid: Option<u32>) -> &'static str {
 #[derive(Clone, Debug)]
 pub struct TerminalState {
     pub cwd: PathBuf,
+    home: PathBuf,
     pub input: String,
     pub lines: Vec<String>,
     pub history: Vec<String>,
@@ -513,9 +514,17 @@ impl Default for TerminalState {
 }
 
 impl TerminalState {
+    /// Terminal that starts in the guest home `/home/rusty`.
     pub fn new() -> Self {
+        Self::new_at(PathBuf::from("/home/rusty"))
+    }
+
+    /// Terminal that starts in `home`. The desktop passes its own home so
+    /// host previews and tests do not depend on a `/home/rusty` directory.
+    pub fn new_at(home: PathBuf) -> Self {
         Self {
-            cwd: PathBuf::from("/home/rusty"),
+            cwd: home.clone(),
+            home,
             input: String::new(),
             lines: vec![
                 "RustyOS Terminal".to_string(),
@@ -529,11 +538,20 @@ impl TerminalState {
         }
     }
 
-    pub fn prompt_short(cwd: &Path) -> String {
+    /// Shorten a path under `home` to `~` or `~/...`.
+    pub fn prompt_short(cwd: &Path, home: &Path) -> String {
         let text = cwd.to_string_lossy();
-        if text == "/home/rusty" {
+        let home_text = home.to_string_lossy();
+        let home_trimmed = home_text.trim_end_matches(&['/', '\\'][..]);
+        if home_trimmed.is_empty() {
+            return text.to_string();
+        }
+        let Some(rest) = text.strip_prefix(home_trimmed) else {
+            return text.to_string();
+        };
+        if rest.is_empty() {
             "~".to_string()
-        } else if let Some(rest) = text.strip_prefix("/home/rusty/") {
+        } else if let Some(rest) = rest.strip_prefix(&['/', '\\'][..]) {
             format!("~/{rest}")
         } else {
             text.to_string()
@@ -541,7 +559,10 @@ impl TerminalState {
     }
 
     pub fn prompt(&self) -> String {
-        format!("rusty@rustyos:{} $ ", Self::prompt_short(&self.cwd))
+        format!(
+            "rusty@rustyos:{} $ ",
+            Self::prompt_short(&self.cwd, &self.home)
+        )
     }
 
     /// Recall the previous command from history, saving the current draft.
@@ -612,9 +633,9 @@ impl TerminalState {
         if command == "cd" || command.starts_with("cd ") {
             let argument = command.strip_prefix("cd").unwrap_or("").trim();
             let target = if argument.is_empty() || argument == "~" {
-                PathBuf::from("/home/rusty")
+                self.home.clone()
             } else if let Some(rest) = argument.strip_prefix("~/") {
-                PathBuf::from("/home/rusty").join(rest)
+                self.home.join(rest)
             } else {
                 let candidate = PathBuf::from(argument);
                 if candidate.is_absolute() {
@@ -677,7 +698,7 @@ impl TerminalState {
         let output = shell
             .current_dir(&self.cwd)
             .env("PATH", "/bin:/sbin:/usr/bin:/usr/sbin")
-            .env("HOME", "/home/rusty")
+            .env("HOME", &self.home)
             .env("TERM", "linux")
             .output();
         if used_app_helper {
@@ -2288,6 +2309,36 @@ mod tests {
         assert!(terminal.history_next());
         assert_eq!(terminal.input, "draft");
         assert!(!terminal.history_next());
+    }
+
+    #[test]
+    fn terminal_uses_desktop_home_for_cwd_prompt_and_cd() {
+        let home =
+            std::env::temp_dir().join(format!("rustyos-terminal-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
+        let mut terminal = TerminalState::new_at(home.clone());
+        assert_eq!(terminal.cwd, home);
+        assert_eq!(terminal.prompt(), "rusty@rustyos:~ $ ");
+        terminal.input = "cd Documents".to_string();
+        assert_eq!(terminal.submit_input().unwrap().1, Some(0));
+        assert_eq!(terminal.cwd, home.join("Documents"));
+        assert_eq!(terminal.prompt(), "rusty@rustyos:~/Documents $ ");
+        terminal.input = "cd ~".to_string();
+        assert_eq!(terminal.submit_input().unwrap().1, Some(0));
+        assert_eq!(terminal.cwd, home);
+        assert_eq!(
+            TerminalState::prompt_short(
+                Path::new("/home/rusty/Documents"),
+                Path::new("/home/rusty")
+            ),
+            "~/Documents"
+        );
+        assert_eq!(
+            TerminalState::prompt_short(Path::new("/tmp"), Path::new("/home/rusty")),
+            "/tmp"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
