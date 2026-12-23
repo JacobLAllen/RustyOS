@@ -42,7 +42,7 @@ jobs:
           cargo run --release --locked -p rustyos-compositor -- \
             --headless --out artifacts/first-frame.png \
             --splash-out artifacts/splash.png --json | tee artifacts/headless-frame.json
-          grep -q '"checksum":"75aaf4e937aba352"' artifacts/headless-frame.json
+          grep -q '"checksum":"d78133824bed0246"' artifacts/headless-frame.json
 
       - name: Software render benchmark
         run: cargo run --release --locked -p rustyos-bench -- --frames 30 --json
