@@ -1,4 +1,4 @@
-# RustyOS custom kernel (phase 2)
+# RustyOS custom kernel (phase 3)
 
 This folder is an experimental, freestanding Rust kernel. It is a separate
 Cargo workspace and does not replace the Linux-based RustyOS desktop image.
@@ -31,8 +31,36 @@ memory map:
   slot, reads and writes through it, unmaps it, and checks frame reuse.
 - Serial markers report PMM and paging results; the QEMU check validates them.
 
-It has no interrupts, timer, scheduler, drivers, file system, or compatibility
-layers yet. Those come in later phases.
+Phase 3 adds interrupt handling, CPU fault diagnostics, and a timer tick:
+
+- A kernel GDT with 64-bit code and data segments plus a 64-bit TSS. IST1
+  points to a 16 KiB double-fault stack, and vector 8 uses IST1. The kernel
+  verifies the loaded GDT with `sgdt`, CS with `mov cs`, and TR with `str`.
+- A 256-entry IDT with 64-bit interrupt gates for vectors 0..47: 32 CPU
+  exception stubs and 16 remapped PIC IRQ stubs. Exception stubs normalize
+  the error-code frame, save all general-purpose registers, and return through
+  `iretq`. The kernel verifies the loaded IDT register with `sidt`.
+- CPU exception diagnostics on serial: vector, name, error code, instruction
+  pointer, code segment, flags, CR2 for page faults, stack pointer, whether the
+  exception recovered, and a dump of all 16 general-purpose registers. For an
+  IST double fault the reported stack pointer is the saved interrupted RSP.
+  Unexpected exceptions print the diagnostic marker and register dump, then
+  panic; they do not continue silently.
+- A controlled page-fault test reads unmapped address `0x1000`. The handler
+  records and prints the real page-fault diagnostics and registers, redirects
+  the saved instruction pointer to a recovery label, and returns through
+  `iretq` to prove that fault handling and register/stack restoration work.
+- Legacy 8259 PIC remap to vectors 32..47 with only IRQ 0 unmasked. The timer
+  handler sends a master PIC EOI; spurious IRQ 7 is ignored and spurious IRQ 15
+  sends only the master EOI after checking the PIC in-service register. The
+  8254 PIT channel 0 runs at 100 Hz (divisor 11931) on vector 32.
+- The timer test enables interrupts, waits for at least 10 ticks, and checks
+  that interrupts are enabled and the tick count stays monotonic.
+- Serial markers report GDT/TSS, IDT, PIC, timer setup, timer test, exception
+  diagnostics, register dump, and fault recovery; the QEMU check validates them.
+
+It has no scheduler, drivers, user mode, file system, or compatibility layers
+yet. Those come in later phases.
 
 ## Build
 
@@ -51,12 +79,21 @@ node tests/qemu-kernel-boot.mjs
 
 The script builds the kernel, wraps it in a minimal Limine ISO with
 `rustyos-image-builder kernel-iso`, boots it under legacy BIOS/SeaBIOS and
-UEFI/OVMF in QEMU, and checks the serial markers. It saves the serial log to
-`artifacts/qemu-kernel-boot.log`. The check requires PMM initialization,
-frame allocator tests, HHDM and kernel page mappings (2 MiB and 4 KiB), a
-matching CR3 switch, and the paging map/read/write/unmap test. Run `node
-tests/qemu-kernel-boot.mjs --self-test` to check that the marker check rejects
-missing markers, failed checks, and bad PMM or paging results.
+UEFI/OVMF in QEMU, and checks the serial markers. It also builds a separate
+fatal-test kernel with `RUSTYOS_KERNEL_FAULT_TEST=1` in its own target
+directory; that build deliberately corrupts RSP and executes an invalid
+instruction, creating a double fault on IST1. The script boots it under BIOS
+and checks that diagnostics, registers, and the panic marker appear without a
+normal boot or halt marker. It saves all serial logs to
+`artifacts/qemu-kernel-boot.log`. The check requires PMM initialization, frame
+allocator tests, HHDM and kernel page mappings (2 MiB and 4 KiB), a matching
+CR3 switch, the paging map/read/write/unmap test, a loaded GDT/TSS with IST1,
+a loaded IDT with 48 handlers, the PIC remap, 100 Hz PIT setup, at least 10
+timer ticks with interrupts enabled, real page-fault diagnostics and register
+dump, recovered fault handling, and the fatal double-fault panic path. Run
+`node tests/qemu-kernel-boot.mjs --self-test` to check that the marker check
+rejects missing markers, failed checks, and bad PMM, paging, GDT/TSS,
+interrupt, register, timer, fault, or fatal diagnostics results.
 
 Environment variables: `QEMU_BIN`, `QEMU_L`, `QEMU_ACCEL`, `OVMF_CODE`, `OVMF_VARS`, and `TIMEOUT_MS`.
 

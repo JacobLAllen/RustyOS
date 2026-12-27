@@ -1,40 +1,10 @@
 //! COM1 serial port output for the custom kernel bring-up.
 
-use core::fmt;
+use core::fmt::{self, Write as _};
+
+use crate::port::{inb, outb};
 
 const COM1: u16 = 0x3f8;
-
-/// Write one byte to an x86 I/O port.
-///
-/// SAFETY: The caller must use a valid port for an 8-bit `out` instruction.
-unsafe fn outb(port: u16, value: u8) {
-    // SAFETY: The caller guarantees a valid x86 8-bit I/O port.
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-}
-
-/// Read one byte from an x86 I/O port.
-///
-/// SAFETY: The caller must use a valid port for an 8-bit `in` instruction.
-unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    // SAFETY: The caller guarantees a valid x86 8-bit I/O port.
-    unsafe {
-        core::arch::asm!(
-            "in al, dx",
-            out("al") value,
-            in("dx") port,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    value
-}
 
 /// Initialize the COM1 UART for 8N1 output at 38400 baud.
 pub fn init() {
@@ -67,6 +37,12 @@ fn write_byte(byte: u8) {
 
 /// Serial output writer. Newlines are sent as CRLF for terminal logs.
 pub struct Serial;
+
+/// Format and write one line or message to the COM1 serial port.
+pub fn print_fmt(args: fmt::Arguments<'_>) {
+    let mut writer = Serial;
+    let _ = writer.write_fmt(args);
+}
 
 impl fmt::Write for Serial {
     fn write_str(&mut self, text: &str) -> fmt::Result {

@@ -3,18 +3,28 @@
 //! This is a separate experimental kernel loaded by Limine using the Limine
 //! boot protocol. It initializes the COM1 serial port, checks the base
 //! revision tag, reads the bootloader, framebuffer, memory map, and HHDM
-//! responses, builds a physical frame allocator and fresh page tables, tests
-//! them, prints startup markers to serial, and halts. It does not replace
-//! the working Linux-based RustyOS image.
+//! responses, builds a physical frame allocator and fresh page tables, sets up
+//! interrupts, CPU fault diagnostics, and a periodic timer, tests them, prints
+//! startup markers to serial, and halts. It does not replace the working
+//! Linux-based RustyOS image.
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+macro_rules! kprintln {
+    ($($arg:tt)*) => {{
+        $crate::serial::print_fmt(core::format_args!($($arg)*));
+    }};
+}
+
+mod interrupts;
 mod limine;
 mod memory;
 mod paging;
+mod port;
 mod serial;
+mod timer;
 
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
@@ -24,12 +34,7 @@ use paging::{find_hhdm_2m_probe, PageTables, FLAGS_READ_WRITE_NX};
 use serial::Serial;
 
 const MAX_STRING_BYTES: usize = 128;
-
-macro_rules! kprintln {
-    ($($arg:tt)*) => {{
-        let _ = core::writeln!(Serial, $($arg)*);
-    }};
-}
+const TIMER_TEST_TARGET: u64 = 10;
 
 fn write_cstr(writer: &mut Serial, pointer: *const u8) {
     if pointer.is_null() {
@@ -411,12 +416,186 @@ fn check_paging(map: &limine::MemoryMapTable, hhdm: u64, allocator: &mut PhysAll
     }
 }
 
+fn check_gdt_tss() -> bool {
+    match interrupts::init_gdt_tss() {
+        Ok(info) => {
+            let ok = info.gdt_limit == 39
+                && info.gdt_base != 0
+                && info.tss_base != 0
+                && info.ist1_top != 0
+                && info.cs == 0x08
+                && info.tr == 0x18;
+            kprintln!(
+                "RUSTYOS_KERNEL_GDT_TSS ok={} gdt_limit={} gdt_base=0x{:x} tss_base=0x{:x} ist1_top=0x{:x} cs=0x{:x} tr=0x{:x}",
+                ok,
+                info.gdt_limit,
+                info.gdt_base,
+                info.tss_base,
+                info.ist1_top,
+                info.cs,
+                info.tr
+            );
+            ok
+        }
+        Err(reason) => {
+            kprintln!("RUSTYOS_KERNEL_GDT_TSS ok=false reason={reason}");
+            false
+        }
+    }
+}
+
+fn check_idt() -> bool {
+    match interrupts::init_idt() {
+        Ok(info) => {
+            let ok = info.entries == 256
+                && info.handlers == 48
+                && info.limit == 4095
+                && info.base != 0
+                && info.cs == 0x08;
+            kprintln!(
+                "RUSTYOS_KERNEL_IDT ok={} entries={} handlers={} limit={} base=0x{:x} cs=0x{:x}",
+                ok,
+                info.entries,
+                info.handlers,
+                info.limit,
+                info.base,
+                info.cs
+            );
+            ok
+        }
+        Err(reason) => {
+            kprintln!("RUSTYOS_KERNEL_IDT ok=false reason={reason}");
+            false
+        }
+    }
+}
+
+fn check_pic() -> bool {
+    match timer::init_pic() {
+        Ok(info) => {
+            let ok = info.master_vector == 32
+                && info.slave_vector == 40
+                && info.master_mask == 0xfe
+                && info.slave_mask == 0xff;
+            kprintln!(
+                "RUSTYOS_KERNEL_PIC ok={} master_vector={} slave_vector={} master_mask=0x{:x} slave_mask=0x{:x}",
+                ok,
+                info.master_vector,
+                info.slave_vector,
+                info.master_mask,
+                info.slave_mask
+            );
+            ok
+        }
+        Err(reason) => {
+            kprintln!("RUSTYOS_KERNEL_PIC ok=false reason={reason}");
+            false
+        }
+    }
+}
+
+fn check_timer_init() -> bool {
+    match timer::init_pit() {
+        Ok(info) => {
+            let ok = info.frequency_hz == 100
+                && info.divisor == 11931
+                && info.vector == 32
+                && info.irq == 0;
+            kprintln!(
+                "RUSTYOS_KERNEL_TIMER_INIT ok={} frequency_hz={} divisor={} vector={} irq={}",
+                ok,
+                info.frequency_hz,
+                info.divisor,
+                info.vector,
+                info.irq
+            );
+            ok
+        }
+        Err(reason) => {
+            kprintln!("RUSTYOS_KERNEL_TIMER_INIT ok=false reason={reason}");
+            false
+        }
+    }
+}
+
+fn check_timer_test() -> bool {
+    match timer::run_tick_test(TIMER_TEST_TARGET) {
+        Ok(result) => {
+            let ok = result.ticks >= result.target
+                && result.target == TIMER_TEST_TARGET
+                && result.interrupts_enabled
+                && result.monotonic;
+            kprintln!(
+                "RUSTYOS_KERNEL_TIMER_TEST ok={} ticks={} target={} vector=32 interrupts_enabled={} monotonic={}",
+                ok,
+                result.ticks,
+                result.target,
+                result.interrupts_enabled,
+                result.monotonic
+            );
+            ok
+        }
+        Err(reason) => {
+            kprintln!("RUSTYOS_KERNEL_TIMER_TEST ok=false reason={reason}");
+            false
+        }
+    }
+}
+
+fn check_fault_test() -> bool {
+    match interrupts::run_fault_test() {
+        Ok(result) => {
+            let ok = result.ok();
+            kprintln!(
+                "RUSTYOS_KERNEL_FAULT_TEST ok={} vector={} name={} cr2=0x{:x} error=0x{:x} recovered={} cs=0x{:x} rip=0x{:x} rflags=0x{:x} rsp=0x{:x}",
+                ok,
+                result.vector,
+                result.name,
+                result.cr2,
+                result.error,
+                result.recovered,
+                result.cs,
+                result.rip,
+                result.rflags,
+                result.rsp
+            );
+            ok
+        }
+        Err(reason) => {
+            kprintln!("RUSTYOS_KERNEL_FAULT_TEST ok=false reason={reason}");
+            false
+        }
+    }
+}
+
+fn check_interrupts() -> bool {
+    let gdt_ok = check_gdt_tss();
+    if !gdt_ok {
+        return false;
+    }
+    let idt_ok = check_idt();
+    if !idt_ok {
+        return false;
+    }
+    let pic_ok = check_pic();
+    if !pic_ok {
+        return false;
+    }
+    let timer_init_ok = check_timer_init();
+    if !timer_init_ok {
+        return false;
+    }
+    interrupts::enable_interrupts();
+    let timer_ok = check_timer_test();
+    let fault_ok = check_fault_test();
+    timer_ok && fault_ok
+}
+
 fn halt() -> ! {
     kprintln!("RUSTYOS_KERNEL_HALT");
     loop {
-        // SAFETY: `hlt` is a privileged ring-0 instruction and is safe here
-        // after boot handoff. The kernel has no interrupts set up yet, so this
-        // stops the CPU until QEMU is terminated by the test harness.
+        // SAFETY: `hlt` is a privileged ring-0 instruction. Clearing IF first
+        // stops timer interrupts while the test harness shuts QEMU down.
         unsafe {
             core::arch::asm!("cli", "hlt", options(nomem, nostack, preserves_flags));
         }
@@ -434,6 +613,7 @@ fn kernel_main() -> ! {
 
     let mut pmm_ok = false;
     let mut paging_ok = false;
+    let mut phase3_ok = false;
     if let (Some(map), Some(hhdm)) = (memmap, hhdm) {
         match PhysAllocator::init(hhdm, &map) {
             Ok(mut allocator) => {
@@ -450,6 +630,9 @@ fn kernel_main() -> ! {
                 if pmm_ok {
                     paging_ok = check_paging(&map, hhdm, &mut allocator);
                 }
+                if paging_ok {
+                    phase3_ok = check_interrupts();
+                }
             }
             Err(reason) => {
                 kprintln!("RUSTYOS_KERNEL_PMM_INIT ok=false reason={reason}");
@@ -459,9 +642,28 @@ fn kernel_main() -> ! {
 
     let phase1_ok =
         base_ok && bootloader_ok && framebuffer_ok && memmap.is_some() && hhdm.is_some();
-    let ok = phase1_ok && pmm_ok && paging_ok;
+    let ok = phase1_ok && pmm_ok && paging_ok && phase3_ok;
+    #[cfg(rustyos_fatal_fault_test)]
+    if ok {
+        run_fatal_fault_test();
+    }
     kprintln!("RUSTYOS_KERNEL_BOOT ok={}", ok);
     halt();
+}
+
+/// Fatal-fault test build mode: deliberately corrupt RSP and execute an invalid
+/// instruction so exception delivery faults and becomes a double fault on
+/// IST1. The fatal exception path must print diagnostics, dump registers, and
+/// panic instead of rebooting or silently halting.
+#[cfg(rustyos_fatal_fault_test)]
+fn run_fatal_fault_test() -> ! {
+    kprintln!("RUSTYOS_KERNEL_FATAL_TEST armed=true mode=double-fault");
+    // SAFETY: This build mode is only for the QEMU negative test. Clearing RSP
+    // and executing UD2 intentionally triggers a fatal double fault; the
+    // kernel is expected to halt after printing the diagnostics and panic.
+    unsafe {
+        core::arch::asm!("xor esp, esp", "ud2", options(noreturn));
+    }
 }
 
 /// Limine enters this symbol with a valid bootloader stack and `rsp` aligned
