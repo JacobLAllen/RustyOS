@@ -29,6 +29,11 @@ use flate2::read::MultiGzDecoder;
 /// template so the ISO always matches the repository.
 pub const LIMINE_CONFIG: &str = include_str!("../../../boot/limine/limine.conf");
 
+/// Limine configuration for the experimental custom kernel. The kernel is a
+/// separate Limine-protocol executable; the Linux desktop ISO is unchanged.
+pub const KERNEL_LIMINE_CONFIG: &str =
+    "timeout: 0\n/RustyOS Kernel\n    protocol: limine\n    path: boot():/rustyos-kernel\n";
+
 /// Inputs for one ISO build.
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
@@ -94,6 +99,26 @@ fn read_required(path: &Path, label: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("cannot read {label} at {}: {e}", path.display()))
 }
 
+/// Extracted Limine boot files shared by the desktop and custom-kernel ISOs.
+struct LimineImages {
+    boot: Vec<u8>,
+    bios_boot: Vec<u8>,
+    bios_sys: Vec<u8>,
+    sha256: String,
+}
+
+fn load_limine_images(cache_dir: &Path, no_download: bool) -> Result<LimineImages, String> {
+    let path = assets::ensure_asset(cache_dir, &assets::LIMINE, no_download)?;
+    let archive = read_required(&path, "Limine archive")?;
+    let sha256 = assets::sha256_hex(&archive);
+    Ok(LimineImages {
+        boot: extract_from_tar_gz(&archive, "limine-uefi-cd.bin")?,
+        bios_boot: extract_from_tar_gz(&archive, "limine-bios-cd.bin")?,
+        bios_sys: extract_from_tar_gz(&archive, "limine-bios.sys")?,
+        sha256,
+    })
+}
+
 /// Render Limine config with an optional kernel command-line override.
 ///
 /// The override replaces the single `cmdline:` line in the checked-in
@@ -152,8 +177,6 @@ pub fn build_iso(options: &BuildOptions) -> Result<BuildResult, String> {
         &assets::BUSYBOX_APK,
         options.no_download,
     )?;
-    let limine_path =
-        assets::ensure_asset(&options.cache_dir, &assets::LIMINE, options.no_download)?;
     let linux_virt_path = assets::ensure_asset(
         &options.cache_dir,
         &assets::LINUX_VIRT_APK,
@@ -178,13 +201,13 @@ pub fn build_iso(options: &BuildOptions) -> Result<BuildResult, String> {
     let kernel = read_required(&kernel_path, "pinned kernel")?;
     let base_initramfs = read_required(&base_path, "Alpine base initramfs")?;
     let busybox_apk = read_required(&busybox_path, "BusyBox APK")?;
-    let limine_archive = read_required(&limine_path, "Limine archive")?;
     let linux_virt_apk = read_required(&linux_virt_path, "linux-virt kernel module APK")?;
     let init_bin = read_required(&options.init_bin, "rustyos-init binary")?;
+    let limine = load_limine_images(&options.cache_dir, options.no_download)?;
 
     let kernel_sha256 = assets::sha256_hex(&kernel);
     let busybox_sha256 = assets::sha256_hex(&busybox_apk);
-    let limine_sha256 = assets::sha256_hex(&limine_archive);
+    let limine_sha256 = limine.sha256;
     let linux_virt_sha256 = assets::sha256_hex(&linux_virt_apk);
     let e2fsprogs_sha256 = assets::sha256_hex(&e2fs_apks[0]);
     let xz_sha256 = assets::sha256_hex(&xz_apks[0]);
@@ -195,9 +218,9 @@ pub fn build_iso(options: &BuildOptions) -> Result<BuildResult, String> {
     // the El Torito Boot Information Table and loads limine-bios.sys from the
     // ISO 9660 root. Both loaders read their config and payload from the ISO
     // 9660 root through the whole-CD volume.
-    let boot_bytes = extract_from_tar_gz(&limine_archive, "limine-uefi-cd.bin")?;
-    let bios_boot_bytes = extract_from_tar_gz(&limine_archive, "limine-bios-cd.bin")?;
-    let bios_sys_bytes = extract_from_tar_gz(&limine_archive, "limine-bios.sys")?;
+    let boot_bytes = limine.boot;
+    let bios_boot_bytes = limine.bios_boot;
+    let bios_sys_bytes = limine.bios_sys;
     let boot_total_sectors = (boot_bytes.len() / 512) as u32;
     let limine_config = limine_config_for(options.cmdline.as_deref())?;
     let e2fs_refs: Vec<&[u8]> = e2fs_apks.iter().map(Vec::as_slice).collect();
@@ -351,9 +374,120 @@ pub fn build_iso(options: &BuildOptions) -> Result<BuildResult, String> {
     Ok(result)
 }
 
+/// Inputs for the experimental custom-kernel ISO build.
+#[derive(Clone, Debug)]
+pub struct KernelIsoOptions {
+    pub kernel_bin: PathBuf,
+    pub out: PathBuf,
+    pub cache_dir: PathBuf,
+    pub work_dir: PathBuf,
+    pub no_download: bool,
+}
+
+/// Result of a successful custom-kernel ISO build.
+#[derive(Clone, Debug)]
+pub struct KernelIsoResult {
+    pub out: PathBuf,
+    pub iso_bytes: usize,
+    pub iso_sha256: String,
+    pub kernel_bytes: usize,
+    pub kernel_sha256: String,
+    pub limine_sha256: String,
+}
+
+/// Build a minimal BIOS- and UEFI-bootable Limine ISO for the experimental
+/// custom kernel. This does not touch the Linux desktop image or its assets.
+pub fn build_kernel_iso(options: &KernelIsoOptions) -> Result<KernelIsoResult, String> {
+    let kernel = read_required(&options.kernel_bin, "custom kernel binary")?;
+    if kernel.len() < 64
+        || &kernel[..4] != b"\x7fELF"
+        || kernel[4] != 2
+        || u16::from_le_bytes([kernel[18], kernel[19]]) != 62
+    {
+        return Err(format!(
+            "{} is not a 64-bit x86-64 ELF kernel",
+            options.kernel_bin.display()
+        ));
+    }
+    let limine = load_limine_images(&options.cache_dir, options.no_download)?;
+    let limine_sha256 = limine.sha256;
+    let boot_bytes = limine.boot;
+    let bios_boot_bytes = limine.bios_boot;
+    let bios_sys_bytes = limine.bios_sys;
+    let kernel_sha256 = assets::sha256_hex(&kernel);
+    let readme = "RustyOS custom kernel bring-up ISO\r\n\
+                  =================================\r\n\
+                  This ISO boots the experimental RustyOS kernel with Limine.\r\n\
+                  The desktop Linux-based RustyOS image is built separately.\r\n";
+    let root_files = [
+        iso::IsoFile {
+            name: "limine.conf",
+            data: KERNEL_LIMINE_CONFIG.as_bytes(),
+        },
+        iso::IsoFile {
+            name: "rustyos-kernel",
+            data: &kernel,
+        },
+        iso::IsoFile {
+            name: "limine-bios.sys",
+            data: &bios_sys_bytes,
+        },
+    ];
+    let iso_bytes = iso::build_iso(&iso::IsoOptions {
+        volume_id: "RUSTYOS_KERNEL",
+        readme,
+        files: &root_files,
+        boot_image: &boot_bytes,
+        bios_boot_image: Some(&bios_boot_bytes),
+    })?;
+    let iso_sha256 = assets::sha256_hex(&iso_bytes);
+
+    fs::create_dir_all(&options.work_dir)
+        .map_err(|e| format!("cannot create {}: {e}", options.work_dir.display()))?;
+    fs::write(options.work_dir.join("rustyos-kernel"), &kernel)
+        .map_err(|e| format!("cannot write kernel: {e}"))?;
+    fs::write(options.work_dir.join("rustyos-boot.img"), &boot_bytes)
+        .map_err(|e| format!("cannot write boot image: {e}"))?;
+    fs::write(
+        options.work_dir.join("rustyos-bios-boot.img"),
+        &bios_boot_bytes,
+    )
+    .map_err(|e| format!("cannot write BIOS boot image: {e}"))?;
+    fs::write(options.work_dir.join("rustyos-bios.sys"), &bios_sys_bytes)
+        .map_err(|e| format!("cannot write limine-bios.sys: {e}"))?;
+    fs::write(options.work_dir.join("limine.conf"), KERNEL_LIMINE_CONFIG)
+        .map_err(|e| format!("cannot write limine.conf: {e}"))?;
+    if let Some(parent) = options.out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    fs::write(&options.out, &iso_bytes)
+        .map_err(|e| format!("cannot write {}: {e}", options.out.display()))?;
+
+    Ok(KernelIsoResult {
+        out: options.out.clone(),
+        iso_bytes: iso_bytes.len(),
+        iso_sha256,
+        kernel_bytes: kernel.len(),
+        kernel_sha256,
+        limine_sha256,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_limine_config_names_custom_kernel() {
+        assert!(KERNEL_LIMINE_CONFIG.contains("timeout: 0"));
+        assert!(KERNEL_LIMINE_CONFIG.contains("protocol: limine"));
+        assert!(KERNEL_LIMINE_CONFIG.contains("boot():/rustyos-kernel"));
+        assert!(!KERNEL_LIMINE_CONFIG.contains("initrd"));
+        assert!(KERNEL_LIMINE_CONFIG.contains("RustyOS Kernel"));
+    }
 
     #[test]
     fn limine_config_names_required_boot_files() {

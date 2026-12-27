@@ -23,7 +23,7 @@ jobs:
       - name: Install pinned Rust toolchain and musl target
         run: |
           rustup show active-toolchain
-          rustup target add x86_64-unknown-linux-musl
+          rustup target add x86_64-unknown-linux-musl x86_64-unknown-none
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -82,6 +82,16 @@ jobs:
             export QEMU_ACCEL=kvm
           fi
           node tests/qemu-bios-boot.mjs
+
+      - name: Custom kernel format, lint, and QEMU boot check
+        run: |
+          cargo fmt --manifest-path kernel/Cargo.toml -- --check
+          CARGO_TARGET_DIR=target cargo clippy --manifest-path kernel/Cargo.toml --target x86_64-unknown-none -- -D warnings
+          node tests/qemu-kernel-boot.mjs --self-test
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            export QEMU_ACCEL=kvm
+          fi
+          node tests/qemu-kernel-boot.mjs
 
   licenses:
     name: Licenses, bans, advisories, sources

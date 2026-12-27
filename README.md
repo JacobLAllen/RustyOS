@@ -367,10 +367,11 @@ crates/
   init/              rustyos-init: root PID 1 supervisor, uid 1001 display/input broker, sandboxed session, rustyos-run CLI
   image-builder/     pinned assets, MBR/FAT16 + ext4 target generator/check, initramfs/cpio, ISO9660/El Torito
   bench/             software render benchmark harness
+kernel/              experimental custom Rust kernel (phase 1 Limine bring-up; separate workspace)
 boot/limine/         Limine configuration
 image/build-iso.sh   one-command ISO build
 image/build-and-boot-vbox.sh  create and start a configured VirtualBox VM
-tests/               QEMU smoke, 21-mode boot matrix, BIOS boot, VirtualBox display, interactive VM launcher
+tests/               QEMU smoke, 21-mode boot matrix, BIOS boot, custom kernel boot check, VirtualBox display, interactive VM launcher
 docs/
   screenshots/       real VM screenshots used in this README
   testing.md         full verification details, boot options, manual VM and test commands
@@ -385,6 +386,7 @@ rustyos-data.img     persistent-home seed (created by the build if absent; not t
 
 ## Documentation
 
+- [kernel/README.md](kernel/README.md) — experimental custom kernel phase 1 (separate Limine bring-up crate; the Linux desktop image is unchanged)
 - [docs/architecture.md](docs/architecture.md) — current boot, session, display, persistence, input, desktop, and rendering architecture
 - [docs/testing.md](docs/testing.md) — verified results, manual QEMU/VirtualBox commands, boot options, test scripts, and developer commands
 - [docs/reports/0.2-desktop-preview.md](docs/reports/0.2-desktop-preview.md) — earlier verified report and limits (2026-12-18, before display fallbacks)

@@ -2,12 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rustyos_image_builder::assets::{self, ALL_ASSETS};
 use rustyos_image_builder::fat;
-use rustyos_image_builder::{build_iso, BuildOptions};
+use rustyos_image_builder::{build_iso, build_kernel_iso, BuildOptions, KernelIsoOptions};
 
 fn usage() {
     println!(
@@ -15,6 +15,7 @@ fn usage() {
 
 USAGE:
   rustyos-image-builder iso [OPTIONS]      Build test.iso
+  rustyos-image-builder kernel-iso [OPTIONS] Build experimental custom-kernel ISO
   rustyos-image-builder data [OPTIONS]     Build a blank home disk or ext4 install target
   rustyos-image-builder check [OPTIONS]    Read-only check of a FAT16 data disk
   rustyos-image-builder assets [OPTIONS]   Fetch and verify pinned inputs
@@ -26,6 +27,15 @@ OPTIONS (iso):
   --cache-dir <dir>    Pinned asset cache (default build/cache)
   --work-dir <dir>     Intermediate files (default build/image)
   --cmdline <string>   Override the Limine kernel command line
+  --no-download        Fail if a pinned asset is not cached
+  --json               Print a one-line JSON build summary
+
+OPTIONS (kernel-iso):
+  --kernel-bin <path>  Static x86-64 Limine-protocol ELF kernel
+                       (default target/x86_64-unknown-none/release/rustyos-kernel)
+  --out <path>         ISO output (default rustyos-kernel.iso)
+  --cache-dir <dir>    Pinned asset cache (default build/cache)
+  --work-dir <dir>     Intermediate files (default build/kernel-image)
   --no-download        Fail if a pinned asset is not cached
   --json               Print a one-line JSON build summary
 
@@ -63,6 +73,18 @@ fn default_init_bin() -> PathBuf {
     plain
 }
 
+fn default_kernel_bin() -> PathBuf {
+    let plain = PathBuf::from("target/x86_64-unknown-none/release/rustyos-kernel");
+    if plain.exists() {
+        return plain;
+    }
+    let exe = PathBuf::from("target/x86_64-unknown-none/release/rustyos-kernel.exe");
+    if exe.exists() {
+        return exe;
+    }
+    plain
+}
+
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next().ok_or_else(|| format!("{flag} needs a value"))
 }
@@ -87,6 +109,7 @@ fn main() -> ExitCode {
     let mut out = PathBuf::from("test.iso");
     let mut out_set = false;
     let mut init_bin: Option<PathBuf> = None;
+    let mut kernel_bin: Option<PathBuf> = None;
     let mut size_mib: Option<u32> = None;
     let mut layout: Option<String> = None;
     let mut check_image: Option<PathBuf> = None;
@@ -122,6 +145,13 @@ fn main() -> ExitCode {
             },
             "--init-bin" => match take_value(&mut args, "--init-bin") {
                 Ok(v) => init_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--kernel-bin" => match take_value(&mut args, "--kernel-bin") {
+                Ok(v) => kernel_bin = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
@@ -267,6 +297,65 @@ fn main() -> ExitCode {
                 }
                 Err(error) => {
                     eprintln!("FAIL: {}: {error}", image.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "kernel-iso" => {
+            let kernel_bin = kernel_bin.unwrap_or_else(default_kernel_bin);
+            if !kernel_bin.exists() {
+                eprintln!(
+                    "error: custom kernel binary not found at {}\n\
+                     Build it first with:\n  cargo build --release --manifest-path kernel/Cargo.toml --target x86_64-unknown-none",
+                    kernel_bin.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            let options = KernelIsoOptions {
+                kernel_bin,
+                out: if out_set {
+                    out
+                } else {
+                    PathBuf::from("rustyos-kernel.iso")
+                },
+                cache_dir,
+                work_dir: if work_dir == Path::new("build/image") {
+                    PathBuf::from("build/kernel-image")
+                } else {
+                    work_dir
+                },
+                no_download,
+            };
+            match build_kernel_iso(&options) {
+                Ok(result) => {
+                    if json {
+                        println!(
+                            "{{\"iso\":\"{}\",\"iso_bytes\":{},\"iso_sha256\":\"{}\",\"kernel_bytes\":{},\"kernel_sha256\":\"{}\",\"limine_sha256\":\"{}\"}}",
+                            result.out.to_string_lossy().replace('\\', "/"),
+                            result.iso_bytes,
+                            result.iso_sha256,
+                            result.kernel_bytes,
+                            result.kernel_sha256,
+                            result.limine_sha256
+                        );
+                    } else {
+                        println!("RustyOS custom kernel bring-up ISO built");
+                        println!(
+                            "  ISO:         {} ({} bytes)",
+                            result.out.display(),
+                            result.iso_bytes
+                        );
+                        println!("  ISO SHA-256: {}", result.iso_sha256);
+                        println!(
+                            "  kernel:      {} bytes (sha256 {})",
+                            result.kernel_bytes, result.kernel_sha256
+                        );
+                        println!("  intermediates: {}", options.work_dir.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
                     ExitCode::FAILURE
                 }
             }

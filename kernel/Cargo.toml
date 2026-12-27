@@ -1,0 +1,26 @@
+[package]
+name = "rustyos-kernel"
+description = "Experimental RustyOS custom kernel (Limine x86-64 bring-up)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Keep the bare-metal kernel out of the Linux-based RustyOS workspace.
+[workspace]
+
+[[bin]]
+name = "rustyos-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
