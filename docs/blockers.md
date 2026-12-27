@@ -250,12 +250,43 @@ records what was tried and the next concrete step. M0 history is kept in
 
 - **Blocks:** "CI green" exit criterion as remotely verified evidence.
 - **Status:** Resolved. The `CI` workflow in
-  `.github/workflows/ci.yml` passed on `main` at commit `846845b` (run
-  `52040620544`, both jobs, 2026-12-27). The first green run was `8ad56f4`
+  `.github/workflows/ci.yml` passed on `main` at commit `f4a03c8` (run
+  `52154905516`, both jobs, 2026-12-27). The previous green run was `846845b`
+  (run `52040620544`, both jobs, 2026-12-27). The first green run was `8ad56f4`
   (run `51453743167`, both jobs, 2026-12-23); before it, the workflow had
   been running on GitHub since 2026-12-19 and its first 13 runs all failed.
   Earlier notes that said this workspace had no git remote were out of date.
-- **Evidence (latest green run `52040620544`, commit `846845b`, `ubuntu-latest`
+- **Evidence (latest green run `52154905516`, commit `f4a03c8`, `ubuntu-latest`
+  runner, 2026-12-27):**
+  - `Licenses, bans, advisories, sources`: `EmbarkStudios/cargo-deny-action@v2`
+    passed.
+  - `Format, lint, test, ISO, QEMU smoke`: `cargo fmt --all -- --check` and
+    clippy with `-D warnings` for the host and `x86_64-unknown-linux-musl`
+    targets passed; 250 workspace tests passed on Linux (two golden-image tests
+    included; 246 on the Windows host); the headless compositor first frame
+    matched checksum `d78133824bed0246`; the 30-frame software render
+    benchmark ran (first frame 40.81 ms, mean 39.06 ms/frame, p95 40.54 ms);
+    the one-command ISO build built `test.iso` (111,669,248 bytes; Linux-built
+    `iso_sha256`
+    `a1a26abee359f38f407d7497d5f65eee4e5191c9c37a1ad4e6ec6740e70a6198`,
+    `initramfs_sha256`
+    `5d5827d142e10f120a59ce504ddc77d4d9e70f0b022cff995f48464cb516ff85`,
+    94,563,293 bytes), and `bsdtar -tf test.iso` succeeded.
+    `tests/qemu-smoke.mjs` passed on that ISO under the clean default command
+    line: desktop ready at 19,715 ms by wall clock, first frame 179.25 ms render
+    / 84.71 ms present, idle +150 ms of QEMU CPU time over 4 s, 18 frames
+    presented (max render 1,623.63 ms, max present 84.71 ms), all 44 smoke
+    screenshots, persistence reboot at 19,355 ms, and clean shutdown after
+    642,580 ms of guest time. The flow covered Calculator Ctrl+C, the
+    notification center (Do Not Disturb and Clear), Preview rotate/slideshow,
+    Files copy/cut/paste, Full Screen, Launcher Settings/file search, and the
+    Alt+Tab overlay capture. `tests/qemu-bios-boot.mjs` passed (legacy
+    BIOS/SeaBIOS, desktop ready at 18,300 ms, 100.0% non-black 1280×800
+    screenshot).
+  - The job log still does not print the chosen accelerator; boot times in
+    this run are consistent with KVM as in run `52040620544`, but KVM use is
+    not confirmed and the 5 s boot target remains unverified (B-001).
+- **Evidence (earlier green run `52040620544`, commit `846845b`, `ubuntu-latest`
   runner, 2026-12-27):**
   - `Licenses, bans, advisories, sources`: `EmbarkStudios/cargo-deny-action@v2`
     passed (`advisories ok, bans ok, licenses ok, sources ok`).
@@ -348,13 +379,13 @@ records what was tried and the next concrete step. M0 history is kept in
 - **Not covered by CI:** the 21-mode `tests/qemu-boot-modes.mjs` matrix, the
   VirtualBox and interactive launcher scripts, confirmed KVM/accelerated
   timing, and real hardware. The local `test.json` and `test.iso` are from
-  `846845b` (local `test.iso` 111,431,680 bytes, SHA-256
-  `67d6bead83462db71fff08799faa040f1dc878d6269e52e873168191a0a15141`;
-  initramfs 94,326,382 bytes, SHA-256
-  `85de5d61bd0f1fc8a353dfa13cce9dd0dd0a055a7980d18c8387da525dd985f9`),
-  while the Linux CI build of the same commit is 111,429,632 bytes
-  (`c8a24eea…`), so cross-host byte-for-byte ISO reproducibility is not
-  verified.
+  `f4a03c8` (local `test.iso` 111,669,248 bytes, SHA-256
+  `ea6656ae2f94d1890ed614b606a11ad03e2a9354bff9ef32bc32f24de7d719af`;
+  initramfs 94,563,037 bytes, SHA-256
+  `52be2c173906d56f63cbb5dfd5638ac14a2ad10300a3be686610aafe09599e7b`),
+  while the Linux CI build of the same commit is 111,669,248 bytes but has
+  SHA-256 `a1a26abe…` and a 94,563,293-byte initramfs, so cross-host
+  byte-for-byte ISO reproducibility is not verified.
 - **Next step:** keep the workflow green; add the boot-mode matrix to CI, and
   measure boot time on a runner with confirmed KVM (B-001).
 

@@ -43,7 +43,9 @@ are later roadmap work, not requirements to boot or test the current VM.
   wall, persistence reboot 21,309 ms; 44 screenshots, 21 frames, guest uptime
   678,230 ms). The smoke test now checks notifications DND/Clear, Preview
   rotate/slideshow, Files copy/cut/paste, Full Screen, Launcher Settings/file
-  search, Alt+Tab overlay capture, and Calculator Ctrl+C. Still deferred from the brainstorm: Photos grid app and
+  search, Alt+Tab overlay capture, and Calculator Ctrl+C. GitHub Actions run
+  `52154905516` passed both jobs (`Licenses, bans, advisories, sources` and
+  `Format, lint, test, ISO, QEMU smoke`; report in B-005). Still deferred from the brainstorm: Photos grid app and
   set-as-wallpaper, Files multi-select/search/ZIP/Open With UI, reminder due
   times while Clock is closed, and Notes content search.
 - **Clock, Preview, Calculator history, and Alt+Tab (2026-12-27):** the
