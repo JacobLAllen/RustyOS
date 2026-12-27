@@ -7,6 +7,32 @@ are later roadmap work, not requirements to boot or test the current VM.
 
 ## Done in 0.2 (desktop preview and follow-up)
 
+- **Clock, Preview, Calculator history, and Alt+Tab (2026-12-27):** the
+  desktop now has twelve built-in apps. **Clock** (dock index 10) shows UTC
+  session time and date with a stopwatch (Start/Pause, Reset, shows MM:SS or H:MM:SS) and a 1–60
+  minute countdown timer (default 5, −1/+1 minute, Start/Pause, Reset,
+  `Time's up!` at zero); the session loop wakes every 250 ms only while a
+  stopwatch or timer runs and redraws only when the displayed second or
+  finished state changes. **Calculator** adds a history side panel that keeps
+  up to 30 results, newest first: six rows are visible at a time, the mouse
+  wheel scrolls through the rest (with a visible-range footer), clicking a row
+  recalls its result, **Clear** empties the list (AC keeps history), and =
+  on a fresh result adds no entry. **Preview** (dock index 11) opens `.png` files
+  clicked in Files, with Fit, 50%, 100%, and 200% zoom; it reads through the
+  existing `files` helper profile (4 MiB cap) and decodes 8-bit RGBA, RGB,
+  grayscale, and grayscale-alpha PNGs up to 4096 px per side and 8,000,000
+  pixels (the seven sandbox profiles are unchanged). **Alt+Tab** and
+  **Shift+Alt+Tab** cycle focus through non-minimized windows; init delivers
+  `Key::Tab` while Alt is held. New markers:   `RUSTYOS_CALC_EVAL`,
+  `RUSTYOS_CALC_HISTORY_RECALL`, `RUSTYOS_CALC_HISTORY_CLEARED`,
+  `RUSTYOS_CLOCK_STOPWATCH`, `RUSTYOS_CLOCK_TIMER`,
+  `RUSTYOS_CLOCK_TIMER_DONE`, `RUSTYOS_PREVIEW_OPEN`,
+  `RUSTYOS_PREVIEW_ZOOM`, and `RUSTYOS_WINDOW_SWITCH`. The self-test now runs
+  15 checks (added Clock and Preview; the Calculator check also verifies
+  history); direct QEMU runs passed 15/15 on DRM + disk and fbdev + RAM, and
+  the QEMU smoke test drives Calculator history recall, stopwatch/timer,
+  Alt+Tab to the previously focused window, and Preview (Dock empty state,
+  then the saved screenshot opened from Files at Fit and 100% zoom).
 - **Display fallbacks:** initramfs includes DRM drivers for common virtual
   GPUs (QEMU standard VGA, Cirrus, QXL, VirtualBox, VMware, Hyper-V, and
   generic UEFI simple-framebuffer) and init loads them after virtio-gpu;
@@ -94,24 +120,27 @@ are later roadmap work, not requirements to boot or test the current VM.
   dialogs.
 - Window manager: open, focus, move, resize, zoom, minimize, close, tile
   left/right.
-- Built-in apps: Files, Terminal (real BusyBox `sh`), Notes, Calculator,
-  six-page System Settings (Appearance, Desktop, Display, Accessibility,
-  Date & Time, System), Wallpaper Gallery (four original procedural
-  wallpapers), Calendar, Activity Monitor, App Installer, and Reminders.
-  Files adds New File, Rename, row selection, and Move to Trash; Notes adds
-  Ctrl+A/C/X/V clipboard edits; Terminal adds Up/Down history; Reminders adds
-  a saved checklist; Control Center adds **Take Screenshot** (clean desktop
-  PNG in `Pictures/`).
+- Built-in apps: Files, Terminal (real BusyBox `sh`), Notes, Calculator
+  (with clickable history), Clock (stopwatch and timer), Preview (PNG viewer
+  with zoom), six-page System Settings (Appearance, Desktop, Display,
+  Accessibility, Date & Time, System), Wallpaper Gallery (four original
+  procedural wallpapers), Calendar, Activity Monitor, App Installer, and
+  Reminders. Files adds New File, Rename, row selection, Move to Trash, and
+  PNG opening in Preview; Notes adds Ctrl+A/C/X/V clipboard edits; Terminal
+  adds Up/Down history; Reminders adds a saved checklist; Control Center adds
+  **Take Screenshot** (clean desktop PNG in `Pictures/`); Alt+Tab switches
+  windows.
 - Real evdev input: virtio keyboard, virtio tablet, PS/2 mouse, USB HID
   modules; US keymap and modifier handling; event-driven idle loop.
 - Live theme, desktop, display, accessibility, and clock settings with
   settings saved to `/home/rusty/.config/rustyos/settings.toml`; Reset
   Appearance resets appearance options, Reset All Settings restores all
   defaults, and Restore Latest Backup reloads settings and the clock.
-- `rustyos.test=1` desktop self-test verified in QEMU (13/13 checks, including
-  Reset Appearance, Files create/rename/Trash, Calendar month navigation,
-  Activity Monitor refresh, Reminders add/complete save, and screenshot PNG
-  save), automated in `tests/qemu-boot-modes.mjs`.
+- `rustyos.test=1` desktop self-test verified in QEMU (15/15 checks,
+  including Reset Appearance, Files create/rename/Trash, Calendar month
+  navigation, Activity Monitor refresh, Reminders add/complete save,
+  Calculator history, Clock stopwatch/timer, Preview open/zoom, and
+  screenshot PNG save), automated in `tests/qemu-boot-modes.mjs`.
 - Direct DRM/KMS dumb-buffer presentation on `/dev/dri/card0`
   (`SETCRTC`, XRGB8888, `DIRTYFB`) with `/dev/fb0` fallback (ADR 0007; ADR
   0012 replaced this with double-buffered page flips and a broker).
@@ -158,14 +187,14 @@ are later roadmap work, not requirements to boot or test the current VM.
   through the marked `rustyos-sys` FFI crate, ordered module loading with a
   BusyBox fallback, and splash/desktop startup overlap.
 - Automated `tests/qemu-boot-modes.mjs` coverage (script expectations):
-  DRM/disk self-test 13/13, fbdev/RAM fallback 13/13, reset-on-disk 13/13,
+  DRM/disk self-test 15/15, fbdev/RAM fallback 15/15, reset-on-disk 15/15,
   restore-command self-test under the session sandbox, legacy FAT16 superfloppy
-  on `/dev/vda` 13/13, interactive `desktop=off` shell; seven-profile
+  on `/dev/vda` 15/15, interactive `desktop=off` shell; seven-profile
   app-sandbox self-test; Launcher open state marked with
-  `RUSTYOS_LAUNCHER_OPEN` to avoid flaky pixel-only retries. On the 2026-12-23
-  Reminders build, the DRM/disk and fbdev/RAM self-test modes passed directly
-  in QEMU (13/13, `profiles=7`); the full 21-mode rerun is blocked by Windows
-  Defender on temporary ISOs. Full-range FAT16 geometry tests cover
+  `RUSTYOS_LAUNCHER_OPEN` to avoid flaky pixel-only retries. On the 2026-12-27
+  Clock/Preview build, the DRM/disk and fbdev/RAM self-test modes passed
+  directly in QEMU (15/15, `profiles=7`); the full 21-mode rerun is blocked by
+  Windows Defender on temporary ISOs. Full-range FAT16 geometry tests cover
   8..=1024 MiB.
 - Interactive VM launcher `tests/run-vm.mjs`: auto-detects QEMU and UEFI
   firmware, uses a temporary copy of `rustyos-data.img` by default, and
@@ -220,14 +249,15 @@ are later roadmap work, not requirements to boot or test the current VM.
 - Advanced shell features: Dock magnification, pinned apps, stacks, widgets,
   Mission Control, Launchpad, Stage Manager, Quick Look, notifications,
   hot corners, Dynamic Island, multi-user login, window fullscreen, keyboard
-  navigation/focus ring, desktop/context menus, Alt+Tab app switcher,
-  drag-and-drop files. (A single-user lock screen, Control Center screenshots,
-  Terminal history, and Notes clipboard shortcuts exist.)
-- More built-in apps and settings: Text Editor, Preview, Clock, Weather,
-  Music, Photos, Archive Utility, Disk Utility, Installer, Software Update,
-  Help, web browser, mail client, terminal tabs; localization catalog;
-  sound; screen reader and contrast settings. (Calendar, Activity Monitor,
-  App Installer, and Reminders now exist.)
+  navigation/focus ring, desktop/context menus, drag-and-drop files, a visual
+  Alt+Tab switcher overlay. (A single-user lock screen, Control Center
+  screenshots, Terminal history, Notes clipboard shortcuts, and bare
+  Alt+Tab/Shift+Alt+Tab window cycling exist.)
+- More built-in apps and settings: Text Editor, Weather, Music, Photos,
+  Archive Utility, Disk Utility, Installer, Software Update, Help, web
+  browser, mail client, terminal tabs; localization catalog; sound; screen
+  reader and contrast settings. (Calendar, Activity Monitor, App Installer,
+  Reminders, Clock, and Preview now exist.)
 - Networking and connectivity: TCP/IP stack setup, Wi-Fi/Ethernet manager,
   DHCP, DNS, firewall, remote access, and browser engine. The preview boots
   with no network configuration.

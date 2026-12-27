@@ -2396,11 +2396,14 @@ mod platform {
         loop {
             // Recompute every iteration so input cannot leave a stale timeout.
             // While a window, Dock, or popover is animating, wake on a short
-            // frame timer; an idle desktop still blocks until input or the
+            // frame timer; while the Clock stopwatch or timer is running, wake
+            // on its live tick; an idle desktop still blocks until input or the
             // next clock minute.
             let seconds_to_next = clock::now().seconds_to_next.max(1);
             let timeout = if desktop.is_animating() {
                 Duration::from_millis(16)
+            } else if let Some(live_ms) = desktop.next_tick_ms() {
+                Duration::from_millis(live_ms)
             } else {
                 Duration::from_secs(seconds_to_next)
             };
@@ -2421,6 +2424,7 @@ mod platform {
                         let dt = last_frame.elapsed().as_secs_f32() * 1000.0;
                         desktop.tick_animations(dt);
                     }
+                    desktop.tick_live();
                     last_frame = Instant::now();
                     if desktop.is_dirty() {
                         if let Err(error) = present(&mut desktop, display, &mut frames) {
@@ -2432,6 +2436,7 @@ mod platform {
                 Err(RecvTimeoutError::Timeout) => {
                     let info = clock::now();
                     desktop.set_clock_time(info.unix_secs);
+                    desktop.tick_live();
                     if desktop.is_animating() {
                         let dt = last_frame.elapsed().as_secs_f32() * 1000.0;
                         desktop.tick_animations(dt);

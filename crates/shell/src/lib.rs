@@ -36,9 +36,9 @@ use crate::animation::{
     OVERLAY_MS, WINDOW_MOTION_MS, WINDOW_OPEN_MS,
 };
 use crate::apps::{
-    filter_apps, AppKind, AppState, CalculatorState, CalendarState, FilesPromptAction, FilesState,
-    InstallerState, InstallerTab, MonitorState, NotesState, RemindersState, SettingsState,
-    TerminalState,
+    filter_apps, AppKind, AppState, CalculatorState, CalendarState, ClockState, FilesPromptAction,
+    FilesState, InstallerState, InstallerTab, MonitorState, NotesState, PreviewState,
+    RemindersState, SettingsState, TerminalState,
 };
 use crate::keys::{DesktopInput, Key, Modifiers, MouseButton};
 use crate::layout::*;
@@ -75,6 +75,7 @@ enum SettingsChange {
 
 enum FollowUp {
     OpenNotes(PathBuf, String),
+    OpenPreview(PreviewState),
     NoteSaved,
     Settings(SettingsChange),
     ResetAppearance,
@@ -172,6 +173,8 @@ pub struct Desktop {
     theme: Theme,
     clock: String,
     clock_unix: Option<u64>,
+    /// Origin for the monotonic millisecond clock used by live apps.
+    mono_origin: std::time::Instant,
 
     windows: Vec<Window>,
     next_window_id: u64,
@@ -247,6 +250,7 @@ impl Desktop {
             theme,
             clock,
             clock_unix: None,
+            mono_origin: std::time::Instant::now(),
             windows: Vec::new(),
             next_window_id: 1,
             focused: None,
@@ -329,6 +333,13 @@ impl Desktop {
 
     fn current_unix(&self) -> u64 {
         self.clock_unix.unwrap_or_else(clock::current_unix)
+    }
+
+    fn mono_ms(&self) -> u64 {
+        self.mono_origin
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
     }
 
     pub fn window_count(&self) -> usize {
@@ -434,6 +445,12 @@ impl Desktop {
                         monitor.refresh();
                         window.layer_dirty = true;
                         changed = true;
+                    }
+                    AppState::Clock(clock_state) => {
+                        if clock_state.set_unix(unix_secs) {
+                            window.layer_dirty = true;
+                            changed = true;
+                        }
                     }
                     _ => {}
                 }
@@ -589,7 +606,7 @@ impl Desktop {
     }
 
     /// True while any animation still needs frames. When false the session
-    /// loop can block on input or the next clock minute again.
+    /// loop can wake for a live app tick or block on input or the next minute.
     pub fn is_animating(&self) -> bool {
         if !self.motion_enabled() {
             return false;
@@ -606,6 +623,41 @@ impl Desktop {
         self.windows
             .iter()
             .any(|window| window.open_t < 1.0 || window.motion_t < 1.0)
+    }
+
+    /// Wake interval in milliseconds for live apps (the Clock stopwatch or
+    /// timer while running), or `None` when nothing needs a periodic redraw.
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        self.windows
+            .iter()
+            .any(|window| matches!(&window.state, AppState::Clock(clock_state) if clock_state.needs_tick()))
+            .then_some(250)
+    }
+
+    /// Advance live apps to the current monotonic time and redraw a window
+    /// only when its displayed second or finished state changed.
+    pub fn tick_live(&mut self) {
+        let now = self.mono_ms();
+        let mut markers = Vec::new();
+        let mut changed = false;
+        for window in &mut self.windows {
+            if let AppState::Clock(clock_state) = &mut window.state {
+                let (marker, redraw) = clock_state.tick(now);
+                if redraw {
+                    window.layer_dirty = true;
+                    changed = true;
+                }
+                if let Some(marker) = marker {
+                    markers.push(marker);
+                }
+            }
+        }
+        for marker in &markers {
+            self.log(marker);
+        }
+        if changed {
+            self.mark_dirty();
+        }
     }
 
     /// Snap every active animation to its settled state. Used when Reduce
@@ -711,13 +763,15 @@ impl Desktop {
             AppKind::Files => (720.0, 480.0, 420.0, 300.0),
             AppKind::Terminal => (640.0, 420.0, 380.0, 260.0),
             AppKind::Notes => (600.0, 460.0, 380.0, 300.0),
-            AppKind::Calculator => (340.0, 500.0, 300.0, 430.0),
             AppKind::Settings => (760.0, 620.0, 600.0, 500.0),
             AppKind::Gallery => (760.0, 580.0, 560.0, 440.0),
             AppKind::Calendar => (760.0, 600.0, 560.0, 460.0),
             AppKind::Activity => (760.0, 560.0, 560.0, 420.0),
             AppKind::Installer => (860.0, 600.0, 680.0, 440.0),
             AppKind::Reminders => (620.0, 560.0, 400.0, 340.0),
+            AppKind::Clock => (620.0, 560.0, 440.0, 440.0),
+            AppKind::Preview => (760.0, 600.0, 520.0, 420.0),
+            AppKind::Calculator => (600.0, 500.0, 460.0, 430.0),
         }
     }
 
@@ -743,6 +797,12 @@ impl Desktop {
             AppKind::Notes => match &state {
                 AppState::Notes(notes) => format!("Notes - {}", notes.file_label()),
                 _ => "Notes".to_string(),
+            },
+            AppKind::Preview => match &state {
+                AppState::Preview(preview) if !preview.file_name.is_empty() => {
+                    format!("Preview - {}", preview.file_name)
+                }
+                _ => "Preview".to_string(),
             },
             _ => kind.name().to_string(),
         };
@@ -1039,11 +1099,82 @@ impl Desktop {
         self.open_files_at(trash);
     }
 
+    /// Switch focus to the next (or previous) non-minimized window in z-order.
+    fn switch_window(&mut self, reverse: bool) {
+        let candidates: Vec<usize> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| !window.minimized)
+            .map(|(index, _)| index)
+            .collect();
+        if candidates.len() < 2 {
+            return;
+        }
+        let position = self
+            .focused_index()
+            .and_then(|index| candidates.iter().position(|&candidate| candidate == index));
+        // Windows are stored back-to-front, so the focused window is last and
+        // the one below it is the previously focused window. Alt+Tab moves
+        // down (toward the previously focused window); Shift+Alt+Tab moves up
+        // and wraps around.
+        let next = match (position, reverse) {
+            (Some(index), false) => (index + candidates.len() - 1) % candidates.len(),
+            (Some(index), true) => (index + 1) % candidates.len(),
+            (None, false) => candidates.len() - 1,
+            (None, true) => 0,
+        };
+        let id = self.windows[candidates[next]].id;
+        self.focus_window(id);
+        if let Some(index) = self.window_index(id) {
+            self.log(&format!(
+                "RUSTYOS_WINDOW_SWITCH app={}",
+                self.windows[index].kind.id()
+            ));
+        }
+    }
+
+    /// Show a decoded image in Preview, reusing its window when one exists.
+    fn open_preview_window(&mut self, preview: PreviewState) {
+        let title = if preview.file_name.is_empty() {
+            "Preview".to_string()
+        } else {
+            format!("Preview - {}", preview.file_name)
+        };
+        let marker = match preview.dimensions() {
+            Some((width, height)) => format!(
+                "RUSTYOS_PREVIEW_OPEN path={} width={width} height={height} zoom={}",
+                preview
+                    .path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+                preview.zoom.id()
+            ),
+            None => "RUSTYOS_PREVIEW_OPEN path=none".to_string(),
+        };
+        if let Some(index) = self.window_index_by_kind(AppKind::Preview) {
+            let window = &mut self.windows[index];
+            window.title = title;
+            window.state = AppState::Preview(preview);
+            window.layer_dirty = true;
+            window.chrome_dirty = true;
+            let id = window.id;
+            self.focus_window(id);
+            self.mark_dirty();
+            self.log(&marker);
+            return;
+        }
+        self.push_window(AppKind::Preview, AppState::Preview(preview));
+        self.log(&marker);
+    }
+
     /// Open a built-in app, or focus its existing window.
     pub fn open_app(&mut self, kind: AppKind) {
         if let Some(index) = self.window_index_by_kind(kind) {
             let id = self.windows[index].id;
             let unix_secs = self.current_unix();
+            let now_ms = self.mono_ms();
             let mut refreshed = false;
             match &mut self.windows[index].state {
                 AppState::Files(files) => {
@@ -1058,6 +1189,11 @@ impl Desktop {
                 }
                 AppState::Calendar(calendar) => {
                     calendar.set_today_unix(unix_secs, false);
+                    refreshed = true;
+                }
+                AppState::Clock(clock_state) => {
+                    clock_state.set_unix(unix_secs);
+                    clock_state.now_ms = clock_state.now_ms.max(now_ms);
                     refreshed = true;
                 }
                 _ => {}
@@ -1085,6 +1221,8 @@ impl Desktop {
             AppKind::Activity => AppState::Activity(MonitorState::new()),
             AppKind::Installer => AppState::Installer(InstallerState::new(&self.home)),
             AppKind::Reminders => AppState::Reminders(RemindersState::load(&self.home)),
+            AppKind::Clock => AppState::Clock(ClockState::new(self.mono_ms(), self.current_unix())),
+            AppKind::Preview => AppState::Preview(PreviewState::empty()),
         };
         self.push_window(kind, state);
     }
@@ -1345,6 +1483,7 @@ impl Desktop {
         };
         let content = window_content_rect(self.windows[index].rect);
         let home = self.home.clone();
+        let now_ms = self.mono_ms();
         let current_settings = self.settings;
         let mut follow: Option<FollowUp> = None;
         let mut layer_dirty = false;
@@ -1397,6 +1536,25 @@ impl Desktop {
                             if entry.is_dir {
                                 files.open_path(path);
                                 layer_dirty = true;
+                            } else if path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                            {
+                                match crate::app_sandbox::read_bytes("files", &path) {
+                                    Ok(bytes) => match PreviewState::open(path, &bytes) {
+                                        Ok(preview) => {
+                                            follow = Some(FollowUp::OpenPreview(preview))
+                                        }
+                                        Err(error) => {
+                                            files.status = format!("Cannot preview: {error}");
+                                            layer_dirty = true;
+                                        }
+                                    },
+                                    Err(error) => {
+                                        files.status = format!("Cannot read image: {error}");
+                                        layer_dirty = true;
+                                    }
+                                }
                             } else {
                                 match crate::app_sandbox::read_text("files", &path) {
                                     Ok(text) => follow = Some(FollowUp::OpenNotes(path, text)),
@@ -1430,6 +1588,28 @@ impl Desktop {
                                     layer_dirty = true;
                                 }
                                 break 'buttons;
+                            }
+                        }
+                    }
+                    if let Some(marker) = calc.take_event() {
+                        file_marker = Some(marker);
+                    }
+                    if cl.history.contains(x, y) {
+                        if cl.clear_history.contains(x, y) {
+                            if let Some(marker) = calc.clear_history() {
+                                file_marker = Some(marker);
+                                layer_dirty = true;
+                            }
+                        } else {
+                            for (history_index, row) in cl.history_rows.iter().enumerate() {
+                                if row.contains(x, y) {
+                                    let entry_index = calc.history_scroll + history_index;
+                                    if let Some(marker) = calc.recall_history(entry_index) {
+                                        file_marker = Some(marker);
+                                        layer_dirty = true;
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1684,6 +1864,44 @@ impl Desktop {
                         }
                     }
                 }
+                AppState::Clock(clock_state) => {
+                    let layout = clock_layout(content);
+                    let marker = if layout.stopwatch_toggle.contains(x, y) {
+                        Some(clock_state.toggle_stopwatch(now_ms))
+                    } else if layout.stopwatch_reset.contains(x, y) {
+                        Some(clock_state.reset_stopwatch(now_ms))
+                    } else if layout.timer_toggle.contains(x, y) {
+                        Some(clock_state.toggle_timer(now_ms))
+                    } else if layout.timer_reset.contains(x, y) {
+                        Some(clock_state.reset_timer(now_ms))
+                    } else if layout.timer_minus.contains(x, y) {
+                        clock_state.adjust_timer(-1, now_ms)
+                    } else if layout.timer_plus.contains(x, y) {
+                        clock_state.adjust_timer(1, now_ms)
+                    } else {
+                        None
+                    };
+                    if let Some(marker) = marker {
+                        file_marker = Some(marker);
+                        layer_dirty = true;
+                    }
+                }
+                AppState::Preview(preview) => {
+                    let layout = preview_layout(content);
+                    let marker = if layout.zoom_out.contains(x, y) {
+                        preview.zoom_out()
+                    } else if layout.zoom_in.contains(x, y) {
+                        preview.zoom_in()
+                    } else if layout.fit.contains(x, y) {
+                        preview.reset_zoom()
+                    } else {
+                        None
+                    };
+                    if let Some(marker) = marker {
+                        file_marker = Some(marker);
+                        layer_dirty = true;
+                    }
+                }
                 AppState::Terminal(_) => {}
             }
         }
@@ -1698,6 +1916,7 @@ impl Desktop {
         }
         match follow {
             Some(FollowUp::OpenNotes(path, text)) => self.open_file_notes_window(path, text),
+            Some(FollowUp::OpenPreview(preview)) => self.open_preview_window(preview),
             Some(FollowUp::NoteSaved) => {
                 let mut saved_path: Option<PathBuf> = None;
                 if let Some(window) = self.windows.get_mut(index) {
@@ -2157,6 +2376,12 @@ impl Desktop {
             return None;
         }
 
+        // Alt+Tab (and Shift+Alt+Tab) cycles through open windows.
+        if key == Key::Tab && mods.alt && !mods.ctrl {
+            self.switch_window(mods.shift);
+            return None;
+        }
+
         let index = self.focused_index()?;
         if self.windows[index].minimized {
             return None;
@@ -2308,6 +2533,9 @@ impl Desktop {
                     if changed {
                         layer_dirty = true;
                     }
+                    if let Some(marker) = calc.take_event() {
+                        file_marker = Some(marker);
+                    }
                 }
                 AppState::Files(files) => {
                     if let Some(prompt) = &files.prompt {
@@ -2371,7 +2599,9 @@ impl Desktop {
                 | AppState::Gallery
                 | AppState::Calendar(_)
                 | AppState::Activity(_)
-                | AppState::Installer(_) => {}
+                | AppState::Installer(_)
+                | AppState::Clock(_)
+                | AppState::Preview(_) => {}
             }
         }
         if let Some(text) = next_clipboard {
@@ -2517,6 +2747,12 @@ impl Desktop {
                         window.layer_dirty = true;
                         self.mark_dirty();
                     }
+                }
+            } else if let AppState::Calculator(calc) = &mut window.state {
+                let cl = calc_layout(content);
+                if cl.history.contains(x, y) && calc.scroll_history(delta, CALC_HISTORY_VISIBLE) {
+                    window.layer_dirty = true;
+                    self.mark_dirty();
                 }
             } else if let AppState::Reminders(reminders) = &mut window.state {
                 let rl = reminders_layout(content);
@@ -3031,15 +3267,22 @@ impl Desktop {
             passed += 1;
         }
 
-        // 3. Calculator: open from Dock, type 6*7 and Enter.
+        // 3. Calculator: open from Dock, type 6*7 and Enter, and check history.
         total += 1;
         let (cx, cy) = dock_icon_center(&dock, AppKind::Calculator.dock_index());
         self.synthetic_click(cx, cy);
         self.synthetic_type("6*7");
         let _ = self.synthetic_key(Key::Enter, Modifiers::default());
-        let calc_ok = self.windows.iter().any(
-            |window| matches!(&window.state, AppState::Calculator(calc) if calc.display() == "42"),
-        );
+        let calc_ok = self.windows.iter().any(|window| {
+            matches!(
+                &window.state,
+                AppState::Calculator(calc)
+                    if calc.display() == "42"
+                        && calc.history.first().is_some_and(|entry| {
+                            entry.expr == "6*7" && entry.result == "42"
+                        })
+            )
+        });
         self.log(&format!("RUSTYOS_SELFTEST_CALC ok={calc_ok}"));
         if calc_ok {
             passed += 1;
@@ -3228,7 +3471,78 @@ impl Desktop {
             passed += 1;
         }
 
-        // 13. Compose a frame to prove layers render.
+        // 13. Clock: start and pause the stopwatch, then adjust and start the timer.
+        total += 1;
+        let (clock_x, clock_y) = dock_icon_center(&dock, AppKind::Clock.dock_index());
+        self.synthetic_click(clock_x, clock_y);
+        let mut clock_ok = false;
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Clock) {
+            let cl = clock_layout(window_content_rect(rect));
+            self.synthetic_click(
+                cl.stopwatch_toggle.center_x(),
+                cl.stopwatch_toggle.center_y(),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            self.tick_live();
+            self.synthetic_click(
+                cl.stopwatch_toggle.center_x(),
+                cl.stopwatch_toggle.center_y(),
+            );
+            self.synthetic_click(cl.timer_plus.center_x(), cl.timer_plus.center_y());
+            self.synthetic_click(cl.timer_toggle.center_x(), cl.timer_toggle.center_y());
+            clock_ok = self.windows.iter().any(|window| match &window.state {
+                AppState::Clock(clock_state) => {
+                    !clock_state.stopwatch.running
+                        && clock_state.stopwatch_elapsed_ms() > 0
+                        && clock_state.timer.duration_secs() == 360
+                        && clock_state.timer.running
+                }
+                _ => false,
+            });
+        }
+        self.log(&format!("RUSTYOS_SELFTEST_CLOCK ok={clock_ok}"));
+        if clock_ok {
+            passed += 1;
+        }
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Clock) {
+            let cl = clock_layout(window_content_rect(rect));
+            self.synthetic_click(cl.timer_reset.center_x(), cl.timer_reset.center_y());
+            self.synthetic_click(cl.stopwatch_reset.center_x(), cl.stopwatch_reset.center_y());
+        }
+
+        // 14. Preview: write a PNG, open it in Preview, and step the zoom.
+        total += 1;
+        let preview_path = self.home.join("Pictures/SelfTest.png");
+        let png_bytes = Canvas::new(64, 40, design_tokens::Color::hex(0x3B8CFF))
+            .encode_png()
+            .unwrap_or_default();
+        let wrote_png = crate::app_sandbox::write_bytes("files", &preview_path, &png_bytes).is_ok();
+        let preview_ok = match PreviewState::open(preview_path, &png_bytes) {
+            Ok(preview) if preview.dimensions() == Some((64, 40)) => {
+                self.open_preview_window(preview);
+                let zoomed = if let Some(rect) = self.window_rect_by_kind(AppKind::Preview) {
+                    let pl = preview_layout(window_content_rect(rect));
+                    self.synthetic_click(pl.zoom_in.center_x(), pl.zoom_in.center_y());
+                    self.windows.iter().any(|window| {
+                        matches!(&window.state, AppState::Preview(preview) if preview.zoom_label() == "100%")
+                    })
+                } else {
+                    false
+                };
+                wrote_png && zoomed
+            }
+            Ok(_) => false,
+            Err(error) => {
+                self.log(&format!("RUSTYOS_PREVIEW_FAILED error=\"{error}\""));
+                false
+            }
+        };
+        self.log(&format!("RUSTYOS_SELFTEST_PREVIEW ok={preview_ok}"));
+        if preview_ok {
+            passed += 1;
+        }
+
+        // 15. Compose a frame to prove layers render.
         total += 1;
         let width = self.width;
         let height = self.height;
@@ -4309,6 +4623,348 @@ mod tests {
         assert_eq!(desktop.clock(), "13:05");
         assert!(desktop.settings().clock_24h);
         assert!(!desktop.settings().clock_show_date);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clock_ui_controls_stopwatch_and_timer() {
+        let (mut desktop, dir) = test_desktop("clock-ui");
+        desktop.open_app(AppKind::Clock);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Clock).unwrap());
+        let cl = clock_layout(content);
+        assert_eq!(desktop.next_tick_ms(), None);
+        click(
+            &mut desktop,
+            cl.stopwatch_toggle.center_x(),
+            cl.stopwatch_toggle.center_y(),
+        );
+        assert_eq!(desktop.next_tick_ms(), Some(250));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        desktop.tick_live();
+        click(
+            &mut desktop,
+            cl.stopwatch_toggle.center_x(),
+            cl.stopwatch_toggle.center_y(),
+        );
+        let (paused, elapsed) = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Clock(clock_state) => Some((
+                    !clock_state.stopwatch.running,
+                    clock_state.stopwatch_elapsed_ms(),
+                )),
+                _ => None,
+            })
+            .expect("Clock window");
+        assert!(paused, "second click pauses the stopwatch");
+        assert!(elapsed > 0, "stopwatch measured elapsed time");
+        assert_eq!(desktop.next_tick_ms(), None);
+
+        click(
+            &mut desktop,
+            cl.timer_plus.center_x(),
+            cl.timer_plus.center_y(),
+        );
+        click(
+            &mut desktop,
+            cl.timer_toggle.center_x(),
+            cl.timer_toggle.center_y(),
+        );
+        let (duration, running) = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Clock(clock_state) => {
+                    Some((clock_state.timer.duration_secs(), clock_state.timer.running))
+                }
+                _ => None,
+            })
+            .expect("Clock window");
+        assert_eq!(duration, 360);
+        assert!(running);
+        assert_eq!(desktop.next_tick_ms(), Some(250));
+        let _ = desktop.frame();
+        click(
+            &mut desktop,
+            cl.timer_reset.center_x(),
+            cl.timer_reset.center_y(),
+        );
+        click(
+            &mut desktop,
+            cl.stopwatch_reset.center_x(),
+            cl.stopwatch_reset.center_y(),
+        );
+        assert_eq!(desktop.next_tick_ms(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calculator_ui_records_history_and_recalls_results() {
+        let (mut desktop, dir) = test_desktop("calc-history-ui");
+        desktop.open_app(AppKind::Calculator);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Calculator).unwrap());
+        for ch in "6*7".chars() {
+            desktop.type_text(&ch.to_string());
+        }
+        desktop.press_key(Key::Enter);
+        for ch in "9+3".chars() {
+            desktop.type_text(&ch.to_string());
+        }
+        desktop.press_key(Key::Enter);
+        let (display, history) = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calculator(calc) => Some((calc.display(), calc.history.clone())),
+                _ => None,
+            })
+            .expect("Calculator window");
+        assert_eq!(display, "12");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].expr, "9+3");
+        assert_eq!(history[1].expr, "6*7");
+
+        let cl = calc_layout(content);
+        let row = cl.history_rows[1];
+        click(&mut desktop, row.center_x(), row.center_y());
+        let (display, history_len) = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calculator(calc) => Some((calc.display(), calc.history.len())),
+                _ => None,
+            })
+            .expect("Calculator window");
+        assert_eq!(display, "42", "clicking a history row recalls its result");
+        assert_eq!(history_len, 2);
+
+        let clear = cl.clear_history;
+        click(&mut desktop, clear.center_x(), clear.center_y());
+        let history_len = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calculator(calc) => Some(calc.history.len()),
+                _ => None,
+            })
+            .expect("Calculator window");
+        assert_eq!(history_len, 0);
+        let _ = desktop.frame();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calculator_history_scrolls_and_recalls_visible_rows() {
+        let (mut desktop, dir) = test_desktop("calc-history-scroll-ui");
+        desktop.open_app(AppKind::Calculator);
+        for value in 1..=8 {
+            for ch in format!("{value}+1").chars() {
+                desktop.type_text(&ch.to_string());
+            }
+            desktop.press_key(Key::Enter);
+        }
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Calculator).unwrap());
+        let cl = calc_layout(content);
+        let _ = desktop.handle_input(DesktopInput::PointerAbs {
+            x: cl.history.center_x() / desktop.width() as f32,
+            y: cl.history.center_y() / desktop.height() as f32,
+        });
+        let _ = desktop.handle_input(DesktopInput::Wheel { delta: -2 });
+        let scroll = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calculator(calc) => Some(calc.history_scroll),
+                _ => None,
+            })
+            .expect("Calculator window");
+        assert_eq!(scroll, 2, "8 entries with 6 visible scroll to entry 2");
+        // Newest first: 8+1=9, 7+1=8, 6+1=7, 5+1=6, ...; row 0 now shows index 2.
+        let row = cl.history_rows[0];
+        click(&mut desktop, row.center_x(), row.center_y());
+        let display = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calculator(calc) => Some(calc.display()),
+                _ => None,
+            })
+            .expect("Calculator window");
+        assert_eq!(display, "7");
+
+        // Wheel up by one returns to index 1; row 0 then recalls 8.
+        let _ = desktop.handle_input(DesktopInput::Wheel { delta: 1 });
+        let row = cl.history_rows[0];
+        click(&mut desktop, row.center_x(), row.center_y());
+        let display = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Calculator(calc) => Some(calc.display()),
+                _ => None,
+            })
+            .expect("Calculator window");
+        assert_eq!(display, "8");
+        let _ = desktop.frame();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_opens_png_in_preview_and_reports_broken_images() {
+        let (mut desktop, dir) = test_desktop("preview-files");
+        let png = Canvas::new(64, 40, design_tokens::Color::hex(0x3366CC))
+            .encode_png()
+            .unwrap();
+        fs::write(dir.join("Documents/Picture.png"), &png).unwrap();
+        fs::write(dir.join("Documents/broken.png"), b"not a png").unwrap();
+        desktop.open_app(AppKind::Files);
+        let content = window_content_rect(desktop.window_rect_of(AppKind::Files).unwrap());
+        let fl = files_layout(content);
+        click(
+            &mut desktop,
+            fl.documents.center_x(),
+            fl.documents.center_y(),
+        );
+        let row_y = |desktop: &Desktop, name: &str| -> f32 {
+            let files = desktop
+                .windows
+                .iter()
+                .find_map(|window| match &window.state {
+                    AppState::Files(files) => Some(files),
+                    _ => None,
+                })
+                .expect("Files window");
+            let visible = files.visible_entry_indices(false);
+            let row = visible
+                .iter()
+                .position(|index| files.entries[*index].name == name)
+                .unwrap_or_else(|| panic!("missing row {name}"));
+            let list = files_layout(content).list;
+            list.y + row as f32 * fl.row_height + fl.row_height * 0.5
+        };
+        let list_x = fl.list.x + 60.0;
+        let picture_y = row_y(&desktop, "Picture.png");
+        click(&mut desktop, list_x, picture_y);
+        let (dimensions, file_name, title) = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Preview(preview) => Some((
+                    preview.dimensions(),
+                    preview.file_name.clone(),
+                    window.title.clone(),
+                )),
+                _ => None,
+            })
+            .expect("Preview window");
+        assert_eq!(dimensions, Some((64, 40)));
+        assert_eq!(file_name, "Picture.png");
+        assert_eq!(title, "Preview - Picture.png");
+
+        let preview_content =
+            window_content_rect(desktop.window_rect_of(AppKind::Preview).unwrap());
+        let pl = preview_layout(preview_content);
+        click(&mut desktop, pl.zoom_in.center_x(), pl.zoom_in.center_y());
+        let zoom = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Preview(preview) => Some(preview.zoom_label()),
+                _ => None,
+            });
+        assert_eq!(zoom.as_deref(), Some("100%"));
+        click(&mut desktop, pl.fit.center_x(), pl.fit.center_y());
+        let zoom = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Preview(preview) => Some(preview.zoom_label()),
+                _ => None,
+            });
+        assert_eq!(zoom.as_deref(), Some("Fit"));
+        click(&mut desktop, pl.zoom_out.center_x(), pl.zoom_out.center_y());
+        let zoom = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Preview(preview) => Some(preview.zoom_label()),
+                _ => None,
+            });
+        assert_eq!(zoom.as_deref(), Some("Fit"), "zoom-out stops at Fit");
+        let _ = desktop.frame();
+
+        // A broken PNG reports an error in Files and keeps the open image.
+        desktop.open_app(AppKind::Files);
+        let broken_y = row_y(&desktop, "broken.png");
+        click(&mut desktop, list_x, broken_y);
+        let (status, preview_dims) = desktop
+            .windows
+            .iter()
+            .find_map(|window| match &window.state {
+                AppState::Files(files) => Some(files.status.clone()),
+                _ => None,
+            })
+            .map(|status| {
+                let dims = desktop
+                    .windows
+                    .iter()
+                    .find_map(|window| match &window.state {
+                        AppState::Preview(preview) => preview.dimensions(),
+                        _ => None,
+                    });
+                (status, dims)
+            })
+            .expect("Files window");
+        assert!(status.starts_with("Cannot preview:"), "{status}");
+        assert_eq!(preview_dims, Some((64, 40)));
+        assert_eq!(desktop.window_count(), 2, "Files and one Preview window");
+        let _ = desktop.frame();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alt_tab_cycles_focus_between_open_windows() {
+        let (mut desktop, dir) = test_desktop("alt-tab");
+        desktop.open_app(AppKind::Calculator);
+        desktop.open_app(AppKind::Notes);
+        desktop.open_app(AppKind::Calendar);
+        let focused_kind = |desktop: &Desktop| {
+            desktop
+                .focused_index()
+                .map(|index| desktop.windows[index].kind)
+        };
+        assert_eq!(focused_kind(&desktop), Some(AppKind::Calendar));
+        let alt = Modifiers {
+            shift: false,
+            ctrl: false,
+            alt: true,
+        };
+        // Alt+Tab goes to the previously focused window (Notes), then toggles
+        // back to Calendar; Shift+Alt+Tab moves the other way to Calculator.
+        let _ = desktop.handle_input(DesktopInput::Key {
+            key: Key::Tab,
+            mods: alt,
+        });
+        assert_eq!(focused_kind(&desktop), Some(AppKind::Notes));
+        let _ = desktop.handle_input(DesktopInput::Key {
+            key: Key::Tab,
+            mods: alt,
+        });
+        assert_eq!(focused_kind(&desktop), Some(AppKind::Calendar));
+        let alt_shift = Modifiers { shift: true, ..alt };
+        let _ = desktop.handle_input(DesktopInput::Key {
+            key: Key::Tab,
+            mods: alt_shift,
+        });
+        assert_eq!(focused_kind(&desktop), Some(AppKind::Calculator));
+        // Without Alt, Tab does not switch windows.
+        let _ = desktop.handle_input(DesktopInput::Key {
+            key: Key::Tab,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(focused_kind(&desktop), Some(AppKind::Calculator));
+        let _ = desktop.frame();
         let _ = fs::remove_dir_all(&dir);
     }
 }

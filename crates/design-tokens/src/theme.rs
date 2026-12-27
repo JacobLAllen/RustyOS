@@ -125,6 +125,8 @@ pub struct IconPalette {
     pub calendar: Color,
     pub installer: Color,
     pub reminders: Color,
+    pub clock: Color,
+    pub preview: Color,
     pub trash: Color,
     pub folder: Color,
 }
@@ -542,6 +544,8 @@ fn dark_icons() -> IconPalette {
         calendar: Color::hex(0xD9534F),
         installer: Color::hex(0x1394A6),
         reminders: Color::hex(0xE87832),
+        clock: Color::hex(0x3F6FD8),
+        preview: Color::hex(0x8E5BD9),
         trash: Color::hex(0x66758C),
         folder: Color::hex(0xF2B84B),
     }
@@ -560,6 +564,8 @@ fn light_icons() -> IconPalette {
         calendar: Color::hex(0xC94641),
         installer: Color::hex(0x0F8596),
         reminders: Color::hex(0xD96A22),
+        clock: Color::hex(0x3562C4),
+        preview: Color::hex(0x7E4DC8),
         trash: Color::hex(0x6B7A90),
         folder: Color::hex(0xE8A92C),
     }

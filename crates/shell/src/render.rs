@@ -744,8 +744,8 @@ pub fn draw_about_dialog(
     let lines = [
         "Linux 7.3.9-0-virt kernel - Rust PID 1 - static musl".to_string(),
         "CPU renderer via DRM/KMS dumb buffer (not Wayland)".to_string(),
-        "Apps: Files, Terminal, Notes, Calculator, Calendar, Activity, Settings, Gallery"
-            .to_string(),
+        "Apps: Files, Terminal, Notes, Calculator, Clock, Preview,".to_string(),
+        "Settings, Gallery, Calendar, Activity, Installer, Reminders".to_string(),
         "Input: /dev/input evdev keyboard, tablet, and mouse".to_string(),
         "Theme, desktop, display, accessibility, and clock settings apply live.".to_string(),
         "Settings: /home/rusty/.config/rustyos/settings.toml".to_string(),
@@ -756,7 +756,7 @@ pub fn draw_about_dialog(
             FontWeight::Regular,
             line,
             panel.center_x(),
-            panel.y + 112.0 + index as f32 * 20.0,
+            panel.y + 112.0 + index as f32 * 18.0,
             12.0,
             p.text_secondary,
         );

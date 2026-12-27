@@ -113,9 +113,9 @@ rustyos-init --session (uid/gid 1000, separate process)
   │  write /tmp/rustyos-session.ready, wait for /tmp/rustyos-session.go
   │  DisplayClient/InputClient connect to broker; log RUSTYOS_DISPLAY_CLIENT ...
   │  log RUSTYOS_DESKTOP_READY
-  │  event loop: blocking recv_timeout(next minute)
-  │      broker input -> Desktop::handle_input -> if dirty, render + DisplayClient::present
-  │      timeout -> update clock -> if dirty, render + present
+  │  event loop: blocking recv_timeout(next minute, animation frame, or Clock tick)
+  │      broker input -> Desktop::handle_input -> tick_live -> if dirty, render + DisplayClient::present
+  │      timeout -> update clock -> tick_live -> if dirty, render + present
   │      DesktopAction::PowerOff / Reboot -> confirm already done ->
   │          exit code 10 / 11 (PID 1 syncs and powers off/reboots)
   ▼
@@ -132,7 +132,7 @@ Boot options:
   (Terminal). `rustyos.poweroff_on_shell_exit=1` powers off when that shell
   exits.
 - `rustyos.test=1` runs the app-sandbox self-test for all seven profiles plus
-  `Desktop::run_self_test()` (13 checks) inside the non-root session, prints
+  `Desktop::run_self_test()` (15 checks) inside the non-root session, prints
   `RUSTYOS_APP_SANDBOX_SELFTEST`, `RUSTYOS_SELFTEST_*`, and `RUSTYOS_TEST_DONE`,
   then exits for poweroff. On ext4 test sessions it also seeds the hidden 0600
   private restore fixture that a later reset boot backs up for the restore
@@ -265,8 +265,9 @@ operations:
   Terminal may write `/home/rusty` and `/tmp` and read both backup roots;
   Files only `/home/rusty`; Notes only `Documents`/`Projects`; Settings and
   Reminders only `.config/rustyos`; Calculator and Gallery are read-only.
-  `--write-bytes` accepts at most 16 MiB of binary data and is used for PNG
-  screenshots.
+  `--read` returns up to 4 MiB of raw bytes (Notes uses it for text and
+  Preview for PNG files); `--write-bytes` accepts at most 16 MiB of binary
+  data and is used for PNG screenshots.
 - `--app-sandbox installed <app-id> <program> ...` is the installed-app
   profile. It reads the manifest and approvals before restricting itself,
   creates `/tmp/rustyos-apps/<id>/{home,tmp}` (and, for Wine, the prefix and
@@ -373,8 +374,10 @@ UEFI framebuffer paths were not available on this host for testing.
   keycodes to characters/modifiers (Ctrl, Shift, Alt). Tablet absolute
   coordinates are normalized to `0..1`; relative mouse motion is accumulated
   and clamped. Wheel, left/right buttons, and key presses are sent as
-  `DesktopInput` values (key releases update modifier state only). When no
-  devices exist, boot logs extra diagnostics (`RUSTYOS_INPUT_DIAG*`).
+  `DesktopInput` values (key releases update modifier state only). Alt-held
+  keys are dropped except Backspace, Enter, and Tab; Tab with Alt is delivered
+  so the shell can switch windows. When no devices exist, boot logs extra
+  diagnostics (`RUSTYOS_INPUT_DIAG*`).
 - **`crates/shell`**: `Desktop::handle_input` updates overlays, windows, apps,
   and settings; returns `Option<DesktopAction>` only after the user confirms
   Restart or Shut Down in the dialog.
@@ -408,7 +411,7 @@ supervisor:
 - **RAM fallback** (no disk or `rustyos.persistence=off`): init mounts tmpfs
   on `/home` and logs   `RUSTYOS_HOME mode=ram`. The smoke and DRM self-test
   runs used the data disk; the automated fallback self-test mode verified
-  `RUSTYOS_HOME mode=ram device=tmpfs fs=tmpfs` and 13/13 checks.
+  `RUSTYOS_HOME mode=ram device=tmpfs fs=tmpfs` and 15/15 checks.
 - **Reset**: `rustyos.reset=1` first copies `/home/rusty` to
   `/home/.rustyos-backups/reset-<uptime_ms>`, syncs the filesystem, and logs
   `RUSTYOS_HOME_BACKUP path=... files=<n> bytes=<n>`. If the copy fails
@@ -490,22 +493,27 @@ the non-root session process:
 - **Window manager**: floating windows with 52 px toolbar, close/minimize/
   zoom controls, title-bar drag, bottom-right resize grip, app menu with
   Minimize, Zoom, Tile Left, Tile Right, Close Window. New windows cascade
-  inside the workspace above the Dock.
+  inside the workspace above the Dock. Windows are stored back-to-front, so
+  Alt+Tab focuses the previously focused non-minimized window below the
+  focused one and Shift+Alt+Tab moves the other way (wrapping), logging
+  `RUSTYOS_WINDOW_SWITCH app=<id>`; init delivers `Key::Tab` while Alt is held.
 - **Chrome**: menu bar (RustyOS system menu, focused app menu, Launcher search,
-  Control Center, clock), Dock (Files, Terminal, Notes, Calculator, Settings,
-  Gallery, Calendar, Activity Monitor, App Installer, Reminders, Trash; hover
-  labels, running indicators), desktop icons (Home, Documents, Trash).
+  Control Center, clock), Dock (Files, Terminal, Notes, Calculator, Clock,
+  Preview, Settings, Gallery, Calendar, Activity Monitor, App Installer,
+  Reminders, Trash; hover labels, running indicators), desktop icons (Home,
+  Documents, Trash).
 - **Overlays**: system menu (About, Settings, Gallery, Restart, Shut Down),
   app menu, Launcher with substring app filter and a 4-column tile grid (three
-  rows for ten apps), Control
+  rows for twelve apps), Control
   Center (theme, accent, Reduce Transparency, Gallery/Settings shortcuts,
   **Take Screenshot**), About dialog, and a confirmation dialog for
   Restart/Shut Down.
 - **Built-in apps**:
   - **Files**: home/Documents/root navigation, folder creation, row selection,
     **New File** and **Rename** with an inline name prompt, **Move to Trash**
-    (unique names under `/home/rusty/.local/share/Trash/files`), and text-file
-    opening into Notes.
+    (unique names under `/home/rusty/.local/share/Trash/files`), text-file
+    opening into Notes, and `.png` opening into Preview through
+    `app_sandbox::read_bytes("files", ..)` (4 MiB cap).
   - **Terminal**: checks its effective UID from `/proc/self/status`. In the
     default non-root session it runs commands through
     `/init --app-sandbox terminal /bin/busybox sh -c <cmd>` as `rusty` when
@@ -524,7 +532,30 @@ the non-root session process:
     clipboard. New notes save to `/home/rusty/Documents/Untitled.txt`; opened
     files save back to their path.
   - **Calculator**: keyboard and button input with a safe expression parser and
-    formatted results.
+    formatted results. A history side panel keeps up to 30 results newest
+    first and shows six rows at a time; the mouse wheel scrolls older and
+    newer entries (a footer shows the visible range), clicking a row recalls
+    that result, **Clear** empties the list, and AC keeps it. Recall and
+    clear markers are logged once per action; = on a fresh result is a no-op.
+    It logs `RUSTYOS_CALC_EVAL expr=... result=...`,
+    `RUSTYOS_CALC_HISTORY_RECALL index=... value=... count=...`, and
+    `RUSTYOS_CALC_HISTORY_CLEARED`.
+  - **Clock**: UTC session time and date, a stopwatch (Start/Pause, Reset,
+    shows MM:SS or H:MM:SS), and a 1–60 minute timer (default 5, −1/+1 minute,
+    Start/Pause, Reset, `Time's up!` at zero). While a stopwatch or timer
+    runs, `Desktop::next_tick_ms()` returns 250 ms and the session calls
+    `Desktop::tick_live()`; the window layer is redrawn only when the
+    displayed second or finished state changes. Markers:
+    `RUSTYOS_CLOCK_STOPWATCH state=...`, `RUSTYOS_CLOCK_TIMER ...`, and
+    `RUSTYOS_CLOCK_TIMER_DONE` at zero.
+  - **Preview**: dark PNG viewer showing the file name, image size, and zoom
+    controls (**−**, **Fit**, **+**; steps Fit, 50%, 100%, 200%; + from Fit
+    goes to 100%, − stops at Fit). Files opens `.png` entries in Preview and
+    reuses the single Preview window; broken or oversized PNGs leave the Files
+    status line with an error. It logs `RUSTYOS_PREVIEW_OPEN path=... width=...
+    height=... zoom=fit` and `RUSTYOS_PREVIEW_ZOOM zoom=fit|50|100|200`. The
+    decoder rejects PNGs over 4096 px per side, over 8,000,000 pixels, or over
+    4 MiB, and accepts 8-bit RGBA, RGB, grayscale, and grayscale-alpha PNGs.
   - **System Settings**: six tabbed pages: **Appearance** (Dark Glass, Light
     Glass, Classic; eight accents; four wallpapers; Reduce Transparency),
     **Desktop** (show desktop icons, show Dock, show hidden files in Files),
@@ -580,8 +611,9 @@ the non-root session process:
   when an app opens. Menus, Control Center, the Launcher, About, and confirm
   dialogs scale and fade in from their anchor. The init loop wakes on a 16 ms
   timer only while `Desktop::is_animating()` is true and passes elapsed wall
-  time to `Desktop::tick_animations()`; Reduce Motion, the lock screen, and
-  settings reloads settle active motion.
+  time to `Desktop::tick_animations()`; while the Clock stopwatch or timer
+  runs it wakes every 250 ms and calls `Desktop::tick_live()`. Reduce Motion,
+  the lock screen, and settings reloads settle active motion.
 - **App styling**: Calculator uses a dark body, right-aligned display, and
   circular keys with orange operators; Files uses a segmented location group,
   a rounded path field, and full-accent selected rows; Notes shows a yellow
@@ -694,12 +726,13 @@ the non-root session process:
     `RUSTYOS_INSTALLER_RUN ... exit=... ok=... output=...`, and
     `RUSTYOS_INSTALLER_REMOVE id=... ok=...`; after a UI run it logs the
     helper status as `RUSTYOS_APP_SANDBOX app=<id> profile=installed ...`.
-- **Self-test**: `Desktop::run_self_test()` runs 13 checks inside the session:
-  Terminal command, Notes save, Calculator `6*7`, Settings light theme,
-  Reset Appearance defaults, Gallery wallpaper, Files listing, Files
+- **Self-test**: `Desktop::run_self_test()` runs 15 checks inside the session:
+  Terminal command, Notes save, Calculator `6*7` with history, Settings light
+  theme, Reset Appearance defaults, Gallery wallpaper, Files listing, Files
   create/rename/Trash flow, Calendar month navigation, Activity Monitor
   refresh (live `/proc` sample on Linux), Reminders add/complete save,
-  screenshot PNG save, and non-empty frame composition.
+  screenshot PNG save, Clock stopwatch/timer, Preview open/zoom, and
+  non-empty frame composition.
 
 ### Rendering and caching
 
@@ -736,16 +769,18 @@ typing render + checksum fell from 53.6 ms to about 10 ms.
 ### Idle behaviour and shutdown
 
 There is no continuous polling loop. On every loop iteration the session
-recomputes the duration until the next minute boundary; when no animation is
-active it blocks in `recv_timeout` for that duration, input wakes it
-immediately, and a timeout only updates the clock text (rendering only if the
-visible clock changed). While `Desktop::is_animating()` is true (window
+recomputes the timeout: 16 ms while `Desktop::is_animating()` is true (window
 open/restore, zoom/tile, close/minimize ghost, Dock hover or launch bounce, or
-an overlay appear), the loop uses a 16 ms frame timeout and advances animation
-by the elapsed wall time, clamped so emulated frames still show intermediate
-motion. Once motion settles, the loop returns to the minute timeout. In the
-final VM smoke run, QEMU CPU time increased by 141 ms over a 4 s idle sample on
-the lock screen.
+an overlay appear), 250 ms while `Desktop::next_tick_ms()` reports a running
+Clock stopwatch or timer, and otherwise the duration until the next minute
+boundary. Input wakes it immediately. Each iteration calls
+`Desktop::tick_live()`, which advances the Clock and marks the window dirty
+only when the displayed second or finished state changes; a timeout also
+updates the clock text. Animation advances by the elapsed wall time, clamped
+so emulated frames still show intermediate motion. Once motion settles and no
+Clock is running, the loop returns to the minute timeout. In the
+2026-12-27 VM smoke run, QEMU CPU time increased by 109 ms over a 4 s idle
+sample on the lock screen (earlier runs measured +63 to +359 ms).
 
 Restart and Shut Down do not act on the menu click: they open a modal
 confirmation dialog. Only the dialog's confirm button returns

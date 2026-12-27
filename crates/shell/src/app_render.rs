@@ -6,13 +6,15 @@ use glass_render::icons::{draw_glyph, Glyph};
 use glass_render::{Canvas, FontWeight, Fonts, RectF};
 
 use crate::apps::{
-    format_uptime, AppState, CalendarState, FilesState, InstallerState, InstallerTab, MonitorState,
-    NotesState, RemindersState, SettingsState,
+    format_stopwatch, format_timer, format_uptime, AppState, CalendarState, ClockState, FilesState,
+    InstallerState, InstallerTab, MonitorState, NotesState, PreviewState, PreviewZoom,
+    RemindersState, SettingsState,
 };
 use crate::clock;
 use crate::layout::{
-    calc_layout, calendar_layout, files_layout, gallery_layout, installer_layout, monitor_layout,
-    notes_layout, reminders_layout, settings_layout, terminal_rect, CALC_KEYS,
+    calc_layout, calendar_layout, clock_layout, files_layout, gallery_layout, installer_layout,
+    monitor_layout, notes_layout, preview_layout, reminders_layout, settings_layout, terminal_rect,
+    CALC_HISTORY_VISIBLE, CALC_KEYS,
 };
 use crate::settings::{
     accent_id, Brightness, SessionSettings, SettingsPage, ThemePreset, WallpaperStyle,
@@ -55,6 +57,10 @@ pub fn render_app(
         AppState::Activity(monitor) => render_activity(canvas, inner, monitor, theme, fonts),
         AppState::Installer(installer) => render_installer(canvas, inner, installer, theme, fonts),
         AppState::Reminders(reminders) => render_reminders(canvas, inner, reminders, theme, fonts),
+        AppState::Clock(clock_state) => {
+            render_clock(canvas, inner, clock_state, settings, theme, fonts)
+        }
+        AppState::Preview(preview) => render_preview(canvas, inner, preview, fonts),
     }
 }
 
@@ -727,6 +733,522 @@ fn render_calculator(
             fonts.draw_center_middle(canvas, FontWeight::Medium, label, cx, cy, font_size, ink);
         }
     }
+
+    // History side panel: newest first; click a row to reuse its result.
+    canvas.fill_round_rect_gradient(cl.history, 12.0, Color::hex(0x1D1D1F), Color::hex(0x121214));
+    canvas.stroke_round_rect(
+        cl.history.inset(0.5),
+        11.5,
+        1.0,
+        Color::WHITE.with_alpha(18),
+    );
+    fonts.draw_middle(
+        canvas,
+        FontWeight::SemiBold,
+        "History",
+        cl.history.x + 14.0,
+        cl.history.y + 22.0,
+        12.5,
+        Color::hex(0xE5E5EA),
+    );
+    let clear_enabled = !state.history.is_empty();
+    canvas.fill_round_rect(
+        cl.clear_history,
+        7.0,
+        if clear_enabled {
+            Color::hex(0x3A3A3D)
+        } else {
+            Color::hex(0x242426)
+        },
+    );
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::Medium,
+        "Clear",
+        cl.clear_history.center_x(),
+        cl.clear_history.center_y(),
+        10.5,
+        if clear_enabled {
+            Color::hex(0xD1D1D6)
+        } else {
+            Color::hex(0x6E6E73)
+        },
+    );
+    if state.history.is_empty() {
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Medium,
+            "No history yet",
+            cl.history.center_x(),
+            cl.history.center_y() - 6.0,
+            11.5,
+            Color::hex(0x8E8E93),
+        );
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Regular,
+            "Results appear here.",
+            cl.history.center_x(),
+            cl.history.center_y() + 12.0,
+            10.0,
+            Color::hex(0x6E6E73),
+        );
+    } else {
+        let visible = state
+            .history
+            .iter()
+            .skip(state.history_scroll)
+            .take(CALC_HISTORY_VISIBLE);
+        for (row, entry) in cl.history_rows.iter().zip(visible) {
+            canvas.fill_round_rect(*row, 8.0, Color::hex(0x2C2C2F));
+            let result_w = (row.w * 0.45).max(28.0);
+            let expr_max = (row.w - result_w - 24.0).max(20.0);
+            let expr = truncate_to_width(
+                fonts,
+                FontWeight::Regular,
+                &format!("{} =", entry.expr),
+                10.5,
+                expr_max,
+            );
+            fonts.draw_middle(
+                canvas,
+                FontWeight::Regular,
+                &expr,
+                row.x + 10.0,
+                row.center_y(),
+                10.5,
+                Color::hex(0xA1A1A6),
+            );
+            let result =
+                truncate_to_width(fonts, FontWeight::SemiBold, &entry.result, 13.0, result_w);
+            fonts.draw_right(
+                canvas,
+                FontWeight::SemiBold,
+                &result,
+                row.right() - 10.0,
+                row.center_y() + 4.5,
+                13.0,
+                Color::WHITE,
+            );
+        }
+        let total = state.history.len();
+        if total > CALC_HISTORY_VISIBLE {
+            let first = state.history_scroll + 1;
+            let last = (state.history_scroll + CALC_HISTORY_VISIBLE).min(total);
+            let hint = format!("Showing {first}-{last} of {total} - scroll for more");
+            let hint = truncate_to_width(
+                fonts,
+                FontWeight::Regular,
+                &hint,
+                9.5,
+                (cl.history.w - 24.0).max(20.0),
+            );
+            fonts.draw_middle(
+                canvas,
+                FontWeight::Regular,
+                &hint,
+                cl.history.x + 12.0,
+                cl.history.bottom() - 16.0,
+                9.5,
+                Color::hex(0x6E6E73),
+            );
+        }
+    }
+}
+
+/// Clock app: live UTC time plus stopwatch and countdown timer cards.
+fn render_clock(
+    canvas: &mut Canvas,
+    inner: RectF,
+    state: &ClockState,
+    settings: &SessionSettings,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    let layout = clock_layout(inner);
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        "Clock",
+        inner.x + 22.0,
+        inner.y + 32.0,
+        20.0,
+        p.text_primary,
+    );
+    let time_text = clock::format_time(state.unix_secs, 0, settings.clock_24h);
+    fonts.draw(
+        canvas,
+        FontWeight::SemiBold,
+        &time_text,
+        inner.x + 22.0,
+        inner.y + 86.0,
+        40.0,
+        p.text_primary,
+    );
+    let time_w = fonts.width(FontWeight::SemiBold, &time_text, 40.0);
+    let date = clock::date_from_unix(state.unix_secs);
+    let date_text = clock::long_date(date.year, date.month, date.day);
+    let date_x = (inner.x + 34.0 + time_w).min(inner.x + 180.0);
+    fonts.draw_middle(
+        canvas,
+        FontWeight::Regular,
+        &truncate_to_width(
+            fonts,
+            FontWeight::Regular,
+            &date_text,
+            12.5,
+            (inner.right() - 22.0 - date_x).max(40.0),
+        ),
+        date_x,
+        inner.y + 80.0,
+        12.5,
+        p.text_secondary,
+    );
+
+    // Stopwatch card.
+    let sw = layout.stopwatch_card;
+    draw_card(canvas, sw, 14.0, theme);
+    fonts.draw_middle(
+        canvas,
+        FontWeight::SemiBold,
+        "Stopwatch",
+        sw.x + 16.0,
+        sw.y + 26.0,
+        12.5,
+        p.text_secondary,
+    );
+    let digits_y = sw.y + (sw.h * 0.36).clamp(84.0, 140.0);
+    let elapsed = format_stopwatch(state.stopwatch_elapsed_ms());
+    let mut digit_size = 38.0;
+    while digit_size > 20.0 && fonts.width(FontWeight::SemiBold, &elapsed, digit_size) > sw.w - 28.0
+    {
+        digit_size -= 3.0;
+    }
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::SemiBold,
+        &elapsed,
+        sw.center_x(),
+        digits_y,
+        digit_size,
+        if state.stopwatch.running {
+            p.accent.lighten(0.18)
+        } else {
+            p.text_primary
+        },
+    );
+    let sw_state = if state.stopwatch.running {
+        "Running"
+    } else if state.stopwatch_elapsed_ms() > 0 {
+        "Paused"
+    } else {
+        "Ready"
+    };
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::Medium,
+        sw_state,
+        sw.center_x(),
+        digits_y + 34.0,
+        11.0,
+        if state.stopwatch.running {
+            p.accent.lighten(0.2)
+        } else {
+            p.text_tertiary
+        },
+    );
+    draw_button(
+        canvas,
+        layout.stopwatch_toggle,
+        if state.stopwatch.running {
+            "Pause"
+        } else {
+            "Start"
+        },
+        true,
+        theme,
+        fonts,
+        11.5,
+    );
+    draw_button(
+        canvas,
+        layout.stopwatch_reset,
+        "Reset",
+        state.stopwatch_elapsed_ms() > 0,
+        theme,
+        fonts,
+        11.5,
+    );
+
+    // Timer card.
+    let tm = layout.timer_card;
+    draw_card(canvas, tm, 14.0, theme);
+    fonts.draw_middle(
+        canvas,
+        FontWeight::SemiBold,
+        "Timer",
+        tm.x + 16.0,
+        tm.y + 26.0,
+        12.5,
+        p.text_secondary,
+    );
+    let timer_digits = format_timer(state.timer_remaining_ms());
+    let mut timer_size = 38.0;
+    while timer_size > 20.0
+        && fonts.width(FontWeight::SemiBold, &timer_digits, timer_size) > tm.w - 28.0
+    {
+        timer_size -= 3.0;
+    }
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::SemiBold,
+        &timer_digits,
+        tm.center_x(),
+        digits_y,
+        timer_size,
+        if state.timer.finished {
+            p.control_close.lighten(0.1)
+        } else if state.timer.running {
+            p.accent.lighten(0.18)
+        } else {
+            p.text_primary
+        },
+    );
+    let timer_state = if state.timer.finished {
+        "Time's up!".to_string()
+    } else if state.timer.running {
+        "Running".to_string()
+    } else if state.timer.base_remaining_ms != state.timer.duration_ms {
+        "Paused".to_string()
+    } else {
+        format!("{} min timer", state.timer.duration_secs() / 60)
+    };
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::Medium,
+        &truncate_to_width(fonts, FontWeight::Medium, &timer_state, 11.0, tm.w - 28.0),
+        tm.center_x(),
+        digits_y + 34.0,
+        11.0,
+        if state.timer.finished {
+            p.control_close.lighten(0.12)
+        } else if state.timer.running {
+            p.accent.lighten(0.2)
+        } else {
+            p.text_tertiary
+        },
+    );
+    draw_button(
+        canvas,
+        layout.timer_minus,
+        "-1 min",
+        false,
+        theme,
+        fonts,
+        10.5,
+    );
+    draw_button(
+        canvas,
+        layout.timer_plus,
+        "+1 min",
+        false,
+        theme,
+        fonts,
+        10.5,
+    );
+    let timer_toggle_label = if state.timer.running {
+        "Pause"
+    } else if state.timer.finished {
+        "Restart"
+    } else {
+        "Start"
+    };
+    draw_button(
+        canvas,
+        layout.timer_toggle,
+        timer_toggle_label,
+        true,
+        theme,
+        fonts,
+        11.5,
+    );
+    draw_button(
+        canvas,
+        layout.timer_reset,
+        "Reset",
+        state.timer.running
+            || state.timer.finished
+            || state.timer.base_remaining_ms != state.timer.duration_ms,
+        theme,
+        fonts,
+        11.5,
+    );
+
+    canvas.fill_circle(
+        layout.status.x + 6.0,
+        layout.status.center_y(),
+        3.5,
+        if state.timer.finished {
+            p.control_close
+        } else {
+            p.accent
+        },
+    );
+    let status = truncate_to_width(
+        fonts,
+        FontWeight::Medium,
+        &state.status,
+        11.0,
+        (layout.status.w - 20.0).max(20.0),
+    );
+    fonts.draw_middle(
+        canvas,
+        FontWeight::Medium,
+        &status,
+        layout.status.x + 18.0,
+        layout.status.center_y(),
+        11.0,
+        p.text_secondary,
+    );
+}
+
+/// Preview app: PNG image viewer with fit and fixed zoom steps. Image pixels
+/// are drawn into a view canvas clipped to the viewer area, then composited.
+/// Dark header button for Preview, so controls stay readable on the dark body
+/// in both light and dark desktop themes.
+fn draw_preview_button(
+    canvas: &mut Canvas,
+    rect: RectF,
+    label: &str,
+    enabled: bool,
+    fonts: &Fonts,
+    font_size: f32,
+) {
+    let radius = 8.0;
+    let (top, bottom, border, ink) = if enabled {
+        (
+            Color::hex(0x3C4048),
+            Color::hex(0x2C2F36),
+            Color::WHITE.with_alpha(40),
+            Color::hex(0xF2F2F7),
+        )
+    } else {
+        (
+            Color::hex(0x24262B),
+            Color::hex(0x1E2025),
+            Color::WHITE.with_alpha(16),
+            Color::hex(0x7C7C82),
+        )
+    };
+    canvas.fill_round_rect_gradient(rect, radius, top, bottom);
+    canvas.stroke_round_rect(rect.inset(0.5), radius - 0.5, 1.0, border);
+    fonts.draw_center_middle(
+        canvas,
+        FontWeight::Medium,
+        label,
+        rect.center_x(),
+        rect.center_y(),
+        font_size,
+        ink,
+    );
+}
+
+fn render_preview(canvas: &mut Canvas, inner: RectF, state: &PreviewState, fonts: &Fonts) {
+    let pl = preview_layout(inner);
+    let body = inner.inset(4.0);
+    canvas.fill_round_rect_gradient(body, 12.0, Color::hex(0x24262B), Color::hex(0x111318));
+    canvas.stroke_round_rect(body.inset(0.5), 11.5, 1.0, Color::WHITE.with_alpha(20));
+    let has_image = state.image.is_some();
+    let header_x = inner.x + 22.0;
+    let header_max = (pl.zoom_out.x - 12.0 - header_x).max(40.0);
+    let title = if has_image {
+        state.file_name.clone()
+    } else {
+        "Preview".to_string()
+    };
+    fonts.draw_middle(
+        canvas,
+        FontWeight::SemiBold,
+        &truncate_to_width(fonts, FontWeight::SemiBold, &title, 14.0, header_max),
+        header_x,
+        inner.y + 24.0,
+        14.0,
+        Color::hex(0xF2F2F7),
+    );
+    let info = match (&state.image, state.dimensions()) {
+        (Some(_), Some((width, height))) => {
+            format!("{width} x {height}  -  {}", state.zoom_label())
+        }
+        _ => "PNG image viewer".to_string(),
+    };
+    fonts.draw_middle(
+        canvas,
+        FontWeight::Regular,
+        &truncate_to_width(fonts, FontWeight::Regular, &info, 10.5, header_max),
+        header_x,
+        inner.y + 42.0,
+        10.5,
+        Color::hex(0xA1A1A6),
+    );
+    let can_zoom_in = has_image && state.zoom != PreviewZoom::Percent(200);
+    draw_preview_button(
+        canvas,
+        pl.zoom_out,
+        "-",
+        has_image && state.zoom != PreviewZoom::Fit,
+        fonts,
+        14.0,
+    );
+    draw_preview_button(
+        canvas,
+        pl.fit,
+        &state.zoom_label(),
+        has_image && state.zoom != PreviewZoom::Fit,
+        fonts,
+        11.0,
+    );
+    draw_preview_button(canvas, pl.zoom_in, "+", can_zoom_in, fonts, 14.0);
+
+    canvas.fill_round_rect(pl.area, 10.0, Color::hex(0x0A0B0E));
+    canvas.stroke_round_rect(pl.area.inset(0.5), 9.5, 1.0, Color::WHITE.with_alpha(18));
+    let Some(image) = &state.image else {
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Medium,
+            "No image open",
+            pl.area.center_x(),
+            pl.area.center_y() - 8.0,
+            14.0,
+            Color::hex(0xC7C7CC),
+        );
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Regular,
+            "Open a PNG image from Files.",
+            pl.area.center_x(),
+            pl.area.center_y() + 14.0,
+            11.0,
+            Color::hex(0x8E8E93),
+        );
+        return;
+    };
+    let view_w = pl.area.w.round().max(1.0) as u32;
+    let view_h = pl.area.h.round().max(1.0) as u32;
+    let mut view = Canvas::new(view_w, view_h, Color::hex(0x0A0B0E));
+    let img_w = image.width() as f32;
+    let img_h = image.height() as f32;
+    let scale = match state.zoom {
+        crate::apps::PreviewZoom::Fit => (view_w as f32 / img_w).min(view_h as f32 / img_h),
+        crate::apps::PreviewZoom::Percent(percent) => percent as f32 / 100.0,
+    }
+    .max(0.01);
+    let draw_w = img_w * scale;
+    let draw_h = img_h * scale;
+    let dst_x = (view_w as f32 - draw_w) * 0.5;
+    let dst_y = (view_h as f32 - draw_h) * 0.5;
+    view.blit_layer_scaled(image, (0.0, 0.0), (dst_x, dst_y), scale, scale, 1.0);
+    canvas.blit_layer(&view, pl.area.x.round() as i32, pl.area.y.round() as i32);
 }
 
 #[allow(clippy::too_many_arguments)]

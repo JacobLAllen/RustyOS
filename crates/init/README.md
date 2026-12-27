@@ -94,11 +94,14 @@ Session flow (`src/lib.rs` `run_session`, `src/input.rs`):
   `RUSTYOS_DESKTOP_READY`. The session has no broad `/dev` Landlock rule; it
   allows only `/dev/null` and `/run/rustyos` besides home, `/tmp`, and
   read-only root.
-- Block in `recv_timeout` until input or the next minute boundary; render
-  and present only when dirty. Confirmed Restart/Shut Down from the desktop
-  dialog become session exit codes 11/10; the supervisor calls `sync(2)`
-  through `rustyos-sys` and then BusyBox `reboot -f` / `poweroff -f`.
-- `rustyos.test=1` runs the 8-check `Desktop::run_self_test()`, logs
+- Block in `recv_timeout` until input, an animation frame (16 ms), a running
+  Clock tick (250 ms from `Desktop::next_tick_ms()`), or the next minute
+  boundary; call `Desktop::tick_live()` after input and on timeouts, and
+  render and present only when dirty. Confirmed Restart/Shut Down from the
+  desktop dialog become session exit codes 11/10; the supervisor calls
+  `sync(2)` through `rustyos-sys` and then BusyBox `reboot -f` /
+  `poweroff -f`.
+- `rustyos.test=1` runs the 15-check `Desktop::run_self_test()`, logs
   `RUSTYOS_SELFTEST_*` and `RUSTYOS_TEST_DONE`, then exits for poweroff.
 
 Modes:
@@ -118,7 +121,7 @@ Modes:
   with `busybox setsid busybox cttyhack busybox sh -i` (no tty warning,
   working job control) and the direct `sh -i` spawn fallback. With
   `rustyos.poweroff_on_shell_exit=1`, exiting the shell powers the VM off.
-- `rustyos.test=1`: run the 8-check self-test (adds Reset Appearance),
+- `rustyos.test=1`: run the 15-check self-test (adds Reset Appearance),
   return pass/fail through session code 10/13, and power off. A failed run
   logs `RUSTYOS_SELFTEST_FAILED` and `RUSTYOS_TEST_DONE ... ok=false`; a
   crash/timeout falls back to the shell self-test.
@@ -166,7 +169,7 @@ Modes:
   write `.config/rustyos`; Calculator/Gallery are read-only. Native ops
   `--list`, `--read`, `--mkdir`, `--write` let the shell pass file work to the
   helper. `rustyos.test=1` runs all seven profiles and logs
-  `RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=7` before the 13 desktop
+  `RUSTYOS_APP_SANDBOX_SELFTEST ok=true profiles=7` before the 15 desktop
   checks.
 - `rustyos.test=crash`: the sandboxed session signals display handoff, logs
   `RUSTYOS_SESSION_CRASH_TEST`, and exits with code 1 without a power action.

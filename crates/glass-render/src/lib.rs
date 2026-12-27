@@ -12,7 +12,6 @@ pub mod icons;
 pub mod scenes;
 pub mod text;
 
-use std::fs::File;
 use std::path::Path;
 
 use design_tokens::{Color, GlassSurface, Shadow};
@@ -1289,29 +1288,94 @@ impl Canvas {
         std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
-    /// Read an 8-bit RGBA PNG into a canvas.
+    /// Read a PNG file into an opaque RGBA canvas.
     pub fn load_png(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
-        let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        Self::load_png_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Decode PNG bytes into an opaque RGBA canvas. 8-bit grayscale, gray plus
+    /// alpha, RGB, and RGBA images are accepted, as are indexed and 16-bit
+    /// images after the PNG crate expands or strips them. The dimension limit
+    /// stops a hostile header from requesting a huge buffer.
+    pub fn load_png_bytes(bytes: &[u8]) -> Result<Self, String> {
+        const MAX_SIDE: u32 = 4096;
+        const MAX_PIXELS: u64 = 8_000_000;
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder
             .read_info()
             .map_err(|e| format!("cannot read PNG header: {e}"))?;
+        let (width, height) = {
+            let info = reader.info();
+            (info.width, info.height)
+        };
+        if width == 0
+            || height == 0
+            || width > MAX_SIDE
+            || height > MAX_SIDE
+            || u64::from(width) * u64::from(height) > MAX_PIXELS
+        {
+            return Err(format!(
+                "PNG is too large ({width}x{height}; limit {MAX_SIDE} per side and {MAX_PIXELS} pixels)"
+            ));
+        }
         let mut buffer = vec![0u8; reader.output_buffer_size()];
         let info = reader
             .next_frame(&mut buffer)
             .map_err(|e| format!("cannot decode PNG: {e}"))?;
-        if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-            return Err("only 8-bit RGBA PNG files are supported".to_string());
+        if info.bit_depth != png::BitDepth::Eight {
+            return Err(format!("unsupported PNG bit depth: {:?}", info.bit_depth));
         }
         let bytes = &buffer[..info.buffer_size()];
-        if bytes.len() != (info.width as usize) * (info.height as usize) * 4 {
-            return Err("unexpected PNG buffer size".to_string());
-        }
+        let pixels = (info.width as usize) * (info.height as usize);
+        let data = match info.color_type {
+            png::ColorType::Rgba => {
+                if bytes.len() != pixels * 4 {
+                    return Err("unexpected PNG buffer size".to_string());
+                }
+                bytes.to_vec()
+            }
+            png::ColorType::Rgb => {
+                if bytes.len() != pixels * 3 {
+                    return Err("unexpected PNG buffer size".to_string());
+                }
+                let mut out = Vec::with_capacity(pixels * 4);
+                for pixel in bytes.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                }
+                out
+            }
+            png::ColorType::Grayscale => {
+                if bytes.len() != pixels {
+                    return Err("unexpected PNG buffer size".to_string());
+                }
+                let mut out = Vec::with_capacity(pixels * 4);
+                for &gray in bytes {
+                    out.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+                out
+            }
+            png::ColorType::GrayscaleAlpha => {
+                if bytes.len() != pixels * 2 {
+                    return Err("unexpected PNG buffer size".to_string());
+                }
+                let mut out = Vec::with_capacity(pixels * 4);
+                for pixel in bytes.as_chunks::<2>().0 {
+                    out.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+                }
+                out
+            }
+            png::ColorType::Indexed => {
+                return Err("indexed PNG was not expanded".to_string());
+            }
+        };
         Ok(Self {
             width: info.width,
             height: info.height,
-            data: bytes.to_vec(),
+            data,
         })
     }
 }
@@ -1491,6 +1555,68 @@ mod tests {
         faded.blit_layer_scaled(&layer, (4.0, 4.0), (8.0, 8.0), 1.0, 1.0, 0.5);
         let center = faded.pixel(8, 8);
         assert!(center.r > 100 && center.r < 160, "center={center:?}");
+    }
+
+    #[test]
+    fn png_bytes_decode_rgba_rgb_grayscale_and_reject_oversized_headers() {
+        let source = Canvas::new(4, 3, Color::hex(0x3366CC));
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 4, 3);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[0x33, 0x66, 0xCC].repeat(12))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let decoded = Canvas::load_png_bytes(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (4, 3));
+        assert_eq!(decoded.pixel(2, 1), Color::hex(0x3366CC));
+        let rgba = source.encode_png().unwrap();
+        assert_eq!(Canvas::load_png_bytes(&rgba).unwrap(), source);
+
+        let mut gray = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut gray, 2, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[0x40, 0xC0]).unwrap();
+            writer.finish().unwrap();
+        }
+        let decoded = Canvas::load_png_bytes(&gray).unwrap();
+        assert_eq!(decoded.pixel(0, 0), Color::hex(0x404040));
+        assert_eq!(decoded.pixel(1, 0), Color::hex(0xC0C0C0));
+
+        let mut gray_alpha = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut gray_alpha, 2, 1);
+            encoder.set_color(png::ColorType::GrayscaleAlpha);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[0x80, 0x00, 0x80, 0x80]).unwrap();
+            writer.finish().unwrap();
+        }
+        let decoded = Canvas::load_png_bytes(&gray_alpha).unwrap();
+        assert_eq!(decoded.pixel(0, 0).a, 0);
+        assert_eq!(decoded.pixel(1, 0).r, 0x80);
+        assert_eq!(decoded.pixel(1, 0).a, 0x80);
+        assert!(Canvas::load_png_bytes(b"not a png").is_err());
+
+        // A header with huge dimensions must fail before allocating output.
+        let mut huge = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut huge, 5000, 4);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![0u8; 5000 * 4 * 3]).unwrap();
+            writer.finish().unwrap();
+        }
+        let error = Canvas::load_png_bytes(&huge).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
     }
 
     #[test]

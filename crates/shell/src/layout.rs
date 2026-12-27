@@ -340,22 +340,25 @@ pub const CALC_KEYS: [[&str; 4]; 5] = [
     ["+/-", "0", ".", "="],
 ];
 
+/// History entries visible in the Calculator side panel.
+pub const CALC_HISTORY_VISIBLE: usize = 6;
+
 pub struct CalcLayout {
     pub display: RectF,
     pub buttons: [[RectF; 4]; 5],
+    pub history: RectF,
+    pub history_rows: [RectF; CALC_HISTORY_VISIBLE],
+    pub clear_history: RectF,
 }
 
 pub fn calc_layout(inner: RectF) -> CalcLayout {
     let pad = 18.0;
-    let display = RectF::new(
-        inner.x + pad,
-        inner.y + 14.0,
-        (inner.w - 2.0 * pad).max(80.0),
-        104.0,
-    );
+    let history_w = (inner.w * 0.32).clamp(128.0, 190.0);
+    let keypad_w = (inner.w - 2.0 * pad - 12.0 - history_w).max(180.0);
+    let display = RectF::new(inner.x + pad, inner.y + 14.0, keypad_w, 104.0);
     let gap = 8.0;
     let grid_y = display.bottom() + 12.0;
-    let grid_w = (inner.w - 2.0 * pad).max(100.0);
+    let grid_w = keypad_w;
     let grid_h = (inner.bottom() - 16.0 - grid_y).max(140.0);
     let button_w = (grid_w - gap * 3.0) / 4.0;
     let button_h = ((grid_h - gap * 4.0) / 5.0).max(28.0);
@@ -368,7 +371,113 @@ pub fn calc_layout(inner: RectF) -> CalcLayout {
             *rect = RectF::new(x, y, button_w, button_h);
         }
     }
-    CalcLayout { display, buttons }
+    let history = RectF::new(
+        display.right() + 12.0,
+        inner.y + 14.0,
+        (inner.right() - pad - (display.right() + 12.0)).max(80.0),
+        (inner.bottom() - 14.0 - (inner.y + 14.0)).max(120.0),
+    );
+    let clear_history = RectF::new(history.right() - 10.0 - 52.0, history.y + 10.0, 52.0, 24.0);
+    let rows_top = history.y + 44.0;
+    let row_h = 40.0;
+    let mut history_rows = [zero; CALC_HISTORY_VISIBLE];
+    for (index, rect) in history_rows.iter_mut().enumerate() {
+        *rect = RectF::new(
+            history.x + 8.0,
+            rows_top + index as f32 * row_h,
+            (history.w - 16.0).max(20.0),
+            row_h - 4.0,
+        );
+    }
+    CalcLayout {
+        display,
+        buttons,
+        history,
+        history_rows,
+        clear_history,
+    }
+}
+
+// ---------- Clock ----------
+
+pub struct ClockLayout {
+    pub stopwatch_card: RectF,
+    pub timer_card: RectF,
+    pub stopwatch_toggle: RectF,
+    pub stopwatch_reset: RectF,
+    pub timer_minus: RectF,
+    pub timer_plus: RectF,
+    pub timer_toggle: RectF,
+    pub timer_reset: RectF,
+    pub status: RectF,
+}
+
+pub fn clock_layout(inner: RectF) -> ClockLayout {
+    let pad = 20.0;
+    let status = RectF::new(
+        inner.x + pad,
+        inner.bottom() - 32.0,
+        (inner.w - 2.0 * pad).max(40.0),
+        24.0,
+    );
+    let top = inner.y + 122.0;
+    let bottom = (status.y - 12.0).max(top + 140.0).min(inner.bottom() - 4.0);
+    let card_gap = 14.0;
+    let card_w = ((inner.w - 2.0 * pad - card_gap) / 2.0).max(120.0);
+    let card_h = (bottom - top).max(100.0);
+    let stopwatch_card = RectF::new(inner.x + pad, top, card_w, card_h);
+    let timer_card = RectF::new(stopwatch_card.right() + card_gap, top, card_w, card_h);
+    let btn_h = 34.0;
+    let btn_gap = 10.0;
+    let btn_w = ((card_w - 28.0 - btn_gap) / 2.0).max(44.0);
+    let row_y = stopwatch_card.bottom() - 14.0 - btn_h;
+    let stopwatch_toggle = RectF::new(stopwatch_card.x + 14.0, row_y, btn_w, btn_h);
+    let stopwatch_reset = RectF::new(stopwatch_toggle.right() + btn_gap, row_y, btn_w, btn_h);
+    let timer_toggle = RectF::new(timer_card.x + 14.0, row_y, btn_w, btn_h);
+    let timer_reset = RectF::new(timer_toggle.right() + btn_gap, row_y, btn_w, btn_h);
+    let adjust_y = row_y - 8.0 - 30.0;
+    let timer_minus = RectF::new(timer_card.x + 14.0, adjust_y, btn_w, 30.0);
+    let timer_plus = RectF::new(timer_minus.right() + btn_gap, adjust_y, btn_w, 30.0);
+    ClockLayout {
+        stopwatch_card,
+        timer_card,
+        stopwatch_toggle,
+        stopwatch_reset,
+        timer_minus,
+        timer_plus,
+        timer_toggle,
+        timer_reset,
+        status,
+    }
+}
+
+// ---------- Preview ----------
+
+pub struct PreviewLayout {
+    pub zoom_out: RectF,
+    pub fit: RectF,
+    pub zoom_in: RectF,
+    pub area: RectF,
+}
+
+pub fn preview_layout(inner: RectF) -> PreviewLayout {
+    let pad = 18.0;
+    let btn_h = 30.0;
+    let zoom_in = RectF::new(inner.right() - pad - 36.0, inner.y + 14.0, 36.0, btn_h);
+    let fit = RectF::new(zoom_in.x - 8.0 - 54.0, inner.y + 14.0, 54.0, btn_h);
+    let zoom_out = RectF::new(fit.x - 8.0 - 36.0, inner.y + 14.0, 36.0, btn_h);
+    let area = RectF::new(
+        inner.x + pad,
+        inner.y + 58.0,
+        (inner.w - 2.0 * pad).max(80.0),
+        (inner.bottom() - 18.0 - (inner.y + 58.0)).max(80.0),
+    );
+    PreviewLayout {
+        zoom_out,
+        fit,
+        zoom_in,
+        area,
+    }
 }
 
 // ---------- Settings ----------
@@ -1029,5 +1138,57 @@ mod tests {
             dock.hit(dock.trash_rect.center_x(), dock.trash_rect.center_y()),
             Some(DOCK_APP_COUNT)
         );
+        // Twelve apps plus Trash still fit inside an 800 px wide screen.
+        let narrow = dock_layout(800, 600);
+        assert!(narrow.dock.x >= 0.0 && narrow.dock.right() <= 800.0);
+        assert!(narrow.trash_rect.right() <= 800.0);
+    }
+
+    #[test]
+    fn calculator_clock_and_preview_layouts_fit_default_and_minimum_windows() {
+        // Calculator at the default 600x500 content and minimum 460x430.
+        for inner in [
+            RectF::new(100.0, 100.0, 600.0, 448.0),
+            RectF::new(100.0, 100.0, 460.0, 378.0),
+        ] {
+            let layout = calc_layout(inner);
+            assert!(layout.history.x > layout.display.right());
+            assert!(layout.history.right() <= inner.right());
+            assert!(layout.history.bottom() <= inner.bottom());
+            assert!(layout.clear_history.right() <= layout.history.right());
+            for row in layout.history_rows {
+                assert!(row.right() <= layout.history.right());
+                assert!(row.bottom() <= layout.history.bottom());
+            }
+            let last_button = layout.buttons[4][3];
+            assert!(last_button.bottom() <= inner.bottom());
+            assert!(last_button.right() <= layout.display.right());
+        }
+        // Clock at default 620x560 content and minimum 440x440.
+        for inner in [
+            RectF::new(100.0, 100.0, 620.0, 508.0),
+            RectF::new(100.0, 100.0, 440.0, 388.0),
+        ] {
+            let layout = clock_layout(inner);
+            assert!(layout.stopwatch_card.right() < layout.timer_card.x);
+            assert!(layout.timer_card.right() <= inner.right());
+            assert!(layout.stopwatch_toggle.bottom() <= layout.stopwatch_card.bottom());
+            assert!(layout.timer_minus.bottom() < layout.timer_toggle.y);
+            assert!(layout.timer_plus.right() <= layout.timer_card.right());
+            assert!(layout.stopwatch_reset.right() <= layout.stopwatch_card.right());
+            assert!(layout.status.bottom() <= inner.bottom());
+        }
+        // Preview at default 760x600 content and minimum 520x420.
+        for inner in [
+            RectF::new(100.0, 100.0, 760.0, 548.0),
+            RectF::new(100.0, 100.0, 520.0, 368.0),
+        ] {
+            let layout = preview_layout(inner);
+            assert!(layout.zoom_out.right() < layout.fit.x);
+            assert!(layout.fit.right() < layout.zoom_in.x);
+            assert!(layout.zoom_in.right() <= inner.right());
+            assert!(layout.area.y > layout.zoom_in.bottom());
+            assert!(layout.area.bottom() <= inner.bottom());
+        }
     }
 }

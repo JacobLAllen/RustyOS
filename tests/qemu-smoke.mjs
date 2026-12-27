@@ -232,10 +232,10 @@ function workspace() {
   return { x: 10, y: top, w: WIDTH - 20, h: bottom - top };
 }
 
-const DOCK_APP_COUNT = 10;
+const DOCK_APP_COUNT = 12;
 
 function dockCenter(index) {
-  // Ten apps plus Trash: 11 icons, 9 gaps between app icons, divider zone.
+  // Twelve apps plus Trash: 13 icons, 11 gaps between app icons, divider zone.
   const dockW = DOCK_PADDING_X * 2 + DOCK_ICON * (DOCK_APP_COUNT + 1) + DOCK_GAP * (DOCK_APP_COUNT - 1) + 16;
   const dockX = (WIDTH - dockW) / 2;
   const dockY = HEIGHT - DOCK_BOTTOM_MARGIN - DOCK_HEIGHT;
@@ -249,13 +249,15 @@ function nextWindowRect(kind, cascade) {
     files: [720, 480],
     terminal: [640, 420],
     notes: [600, 460],
-    calculator: [340, 500],
+    calculator: [600, 500],
     settings: [760, 620],
     gallery: [760, 580],
     calendar: [760, 600],
     activity: [760, 560],
     installer: [860, 600],
     reminders: [620, 560],
+    clock: [620, 560],
+    preview: [760, 600],
   };
   const [w, h] = sizes[kind];
   const ws = workspace();
@@ -337,6 +339,60 @@ function remindersLayout(rect) {
   return { input, add, list, status, rowCenter, deleteCenter };
 }
 
+function calcHistoryLayout(rect) {
+  const inner = content(rect);
+  const pad = 18;
+  const historyW = Math.min(Math.max(inner.w * 0.32, 128), 190);
+  const keypadW = Math.max(inner.w - 2 * pad - 12 - historyW, 180);
+  const historyX = inner.x + pad + keypadW + 12;
+  const history = {
+    x: historyX,
+    y: inner.y + 14,
+    w: Math.max(inner.x + inner.w - pad - historyX, 80),
+  };
+  const rowsTop = history.y + 44;
+  return {
+    history,
+    rowCenter: (i) => ({
+      x: history.x + 8 + (Math.max(history.w - 16, 20)) / 2,
+      y: rowsTop + i * 40 + 18,
+    }),
+  };
+}
+
+function clockLayout(rect) {
+  const inner = content(rect);
+  const pad = 20;
+  const statusY = inner.y + inner.h - 32;
+  const top = inner.y + 122;
+  const bottom = Math.min(Math.max(statusY - 12, top + 140), inner.y + inner.h - 4);
+  const gap = 14;
+  const cardW = Math.max((inner.w - 2 * pad - gap) / 2, 120);
+  const cardH = Math.max(bottom - top, 100);
+  const sw = { x: inner.x + pad, y: top, w: cardW, h: cardH };
+  const tm = { x: sw.x + cardW + gap, y: top, w: cardW, h: cardH };
+  const btnH = 34;
+  const btnGap = 10;
+  const btnW = Math.max((cardW - 28 - btnGap) / 2, 44);
+  const rowY = sw.y + cardH - 14 - btnH;
+  const stopwatchToggle = { x: sw.x + 14, y: rowY, w: btnW, h: btnH };
+  const stopwatchReset = { x: stopwatchToggle.x + btnW + btnGap, y: rowY, w: btnW, h: btnH };
+  const timerToggle = { x: tm.x + 14, y: rowY, w: btnW, h: btnH };
+  const timerReset = { x: timerToggle.x + btnW + btnGap, y: rowY, w: btnW, h: btnH };
+  const adjustY = rowY - 8 - 30;
+  const timerMinus = { x: tm.x + 14, y: adjustY, w: btnW, h: 30 };
+  const timerPlus = { x: timerMinus.x + btnW + btnGap, y: adjustY, w: btnW, h: 30 };
+  const mid = (r) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+  return {
+    stopwatchToggle: mid(stopwatchToggle),
+    stopwatchReset: mid(stopwatchReset),
+    timerMinus: mid(timerMinus),
+    timerPlus: mid(timerPlus),
+    timerToggle: mid(timerToggle),
+    timerReset: mid(timerReset),
+  };
+}
+
 function filesControls(rect) {
   const inner = content(rect);
   const up = { x: inner.x + 12, y: inner.y + 8, w: 46, h: 26 };
@@ -344,7 +400,17 @@ function filesControls(rect) {
   const root = { x: newFolder.x - 6 - 42, y: inner.y + 8, w: 42, h: 26 };
   const documents = { x: root.x - 6 - 78, y: inner.y + 8, w: 78, h: 26 };
   const list = { x: inner.x + 10, y: inner.y + 48, w: inner.w - 20, h: inner.h - 48 - 26 };
-  return { documents, newFolder, list, rowHeight: 30, rowCenter: (i) => ({ x: list.x + 60, y: list.y + i * 30 + 15 }) };
+  return { documents, newFolder, list, up, rowHeight: 30, rowCenter: (i) => ({ x: list.x + 60, y: list.y + i * 30 + 15 }) };
+}
+
+function previewControls(rect) {
+  const inner = content(rect);
+  const pad = 18;
+  const btnH = 30;
+  const zoomIn = { x: inner.x + inner.w - pad - 36, y: inner.y + 14, w: 36, h: btnH };
+  const fit = { x: zoomIn.x - 8 - 54, y: inner.y + 14, w: 54, h: btnH };
+  const zoomOut = { x: fit.x - 8 - 36, y: inner.y + 14, w: 36, h: btnH };
+  return { zoomOut: center(zoomOut), fit: center(fit), zoomIn: center(zoomIn) };
 }
 
 function readProcessCpuMs(pid) {
@@ -708,6 +774,8 @@ async function main() {
     const dockActivity = dock(7);
     const dockInstaller = dock(8);
     const dockReminders = dock(9);
+    const dockClock = dock(10);
+    const dockPreview = dock(11);
 
     // The guest renders in software under TCG, so a full redraw with several
     // open windows can take a couple of seconds. Wait for each state to reach
@@ -905,13 +973,23 @@ async function main() {
     await settle(FRAME_SETTLE_MS);
     await screendump('vm-notes-saved');
 
-    // ---------- Calculator: open, type 6*7 Enter ----------
+    // ---------- Calculator: evaluate twice, then recall a history row ----------
     await click(dockCalculator.x, dockCalculator.y);
     await waitMarker('RUSTYOS_APP_OPEN app=calculator', 15000);
     await typeText('6*7');
     await sendKey(['ret']);
+    await waitMarker('RUSTYOS_CALC_EVAL expr=6*7 result=42', 10000);
+    await typeText('9+3');
+    await sendKey(['ret']);
+    await waitMarker('RUSTYOS_CALC_EVAL expr=9+3 result=12', 10000);
     await settle(FRAME_SETTLE_MS);
     await screendump('vm-calculator');
+    const calcHistory = calcHistoryLayout(nextWindowRect('calculator', 2));
+    const historyRow = calcHistory.rowCenter(0);
+    await click(historyRow.x, historyRow.y);
+    await waitMarker('RUSTYOS_CALC_HISTORY_RECALL index=0 value=12 count=2', 10000);
+    await settle(FRAME_SETTLE_MS);
+    console.log('calculator: evaluated 6*7 and 9+3, history shows both, clicking the newest row recalled 12');
 
     // ---------- Settings: light theme ----------
     await click(dockSettings.x, dockSettings.y);
@@ -1230,6 +1308,46 @@ async function main() {
     await screendump('vm-reminders');
     console.log('reminders: added and completed a reminder saved to ~/.config/rustyos/reminders.txt');
 
+    // ---------- Clock: stopwatch start/pause and timer adjust/start/reset ----------
+    await click(dockClock.x, dockClock.y, 350);
+    await waitMarker('RUSTYOS_APP_OPEN app=clock', 15000);
+    const clockL = clockLayout(nextWindowRect('clock', 10));
+    await click(clockL.stopwatchToggle.x, clockL.stopwatchToggle.y);
+    await waitMarker('RUSTYOS_CLOCK_STOPWATCH state=started', 10000);
+    await sleep(1400);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-clock-running');
+    await click(clockL.stopwatchToggle.x, clockL.stopwatchToggle.y);
+    await waitUntil(
+      () => /RUSTYOS_CLOCK_STOPWATCH state=paused elapsed_ms=[1-9]\d*/.test(cleanSerial()),
+      10000,
+      'clock stopwatch pauses with elapsed time',
+    );
+    await click(clockL.stopwatchReset.x, clockL.stopwatchReset.y);
+    await waitMarker('RUSTYOS_CLOCK_STOPWATCH state=reset elapsed_ms=0', 10000);
+    await click(clockL.timerPlus.x, clockL.timerPlus.y);
+    await waitMarker('RUSTYOS_CLOCK_TIMER action=adjust duration_s=360', 10000);
+    await click(clockL.timerToggle.x, clockL.timerToggle.y);
+    await waitMarker('RUSTYOS_CLOCK_TIMER state=started duration_s=360', 10000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-clock-timer');
+    await click(clockL.timerReset.x, clockL.timerReset.y);
+    await waitMarker('RUSTYOS_CLOCK_TIMER state=reset duration_s=360', 10000);
+    console.log('clock: stopwatch started, ticked, paused with elapsed time, and reset; timer adjusted to 6 minutes, started, and reset');
+
+    // ---------- Alt+Tab: switch focus to the next open window ----------
+    // Clock is focused; Alt+Tab goes to the previously focused window (Reminders).
+    await sendKey(['alt', 'tab'], 30);
+    await waitMarker('RUSTYOS_WINDOW_SWITCH app=reminders', 10000);
+    console.log('window switch: Alt+Tab focused the previous window (Reminders)');
+
+    // ---------- Preview: open the PNG viewer from the Dock ----------
+    await click(dockPreview.x, dockPreview.y, 350);
+    await waitMarker('RUSTYOS_APP_OPEN app=preview', 15000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-preview');
+    console.log('preview: opened the PNG viewer');
+
     // ---------- Control Center: toggle Reduce Transparency ----------
     // Use the menu-bar control center reported by the shell; toggle center is
     // (1236, 207).
@@ -1255,6 +1373,34 @@ async function main() {
     await waitMarker('RUSTYOS_SCREENSHOT_SAVED path=/home/rusty/Pictures/Screenshot-', 20000);
     await settle(FRAME_SETTLE_MS);
     console.log('control center: screenshot saved to /home/rusty/Pictures');
+
+    // ---------- Files -> Pictures -> screenshot PNG opens in Preview ----------
+    await click(dockFiles.x, dockFiles.y, 350);
+    await settle(FRAME_SETTLE_MS);
+    const filesUp = center(files.up);
+    await click(filesUp.x, filesUp.y, 350);
+    await settle(FRAME_SETTLE_MS);
+    const picturesRow = files.rowCenter(4); // Applications, Documents, Downloads, Music, Pictures, Projects, README.txt
+    await click(picturesRow.x, picturesRow.y, 350);
+    await settle(FRAME_SETTLE_MS);
+    const screenshotRow = files.rowCenter(0);
+    const previewOpensBefore = (cleanSerial().match(/RUSTYOS_PREVIEW_OPEN /g) || []).length;
+    await click(screenshotRow.x, screenshotRow.y, 350);
+    await waitUntil(
+      () =>
+        (cleanSerial().match(/RUSTYOS_PREVIEW_OPEN /g) || []).length > previewOpensBefore &&
+        /RUSTYOS_PREVIEW_OPEN path=\/home\/rusty\/Pictures\/Screenshot-\d+\.png width=1280 height=800 zoom=fit/.test(cleanSerial()),
+      15000,
+      'opening screenshot PNG from Files in Preview',
+    );
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-preview-image');
+    const previewCtl = previewControls(nextWindowRect('preview', 11));
+    await click(previewCtl.zoomIn.x, previewCtl.zoomIn.y, 350);
+    await waitMarker('RUSTYOS_PREVIEW_ZOOM zoom=100', 10000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-preview-zoom');
+    console.log('preview: opened the saved screenshot PNG from Files (1280 x 800, Fit) and zoomed to 100%');
 
     // ---------- System menu -> Shut Down -> confirmation -> poweroff ----------
     // Clicking outside an open Control Center only closes it, so dismiss the
@@ -1465,7 +1611,7 @@ async function main() {
       const maxPresent = Math.max(...framesSeen.map((f) => f.present));
       console.log(`frames presented: ${framesSeen.length} (max render ${maxRender} ms, max present ${maxPresent} ms)`);
     }
-    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox and ran every seeded format through the CLI, installed-app sandbox probe blocked other home reads/writes/chmod and allowed only an approved file, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, App Installer refreshed, rejected the invalid AppImage, installed and ran every seeded package through the installed-app sandbox profile, timed out Sleep-Windows.exe with Wine, Reminders added and completed a saved task, control center toggle, screenshot saved, shutdown confirm, installed app and reminder restored after reboot');
+    console.log('desktop flow: lock screen rejected wrong password and unlocked, terminal typed+ran as non-root with per-app sandbox and ran every seeded format through the CLI, installed-app sandbox probe blocked other home reads/writes/chmod and allowed only an approved file, window moved+resized, notes saved, calculator typed, settings light theme, gallery wallpaper, launcher search opened Files, Files opened saved note, Calendar and Activity Monitor opened, App Installer refreshed, rejected the invalid AppImage, installed and ran every seeded package through the installed-app sandbox profile, timed out Sleep-Windows.exe with Wine, Reminders added and completed a saved task, Calculator history recalled a result, Clock stopwatch and timer ran, Alt+Tab switched windows, Preview opened and showed the saved screenshot at 100% zoom, control center toggle, screenshot saved, shutdown confirm, installed app and reminder restored after reboot');
     console.log('PASS: QEMU desktop smoke test');
   } catch (error) {
     markersDone = true;

@@ -23,13 +23,15 @@ pub enum AppKind {
     Activity,
     Installer,
     Reminders,
+    Clock,
+    Preview,
 }
 
 /// Number of built-in apps; Dock and Launcher sizes derive from this.
 pub const APP_COUNT: usize = AppKind::ALL.len();
 
 impl AppKind {
-    pub const ALL: [AppKind; 10] = [
+    pub const ALL: [AppKind; 12] = [
         AppKind::Files,
         AppKind::Terminal,
         AppKind::Notes,
@@ -40,6 +42,8 @@ impl AppKind {
         AppKind::Activity,
         AppKind::Installer,
         AppKind::Reminders,
+        AppKind::Clock,
+        AppKind::Preview,
     ];
 
     pub fn name(self) -> &'static str {
@@ -54,6 +58,8 @@ impl AppKind {
             AppKind::Activity => "Activity Monitor",
             AppKind::Installer => "App Installer",
             AppKind::Reminders => "Reminders",
+            AppKind::Clock => "Clock",
+            AppKind::Preview => "Preview",
         }
     }
 
@@ -69,6 +75,8 @@ impl AppKind {
             AppKind::Activity => "Activity",
             AppKind::Installer => "Installer",
             AppKind::Reminders => "Reminders",
+            AppKind::Clock => "Clock",
+            AppKind::Preview => "Preview",
         }
     }
 
@@ -84,6 +92,8 @@ impl AppKind {
             AppKind::Activity => "activity",
             AppKind::Installer => "installer",
             AppKind::Reminders => "reminders",
+            AppKind::Clock => "clock",
+            AppKind::Preview => "preview",
         }
     }
 
@@ -99,6 +109,8 @@ impl AppKind {
             AppKind::Activity => AppIcon::Activity,
             AppKind::Installer => AppIcon::Installer,
             AppKind::Reminders => AppIcon::Reminders,
+            AppKind::Clock => AppIcon::Clock,
+            AppKind::Preview => AppIcon::Preview,
         }
     }
 
@@ -1137,6 +1149,16 @@ impl RemindersState {
     }
 }
 
+/// One saved calculation shown in the Calculator history panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalcHistoryEntry {
+    pub expr: String,
+    pub result: String,
+}
+
+/// Most recent calculations kept in memory for the Calculator session.
+pub const CALC_HISTORY_MAX: usize = 30;
+
 /// State of the Calculator app.
 #[derive(Clone, Debug, Default)]
 pub struct CalculatorState {
@@ -1145,6 +1167,12 @@ pub struct CalculatorState {
     pub evaluated: Option<String>,
     pub error: Option<String>,
     pub fresh: bool,
+    /// Newest calculation first; capped at `CALC_HISTORY_MAX`.
+    pub history: Vec<CalcHistoryEntry>,
+    /// First history entry shown in the side panel; 0 shows the newest rows.
+    pub history_scroll: usize,
+    /// Pending serial log line from the last evaluation.
+    event: Option<String>,
 }
 
 impl CalculatorState {
@@ -1214,6 +1242,17 @@ impl CalculatorState {
         match calc::evaluate(&self.expr) {
             Ok(value) => {
                 let formatted = calc::format_result(value);
+                let entry = CalcHistoryEntry {
+                    expr: self.expr.clone(),
+                    result: formatted.clone(),
+                };
+                self.event = Some(format!(
+                    "RUSTYOS_CALC_EVAL expr={} result={formatted}",
+                    entry.expr
+                ));
+                self.history.insert(0, entry);
+                self.history.truncate(CALC_HISTORY_MAX);
+                self.history_scroll = 0;
                 self.evaluated = Some(self.expr.clone());
                 self.expr = formatted.clone();
                 self.result = Some(formatted);
@@ -1235,7 +1274,9 @@ impl CalculatorState {
     pub fn press(&mut self, label: &str) -> bool {
         match label {
             "AC" => {
+                let history = std::mem::take(&mut self.history);
                 *self = Self::new();
+                self.history = history;
                 true
             }
             "DEL" => {
@@ -1252,6 +1293,8 @@ impl CalculatorState {
                     false
                 }
             }
+            // Pressing = again on a fresh result must not add `12 = 12`.
+            "=" if self.fresh => false,
             "=" => self.evaluate_now(),
             "+/-" => {
                 if self.fresh {
@@ -1282,6 +1325,460 @@ impl CalculatorState {
                 self.append_token(ch)
             }
         }
+    }
+
+    /// Return and clear the pending evaluation serial marker.
+    pub fn take_event(&mut self) -> Option<String> {
+        self.event.take()
+    }
+
+    /// Scroll the history panel by `delta` wheel steps (positive is up, toward
+    /// newer entries). Returns true when the first visible entry changes.
+    pub fn scroll_history(&mut self, delta: i32, visible: usize) -> bool {
+        let max_scroll = self.history.len().saturating_sub(visible.max(1));
+        let next = if delta > 0 {
+            self.history_scroll
+                .saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            (self.history_scroll + delta.unsigned_abs() as usize).min(max_scroll)
+        };
+        if next == self.history_scroll {
+            false
+        } else {
+            self.history_scroll = next;
+            true
+        }
+    }
+
+    /// Put a saved result back in the display so it can be reused.
+    pub fn recall_history(&mut self, index: usize) -> Option<String> {
+        let entry = self.history.get(index)?.clone();
+        self.expr = entry.result.clone();
+        self.result = Some(entry.result.clone());
+        self.evaluated = None;
+        self.error = None;
+        self.fresh = true;
+        Some(format!(
+            "RUSTYOS_CALC_HISTORY_RECALL index={index} value={} count={}",
+            entry.result,
+            self.history.len()
+        ))
+    }
+
+    pub fn clear_history(&mut self) -> Option<String> {
+        if self.history.is_empty() {
+            return None;
+        }
+        self.history.clear();
+        self.history_scroll = 0;
+        Some("RUSTYOS_CALC_HISTORY_CLEARED".to_string())
+    }
+}
+
+// ---------- Clock (stopwatch and timer) ----------
+
+pub const CLOCK_TIMER_MIN_MINUTES: u64 = 1;
+pub const CLOCK_TIMER_MAX_MINUTES: u64 = 60;
+pub const CLOCK_TIMER_DEFAULT_MINUTES: u64 = 5;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StopwatchState {
+    pub running: bool,
+    pub started_ms: u64,
+    pub accumulated_ms: u64,
+}
+
+impl StopwatchState {
+    pub fn elapsed_ms(&self, now_ms: u64) -> u64 {
+        if self.running {
+            self.accumulated_ms
+                .saturating_add(now_ms.saturating_sub(self.started_ms))
+        } else {
+            self.accumulated_ms
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimerState {
+    pub running: bool,
+    pub finished: bool,
+    pub duration_ms: u64,
+    /// Time left when the timer was last started or paused.
+    pub base_remaining_ms: u64,
+    pub started_ms: u64,
+}
+
+impl TimerState {
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        if self.running {
+            self.base_remaining_ms
+                .saturating_sub(now_ms.saturating_sub(self.started_ms))
+        } else {
+            self.base_remaining_ms
+        }
+    }
+
+    pub fn duration_secs(&self) -> u64 {
+        self.duration_ms / 1000
+    }
+}
+
+/// Format elapsed stopwatch time as `MM:SS` or `H:MM:SS`.
+pub fn format_stopwatch(ms: u64) -> String {
+    let total = ms / 1000;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Format a countdown with whole seconds rounded up, so `05:00` shows until
+/// the timer actually finishes.
+pub fn format_timer(ms: u64) -> String {
+    let secs = ms.div_ceil(1000);
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+/// State of the Clock app: local time, stopwatch, and countdown timer.
+/// Times use a monotonic millisecond clock supplied by the caller.
+#[derive(Clone, Debug)]
+pub struct ClockState {
+    pub now_ms: u64,
+    pub unix_secs: u64,
+    pub stopwatch: StopwatchState,
+    pub timer: TimerState,
+    pub status: String,
+}
+
+impl ClockState {
+    pub fn new(now_ms: u64, unix_secs: u64) -> Self {
+        let duration_ms = CLOCK_TIMER_DEFAULT_MINUTES * 60_000;
+        Self {
+            now_ms,
+            unix_secs,
+            stopwatch: StopwatchState::default(),
+            timer: TimerState {
+                running: false,
+                finished: false,
+                duration_ms,
+                base_remaining_ms: duration_ms,
+                started_ms: now_ms,
+            },
+            status: "Ready".to_string(),
+        }
+    }
+
+    /// Update the wall-clock seconds used by the header. Returns true on change.
+    pub fn set_unix(&mut self, unix_secs: u64) -> bool {
+        if self.unix_secs == unix_secs {
+            false
+        } else {
+            self.unix_secs = unix_secs;
+            true
+        }
+    }
+
+    pub fn needs_tick(&self) -> bool {
+        self.stopwatch.running || self.timer.running
+    }
+
+    pub fn stopwatch_elapsed_ms(&self) -> u64 {
+        self.stopwatch.elapsed_ms(self.now_ms)
+    }
+
+    pub fn stopwatch_seconds(&self) -> u64 {
+        self.stopwatch_elapsed_ms() / 1000
+    }
+
+    pub fn timer_remaining_ms(&self) -> u64 {
+        self.timer.remaining_ms(self.now_ms)
+    }
+
+    pub fn timer_seconds(&self) -> u64 {
+        self.timer_remaining_ms().div_ceil(1000)
+    }
+
+    fn refresh_status(&mut self) {
+        self.status = if self.timer.finished {
+            "Time's up!".to_string()
+        } else if self.timer.running && self.stopwatch.running {
+            "Stopwatch and timer running".to_string()
+        } else if self.timer.running {
+            "Timer running".to_string()
+        } else if self.stopwatch.running {
+            "Stopwatch running".to_string()
+        } else if self.stopwatch.accumulated_ms > 0
+            || self.timer.base_remaining_ms != self.timer.duration_ms
+        {
+            "Paused".to_string()
+        } else {
+            "Ready".to_string()
+        };
+    }
+
+    /// Move the live clock forward. Returns a marker when the timer finishes.
+    pub fn advance(&mut self, now_ms: u64) -> Option<String> {
+        if now_ms > self.now_ms {
+            self.now_ms = now_ms;
+        }
+        if self.timer.running && self.timer.remaining_ms(self.now_ms) == 0 {
+            self.timer.running = false;
+            self.timer.finished = true;
+            self.timer.base_remaining_ms = 0;
+            self.refresh_status();
+            return Some("RUSTYOS_CLOCK_TIMER_DONE".to_string());
+        }
+        None
+    }
+
+    /// Advance from the session loop. Redraw only when a displayed second or
+    /// the finished state changes, so a 250 ms wake does not redraw every time.
+    pub fn tick(&mut self, now_ms: u64) -> (Option<String>, bool) {
+        if !self.needs_tick() {
+            return (None, false);
+        }
+        let before = (
+            self.stopwatch_seconds(),
+            self.timer_seconds(),
+            self.timer.finished,
+        );
+        let marker = self.advance(now_ms);
+        let after = (
+            self.stopwatch_seconds(),
+            self.timer_seconds(),
+            self.timer.finished,
+        );
+        (marker, before != after)
+    }
+
+    pub fn toggle_stopwatch(&mut self, now_ms: u64) -> String {
+        self.advance(now_ms);
+        if self.stopwatch.running {
+            self.stopwatch.accumulated_ms = self.stopwatch.elapsed_ms(now_ms);
+            self.stopwatch.running = false;
+            self.refresh_status();
+            format!(
+                "RUSTYOS_CLOCK_STOPWATCH state=paused elapsed_ms={}",
+                self.stopwatch.accumulated_ms
+            )
+        } else {
+            self.stopwatch.started_ms = now_ms;
+            self.stopwatch.running = true;
+            self.refresh_status();
+            format!(
+                "RUSTYOS_CLOCK_STOPWATCH state=started elapsed_ms={}",
+                self.stopwatch.accumulated_ms
+            )
+        }
+    }
+
+    pub fn reset_stopwatch(&mut self, now_ms: u64) -> String {
+        self.advance(now_ms);
+        self.stopwatch = StopwatchState::default();
+        self.refresh_status();
+        "RUSTYOS_CLOCK_STOPWATCH state=reset elapsed_ms=0".to_string()
+    }
+
+    /// Add or remove whole minutes while the timer is not running.
+    pub fn adjust_timer(&mut self, delta_minutes: i64, now_ms: u64) -> Option<String> {
+        self.advance(now_ms);
+        if self.timer.running {
+            return None;
+        }
+        let current = self.timer.duration_ms / 60_000;
+        let next = (current as i64 + delta_minutes).clamp(
+            CLOCK_TIMER_MIN_MINUTES as i64,
+            CLOCK_TIMER_MAX_MINUTES as i64,
+        ) as u64;
+        if next == current {
+            return None;
+        }
+        let duration_ms = next * 60_000;
+        self.timer.duration_ms = duration_ms;
+        self.timer.base_remaining_ms = duration_ms;
+        self.timer.finished = false;
+        self.refresh_status();
+        Some(format!(
+            "RUSTYOS_CLOCK_TIMER action=adjust duration_s={}",
+            next * 60
+        ))
+    }
+
+    pub fn toggle_timer(&mut self, now_ms: u64) -> String {
+        self.advance(now_ms);
+        if self.timer.running {
+            self.timer.base_remaining_ms = self.timer.remaining_ms(now_ms);
+            self.timer.running = false;
+            self.refresh_status();
+            return format!(
+                "RUSTYOS_CLOCK_TIMER state=paused remaining_ms={}",
+                self.timer.base_remaining_ms
+            );
+        }
+        if self.timer.finished || self.timer.base_remaining_ms == 0 {
+            self.timer.base_remaining_ms = self.timer.duration_ms;
+            self.timer.finished = false;
+        }
+        self.timer.started_ms = now_ms;
+        self.timer.running = true;
+        self.refresh_status();
+        format!(
+            "RUSTYOS_CLOCK_TIMER state=started duration_s={} remaining_ms={}",
+            self.timer.duration_secs(),
+            self.timer.base_remaining_ms
+        )
+    }
+
+    pub fn reset_timer(&mut self, now_ms: u64) -> String {
+        self.advance(now_ms);
+        self.timer.running = false;
+        self.timer.finished = false;
+        self.timer.base_remaining_ms = self.timer.duration_ms;
+        self.refresh_status();
+        format!(
+            "RUSTYOS_CLOCK_TIMER state=reset duration_s={}",
+            self.timer.duration_secs()
+        )
+    }
+}
+
+// ---------- Preview (PNG image viewer) ----------
+
+/// Largest image file Preview accepts; matches the app-sandbox read cap.
+pub const PREVIEW_MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewZoom {
+    Fit,
+    Percent(u32),
+}
+
+impl PreviewZoom {
+    pub const STEPS: [PreviewZoom; 4] = [
+        PreviewZoom::Fit,
+        PreviewZoom::Percent(50),
+        PreviewZoom::Percent(100),
+        PreviewZoom::Percent(200),
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            PreviewZoom::Fit => "Fit".to_string(),
+            PreviewZoom::Percent(percent) => format!("{percent}%"),
+        }
+    }
+
+    /// Short id used in serial markers (`fit`, `50`, `100`, `200`).
+    pub fn id(self) -> &'static str {
+        match self {
+            PreviewZoom::Fit => "fit",
+            PreviewZoom::Percent(50) => "50",
+            PreviewZoom::Percent(100) => "100",
+            PreviewZoom::Percent(200) => "200",
+            PreviewZoom::Percent(_) => "custom",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::STEPS
+            .iter()
+            .position(|step| *step == self)
+            .unwrap_or(0)
+    }
+
+    /// From Fit, zoom in goes straight to 100%; finer steps follow.
+    pub fn zoom_in(self) -> Self {
+        if self == PreviewZoom::Fit {
+            PreviewZoom::Percent(100)
+        } else {
+            Self::STEPS[(self.index() + 1).min(Self::STEPS.len() - 1)]
+        }
+    }
+
+    /// From Fit, zoom out stays at Fit.
+    pub fn zoom_out(self) -> Self {
+        if self == PreviewZoom::Fit {
+            PreviewZoom::Fit
+        } else {
+            Self::STEPS[self.index().saturating_sub(1)]
+        }
+    }
+}
+
+/// State of the Preview app. Images are decoded once when opened; zoom
+/// changes only affect drawing.
+#[derive(Clone, Debug)]
+pub struct PreviewState {
+    pub path: Option<PathBuf>,
+    pub file_name: String,
+    pub image: Option<glass_render::Canvas>,
+    pub zoom: PreviewZoom,
+}
+
+impl PreviewState {
+    pub fn empty() -> Self {
+        Self {
+            path: None,
+            file_name: String::new(),
+            image: None,
+            zoom: PreviewZoom::Fit,
+        }
+    }
+
+    /// Decode PNG bytes read from `path` and build a Preview state.
+    pub fn open(path: PathBuf, bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > PREVIEW_MAX_FILE_BYTES {
+            return Err(format!(
+                "file is too large ({} bytes; limit {PREVIEW_MAX_FILE_BYTES})",
+                bytes.len()
+            ));
+        }
+        let image = glass_render::Canvas::load_png_bytes(bytes)?;
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        Ok(Self {
+            path: Some(path),
+            file_name,
+            image: Some(image),
+            zoom: PreviewZoom::Fit,
+        })
+    }
+
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        self.image
+            .as_ref()
+            .map(|image| (image.width(), image.height()))
+    }
+
+    pub fn zoom_label(&self) -> String {
+        self.zoom.label()
+    }
+
+    fn set_zoom(&mut self, zoom: PreviewZoom) -> Option<String> {
+        if self.image.is_none() || self.zoom == zoom {
+            return None;
+        }
+        self.zoom = zoom;
+        Some(format!("RUSTYOS_PREVIEW_ZOOM zoom={}", zoom.id()))
+    }
+
+    pub fn zoom_in(&mut self) -> Option<String> {
+        self.set_zoom(self.zoom.zoom_in())
+    }
+
+    pub fn zoom_out(&mut self) -> Option<String> {
+        self.set_zoom(self.zoom.zoom_out())
+    }
+
+    pub fn reset_zoom(&mut self) -> Option<String> {
+        self.set_zoom(PreviewZoom::Fit)
     }
 }
 
@@ -1948,6 +2445,8 @@ pub enum AppState {
     Activity(MonitorState),
     Installer(InstallerState),
     Reminders(RemindersState),
+    Clock(ClockState),
+    Preview(PreviewState),
 }
 
 impl AppState {
@@ -1963,6 +2462,8 @@ impl AppState {
             AppState::Activity(_) => AppKind::Activity,
             AppState::Installer(_) => AppKind::Installer,
             AppState::Reminders(_) => AppKind::Reminders,
+            AppState::Clock(_) => AppKind::Clock,
+            AppState::Preview(_) => AppKind::Preview,
         }
     }
 }
@@ -2102,12 +2603,14 @@ mod tests {
 
     #[test]
     fn app_count_matches_builtin_list() {
-        assert_eq!(APP_COUNT, 10);
+        assert_eq!(APP_COUNT, 12);
         assert_eq!(AppKind::ALL.len(), APP_COUNT);
         assert_eq!(AppKind::ALL[6], AppKind::Calendar);
         assert_eq!(AppKind::ALL[7], AppKind::Activity);
         assert_eq!(AppKind::ALL[8], AppKind::Installer);
         assert_eq!(AppKind::ALL[9], AppKind::Reminders);
+        assert_eq!(AppKind::ALL[10], AppKind::Clock);
+        assert_eq!(AppKind::ALL[11], AppKind::Preview);
         assert_eq!(AppKind::Installer.id(), "installer");
         assert_eq!(AppKind::Installer.name(), "App Installer");
         assert_eq!(AppKind::Installer.icon(), AppIcon::Installer);
@@ -2116,6 +2619,239 @@ mod tests {
         assert_eq!(AppKind::Reminders.name(), "Reminders");
         assert_eq!(AppKind::Reminders.icon(), AppIcon::Reminders);
         assert_eq!(AppKind::Reminders.dock_index(), 9);
+        assert_eq!(AppKind::Clock.id(), "clock");
+        assert_eq!(AppKind::Clock.name(), "Clock");
+        assert_eq!(AppKind::Clock.icon(), AppIcon::Clock);
+        assert_eq!(AppKind::Clock.dock_index(), 10);
+        assert_eq!(AppKind::Preview.id(), "preview");
+        assert_eq!(AppKind::Preview.name(), "Preview");
+        assert_eq!(AppKind::Preview.icon(), AppIcon::Preview);
+        assert_eq!(AppKind::Preview.dock_index(), 11);
+        assert_eq!(filter_apps("clo"), vec![AppKind::Clock]);
+        assert_eq!(filter_apps("prev"), vec![AppKind::Preview]);
+    }
+
+    #[test]
+    fn calculator_history_records_recalls_and_clears() {
+        let mut c = CalculatorState::new();
+        for ch in "6*7".chars() {
+            c.press(&ch.to_string());
+        }
+        c.press("=");
+        assert_eq!(
+            c.history,
+            vec![CalcHistoryEntry {
+                expr: "6*7".to_string(),
+                result: "42".to_string()
+            }]
+        );
+        assert_eq!(
+            c.take_event().as_deref(),
+            Some("RUSTYOS_CALC_EVAL expr=6*7 result=42")
+        );
+        // A repeated = on a fresh result is a no-op, not a `42 = 42` entry.
+        assert!(!c.press("="));
+        assert_eq!(c.history.len(), 1);
+        assert_eq!(c.display(), "42");
+        assert!(c.take_event().is_none());
+        // AC clears the entry but keeps the history list.
+        c.press("AC");
+        assert_eq!(c.history.len(), 1);
+        assert_eq!(c.display(), "0");
+        for ch in "2+2".chars() {
+            c.press(&ch.to_string());
+        }
+        c.press("=");
+        assert_eq!(c.history.len(), 2);
+        assert_eq!(c.history[0].result, "4");
+        assert_eq!(
+            c.take_event().as_deref(),
+            Some("RUSTYOS_CALC_EVAL expr=2+2 result=4")
+        );
+        let marker = c.recall_history(1).unwrap();
+        assert_eq!(
+            marker,
+            "RUSTYOS_CALC_HISTORY_RECALL index=1 value=42 count=2"
+        );
+        assert_eq!(c.display(), "42");
+        assert!(
+            c.take_event().is_none(),
+            "recall markers are returned once, not stored"
+        );
+        assert!(c.recall_history(9).is_none());
+        assert_eq!(
+            c.clear_history().as_deref(),
+            Some("RUSTYOS_CALC_HISTORY_CLEARED")
+        );
+        assert!(c.take_event().is_none());
+        assert!(c.history.is_empty());
+        assert!(c.clear_history().is_none());
+        // The list is capped, newest first.
+        for value in 1..=CALC_HISTORY_MAX + 5 {
+            for ch in value.to_string().chars() {
+                c.press(&ch.to_string());
+            }
+            c.press("=");
+            c.press("AC");
+        }
+        assert_eq!(c.history.len(), CALC_HISTORY_MAX);
+        assert_eq!(c.history[0].result, (CALC_HISTORY_MAX + 5).to_string());
+    }
+
+    #[test]
+    fn calculator_history_scrolls_through_older_entries() {
+        let mut c = CalculatorState::new();
+        for value in 1..=10 {
+            for ch in value.to_string().chars() {
+                c.press(&ch.to_string());
+            }
+            c.press("=");
+        }
+        assert_eq!(c.history.len(), 10);
+        assert!(!c.scroll_history(1, 6), "already at the newest rows");
+        assert!(c.scroll_history(-2, 6));
+        assert_eq!(c.history_scroll, 2);
+        assert!(c.scroll_history(-99, 6));
+        assert_eq!(c.history_scroll, 4, "clamped to entry 4..=9");
+        assert!(!c.scroll_history(-1, 6));
+        assert!(c.scroll_history(3, 6));
+        assert_eq!(c.history_scroll, 1);
+        // A new evaluation returns the panel to the newest entry.
+        c.press("7");
+        c.press("=");
+        assert_eq!(c.history_scroll, 0);
+        assert_eq!(c.history.len(), 11);
+        // Clearing resets the scroll offset too.
+        c.scroll_history(-3, 6);
+        c.clear_history();
+        assert_eq!(c.history_scroll, 0);
+    }
+
+    #[test]
+    fn clock_state_tracks_stopwatch_and_timer_countdown() {
+        let mut clock = ClockState::new(1_000, 1_797_630_000);
+        assert!(!clock.needs_tick());
+        assert_eq!(format_stopwatch(0), "00:00");
+        assert_eq!(format_stopwatch(3_661_000), "1:01:01");
+        assert_eq!(format_timer(300_000), "05:00");
+        assert_eq!(format_timer(1), "00:01");
+        assert_eq!(format_timer(0), "00:00");
+
+        let marker = clock.toggle_stopwatch(1_000);
+        assert!(marker.contains("state=started"), "{marker}");
+        assert!(clock.needs_tick());
+        let (marker, redraw) = clock.tick(2_500);
+        assert!(marker.is_none());
+        assert!(redraw, "a new displayed second redraws");
+        assert_eq!(clock.stopwatch_seconds(), 1);
+        assert!(!clock.tick(2_600).1, "same second does not redraw");
+        let marker = clock.toggle_stopwatch(3_000);
+        assert!(marker.contains("state=paused"), "{marker}");
+        assert!(marker.contains("elapsed_ms=2000"), "{marker}");
+        assert!(!clock.stopwatch.running);
+        assert!(!clock.needs_tick());
+        clock.reset_stopwatch(3_100);
+        assert_eq!(clock.stopwatch_elapsed_ms(), 0);
+        assert_eq!(clock.status, "Ready");
+
+        // Timer: adjust, start, pause, resume, finish, restart, reset.
+        assert_eq!(clock.timer.duration_secs(), 300);
+        let marker = clock.adjust_timer(1, 3_200).unwrap();
+        assert!(marker.contains("duration_s=360"), "{marker}");
+        let marker = clock.toggle_timer(3_300);
+        assert!(marker.contains("state=started duration_s=360"), "{marker}");
+        assert!(
+            clock.adjust_timer(1, 3_400).is_none(),
+            "locked while running"
+        );
+        let (marker, redraw) = clock.tick(3_300 + 60_000);
+        assert!(marker.is_none());
+        assert!(redraw);
+        assert_eq!(format_timer(clock.timer_remaining_ms()), "05:00");
+        let marker = clock.toggle_timer(3_300 + 60_000);
+        assert!(
+            marker.contains("state=paused remaining_ms=300000"),
+            "{marker}"
+        );
+        let marker = clock.toggle_timer(3_300 + 70_000);
+        assert!(marker.contains("state=started duration_s=360"), "{marker}");
+        let (marker, redraw) = clock.tick(3_300 + 70_000 + 300_000);
+        assert_eq!(marker.as_deref(), Some("RUSTYOS_CLOCK_TIMER_DONE"));
+        assert!(redraw);
+        assert!(clock.timer.finished && !clock.timer.running);
+        assert_eq!(clock.status, "Time's up!");
+        assert_eq!(format_timer(clock.timer_remaining_ms()), "00:00");
+        assert!(!clock.needs_tick());
+        let marker = clock.toggle_timer(500_000);
+        assert!(marker.contains("state=started duration_s=360"), "{marker}");
+        assert_eq!(
+            clock.timer_remaining_ms(),
+            360_000,
+            "restart runs the full duration"
+        );
+        clock.reset_timer(500_100);
+        assert!(!clock.timer.running && !clock.timer.finished);
+        assert_eq!(clock.timer_remaining_ms(), 360_000);
+        // Adjust clamps to one minute at the low end and stays there.
+        assert!(clock.adjust_timer(-100, 500_200).is_some());
+        assert_eq!(clock.timer.duration_secs(), 60);
+        assert!(clock.adjust_timer(-1, 500_300).is_none());
+        for _ in 0..100 {
+            clock.adjust_timer(10, 500_400);
+        }
+        assert_eq!(clock.timer.duration_secs(), CLOCK_TIMER_MAX_MINUTES * 60);
+        assert!(clock.adjust_timer(1, 500_500).is_none());
+        assert!(clock.set_unix(1_797_630_060));
+        assert!(!clock.set_unix(1_797_630_060));
+    }
+
+    #[test]
+    fn preview_state_opens_png_and_steps_zoom() {
+        let canvas = glass_render::Canvas::new(64, 40, design_tokens::Color::hex(0x3366CC));
+        let bytes = canvas.encode_png().unwrap();
+        let path = PathBuf::from("/home/rusty/Pictures/Shot.png");
+        let mut preview = PreviewState::open(path, &bytes).unwrap();
+        assert_eq!(preview.dimensions(), Some((64, 40)));
+        assert_eq!(preview.file_name, "Shot.png");
+        assert_eq!(preview.zoom_label(), "Fit");
+        assert!(preview.zoom_out().is_none(), "Fit is the lowest zoom step");
+        assert_eq!(
+            preview.zoom_in().as_deref(),
+            Some("RUSTYOS_PREVIEW_ZOOM zoom=100")
+        );
+        assert_eq!(
+            preview.zoom_in().as_deref(),
+            Some("RUSTYOS_PREVIEW_ZOOM zoom=200")
+        );
+        assert!(preview.zoom_in().is_none(), "200% is the top zoom step");
+        assert_eq!(
+            preview.zoom_out().as_deref(),
+            Some("RUSTYOS_PREVIEW_ZOOM zoom=100")
+        );
+        assert_eq!(
+            preview.zoom_out().as_deref(),
+            Some("RUSTYOS_PREVIEW_ZOOM zoom=50")
+        );
+        assert_eq!(
+            preview.zoom_out().as_deref(),
+            Some("RUSTYOS_PREVIEW_ZOOM zoom=fit")
+        );
+        assert!(preview.zoom_out().is_none());
+        preview.zoom_in();
+        assert_eq!(
+            preview.reset_zoom().as_deref(),
+            Some("RUSTYOS_PREVIEW_ZOOM zoom=fit")
+        );
+        assert!(preview.reset_zoom().is_none());
+        assert!(PreviewState::open(PathBuf::from("bad.png"), b"not a png").is_err());
+        assert!(
+            PreviewState::open(PathBuf::from("big.png"), &[0u8; PREVIEW_MAX_FILE_BYTES + 1])
+                .is_err()
+        );
+        let mut empty = PreviewState::empty();
+        assert!(empty.dimensions().is_none());
+        assert!(empty.zoom_in().is_none());
+        assert!(empty.reset_zoom().is_none());
     }
 
     #[test]

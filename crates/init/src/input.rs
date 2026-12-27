@@ -199,14 +199,17 @@ pub fn map_key_code(code: u16, shift: bool, caps_lock: bool, ctrl: bool, alt: bo
 }
 
 /// Apply the desktop-level rule for characters typed with Ctrl/Alt held: the
-/// shell ignores Ctrl/Alt characters except Ctrl+S, Ctrl+C, Ctrl+L, which are
-/// delivered with their modifier flags attached.
+/// shell ignores Ctrl/Alt characters except Ctrl+S, Ctrl+C, Ctrl+L, and
+/// Alt+Tab window switching, which are delivered with their modifier flags.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn key_for_event(code: u16, mods: Modifiers, shift: bool, caps_lock: bool) -> Option<Key> {
     if code == ev::key::BACKSPACE || code == ev::key::ENTER || code == ev::key::KPENTER {
         return map_key_code(code, false, false, mods.ctrl, mods.alt);
     }
     if mods.alt {
+        if code == ev::key::TAB {
+            return Some(Key::Tab);
+        }
         return None;
     }
     map_key_code(code, shift, caps_lock, mods.ctrl, mods.alt)
@@ -568,6 +571,12 @@ mod tests {
             alt: true,
         };
         assert_eq!(key_for_event(k::S, alt, false, false), None);
+        assert_eq!(key_for_event(k::TAB, alt, false, false), Some(Key::Tab));
+        let alt_shift = Modifiers { shift: true, ..alt };
+        assert_eq!(
+            key_for_event(k::TAB, alt_shift, true, false),
+            Some(Key::Tab)
+        );
     }
 
     #[test]

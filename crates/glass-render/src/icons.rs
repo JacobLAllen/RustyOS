@@ -23,6 +23,8 @@ pub enum AppIcon {
     Calendar,
     Installer,
     Reminders,
+    Clock,
+    Preview,
     Trash,
 }
 
@@ -41,6 +43,8 @@ impl AppIcon {
             AppIcon::Calendar => theme.icons.calendar,
             AppIcon::Installer => theme.icons.installer,
             AppIcon::Reminders => theme.icons.reminders,
+            AppIcon::Clock => theme.icons.clock,
+            AppIcon::Preview => theme.icons.preview,
             AppIcon::Trash => theme.icons.trash,
         }
     }
@@ -421,6 +425,49 @@ fn draw_app_glyph(
                 canvas.draw_line(cx - s * 0.05, row_y, cx + s * 0.21, row_y, s * 0.046, ink);
             }
             canvas.fill_circle(cx - s * 0.17, cy - row, s * 0.036, ink);
+        }
+        AppIcon::Clock => {
+            // Round clock face with hour and minute hands.
+            canvas.stroke_circle(cx, cy, s * 0.27, s * 0.052, ink);
+            canvas.draw_line(cx, cy, cx, cy - s * 0.17, s * 0.052, ink);
+            canvas.draw_line(cx, cy, cx + s * 0.13, cy + s * 0.08, s * 0.046, ink);
+            canvas.fill_circle(cx, cy, s * 0.04, ink);
+        }
+        AppIcon::Preview => {
+            // Magnifying glass with a small picture peak inside the lens.
+            canvas.stroke_circle(cx - s * 0.04, cy - s * 0.04, s * 0.2, s * 0.05, ink);
+            canvas.draw_line(
+                cx + s * 0.1,
+                cy + s * 0.1,
+                cx + s * 0.27,
+                cy + s * 0.27,
+                s * 0.062,
+                ink,
+            );
+            canvas.draw_line(
+                cx - s * 0.15,
+                cy + s * 0.03,
+                cx - s * 0.06,
+                cy - s * 0.08,
+                s * 0.04,
+                ink,
+            );
+            canvas.draw_line(
+                cx - s * 0.06,
+                cy - s * 0.08,
+                cx + s * 0.01,
+                cy - s * 0.01,
+                s * 0.04,
+                ink,
+            );
+            canvas.draw_line(
+                cx + s * 0.01,
+                cy - s * 0.01,
+                cx + s * 0.07,
+                cy - s * 0.05,
+                s * 0.04,
+                ink,
+            );
         }
         AppIcon::Trash => {
             let t = s * 0.048;

@@ -169,14 +169,20 @@ pub fn list_dir(path: &Path) -> Result<Vec<FileEntryItem>, String> {
     Ok(entries)
 }
 
-/// Read a UTF-8 text file through a profile whose rules allow reading it.
-pub fn read_text(profile: &str, path: &Path) -> Result<String, String> {
+/// Read raw bytes (for example a PNG image) through a profile whose rules
+/// allow reading the path. The helper caps reads at 4 MiB.
+pub fn read_bytes(profile: &str, path: &Path) -> Result<Vec<u8>, String> {
     if !helper_available() {
-        return fs::read_to_string(path).map_err(|error| error.to_string());
+        return fs::read(path).map_err(|error| error.to_string());
     }
     let path_text = path.to_string_lossy().to_string();
-    let stdout = run_helper_output(profile, &["--read", &path_text])?;
-    String::from_utf8(stdout).map_err(|_| "not valid UTF-8 text".to_string())
+    run_helper_output(profile, &["--read", &path_text])
+}
+
+/// Read a UTF-8 text file through a profile whose rules allow reading it.
+pub fn read_text(profile: &str, path: &Path) -> Result<String, String> {
+    let bytes = read_bytes(profile, path)?;
+    String::from_utf8(bytes).map_err(|_| "not valid UTF-8 text".to_string())
 }
 
 /// Create a directory (and missing parents) through the `files` profile.
