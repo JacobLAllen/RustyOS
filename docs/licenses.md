@@ -71,13 +71,21 @@ Direct dependencies are pinned in `Cargo.lock`. `deny.toml` enforces the
 license allow list, bans, advisories, and registry policy; `cargo deny check`
 passed on 2026-12-18 with cargo-deny 0.22.3 (advisories, bans, licenses, and
 sources all ok), before `ruzstd` and `twox-hash` (both MIT) were added.
-Rerun `cargo deny check` for the current lockfile.
+`cargo deny check licenses` passed on 2026-12-27 with the image crates and
+their transitive dependencies in the lockfile; rerun the full `cargo deny
+check` for advisories, bans, and sources on the current lockfile.
 
 | Crate | Version | License |
 |---|---|---|
 | sha2 (also used by the lock-screen password hashing) | 0.10.x | MIT OR Apache-2.0 |
 | fontdue | 0.9.x | MIT OR Apache-2.0 OR Zlib |
 | png | 0.17.x | MIT OR Apache-2.0 |
+| jpeg-decoder (JPEG decode in Preview) | 0.3.2 | MIT OR Apache-2.0 |
+| gif (GIF first-frame decode in Preview) | 0.14.2 | MIT OR Apache-2.0 |
+| image-webp (WebP decode in Preview) | 0.2.5 | MIT OR Apache-2.0 |
+| byteorder-lite (transitive for image-webp) | 0.1.0 | Unlicense OR MIT |
+| quick-error (transitive for image-webp) | 2.0.1 | MIT OR Apache-2.0 |
+| weezl (transitive for gif and image-webp) | 0.1.12 | MIT OR Apache-2.0 |
 | libc | 0.2.x | MIT OR Apache-2.0 |
 | flate2 | 1.x | MIT OR Apache-2.0 |
 | ruzstd (zstd decoder for `.deb`/`.rpm` payloads) | 0.9.x | MIT |

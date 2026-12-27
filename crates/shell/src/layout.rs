@@ -247,6 +247,9 @@ pub struct FilesLayout {
     pub new_file: RectF,
     pub rename: RectF,
     pub trash: RectF,
+    pub copy: RectF,
+    pub cut: RectF,
+    pub paste: RectF,
     pub prompt: RectF,
 }
 
@@ -273,6 +276,9 @@ pub fn files_layout(inner: RectF) -> FilesLayout {
     let new_file = RectF::new(inner.x + 10.0, action_y, 70.0, 22.0);
     let rename = RectF::new(new_file.right() + 6.0, action_y, 64.0, 22.0);
     let trash = RectF::new(rename.right() + 6.0, action_y, 58.0, 22.0);
+    let copy = RectF::new(trash.right() + 6.0, action_y, 46.0, 22.0);
+    let cut = RectF::new(copy.right() + 6.0, action_y, 40.0, 22.0);
+    let paste = RectF::new(cut.right() + 6.0, action_y, 50.0, 22.0);
     let prompt = RectF::new(
         inner.x + 10.0,
         inner.bottom() - 36.0,
@@ -291,6 +297,9 @@ pub fn files_layout(inner: RectF) -> FilesLayout {
         new_file,
         rename,
         trash,
+        copy,
+        cut,
+        paste,
         prompt,
     }
 }
@@ -457,6 +466,8 @@ pub struct PreviewLayout {
     pub zoom_out: RectF,
     pub fit: RectF,
     pub zoom_in: RectF,
+    pub rotate: RectF,
+    pub slideshow: RectF,
     pub area: RectF,
 }
 
@@ -466,6 +477,8 @@ pub fn preview_layout(inner: RectF) -> PreviewLayout {
     let zoom_in = RectF::new(inner.right() - pad - 36.0, inner.y + 14.0, 36.0, btn_h);
     let fit = RectF::new(zoom_in.x - 8.0 - 54.0, inner.y + 14.0, 54.0, btn_h);
     let zoom_out = RectF::new(fit.x - 8.0 - 36.0, inner.y + 14.0, 36.0, btn_h);
+    let slideshow = RectF::new(zoom_out.x - 10.0 - 76.0, inner.y + 14.0, 76.0, btn_h);
+    let rotate = RectF::new(slideshow.x - 6.0 - 52.0, inner.y + 14.0, 52.0, btn_h);
     let area = RectF::new(
         inner.x + pad,
         inner.y + 58.0,
@@ -476,6 +489,8 @@ pub fn preview_layout(inner: RectF) -> PreviewLayout {
         zoom_out,
         fit,
         zoom_in,
+        rotate,
+        slideshow,
         area,
     }
 }
@@ -935,14 +950,15 @@ pub enum AppMenuItem {
     Zoom,
     TileLeft,
     TileRight,
+    Fullscreen,
     Close,
 }
 
-pub fn app_menu_layout(anchor: RectF) -> (RectF, [(AppMenuItem, RectF); 5]) {
+pub fn app_menu_layout(anchor: RectF) -> (RectF, [(AppMenuItem, RectF); 6]) {
     let x = (anchor.x - 4.0).max(6.0);
     let y = MENU_BAR_H + 6.0;
     let w = 216.0;
-    let panel = RectF::new(x, y, w, 190.0);
+    let panel = RectF::new(x, y, w, 224.0);
     let item_w = w - 12.0;
     let items = [
         (
@@ -962,11 +978,84 @@ pub fn app_menu_layout(anchor: RectF) -> (RectF, [(AppMenuItem, RectF); 5]) {
             RectF::new(x + 6.0, y + 108.0, item_w, 32.0),
         ),
         (
+            AppMenuItem::Fullscreen,
+            RectF::new(x + 6.0, y + 142.0, item_w, 32.0),
+        ),
+        (
             AppMenuItem::Close,
-            RectF::new(x + 6.0, y + 152.0, item_w, 32.0),
+            RectF::new(x + 6.0, y + 186.0, item_w, 32.0),
         ),
     ];
     (panel, items)
+}
+
+// ---------- Notifications ----------
+
+pub const NOTIFICATION_VISIBLE: usize = 5;
+
+pub struct NotificationsLayout {
+    pub panel: RectF,
+    pub dnd_toggle: RectF,
+    pub clear: RectF,
+    pub rows: [RectF; NOTIFICATION_VISIBLE],
+    pub row_height: f32,
+}
+
+pub fn notifications_layout(width: u32) -> NotificationsLayout {
+    let panel_w = 330.0;
+    let panel = RectF::new(
+        (width as f32 - panel_w - 10.0).max(8.0),
+        MENU_BAR_H + 6.0,
+        panel_w,
+        318.0,
+    );
+    let dnd_toggle = RectF::new(panel.x + panel.w - 16.0 - 40.0, panel.y + 14.0, 40.0, 22.0);
+    let clear = RectF::new(panel.right() - 16.0 - 52.0, panel.y + 44.0, 52.0, 24.0);
+    let top = panel.y + 78.0;
+    let row_height = 46.0;
+    let zero = RectF::new(0.0, 0.0, 0.0, 0.0);
+    let mut rows = [zero; NOTIFICATION_VISIBLE];
+    for (index, row) in rows.iter_mut().enumerate() {
+        *row = RectF::new(
+            panel.x + 10.0,
+            top + index as f32 * row_height,
+            panel.w - 20.0,
+            row_height - 4.0,
+        );
+    }
+    NotificationsLayout {
+        panel,
+        dnd_toggle,
+        clear,
+        rows,
+        row_height,
+    }
+}
+
+// ---------- Alt+Tab switcher ----------
+
+pub fn alt_tab_layout(width: u32, height: u32, count: usize) -> (RectF, Vec<RectF>) {
+    let panel_w = 300.0_f32.min((width as f32 - 20.0).max(120.0));
+    let rows = count.clamp(1, 8);
+    let row_h = 36.0;
+    let panel_h = 44.0 + rows as f32 * row_h;
+    let panel = RectF::new(
+        (width as f32 - panel_w) * 0.5,
+        ((height as f32 - panel_h) * 0.5).max(MENU_BAR_H + 8.0),
+        panel_w,
+        panel_h,
+    );
+    let rects = (0..rows)
+        .map(|index| {
+            RectF::new(
+                panel.x + 8.0,
+                panel.y + 38.0 + index as f32 * row_h,
+                panel.w - 16.0,
+                row_h - 4.0,
+            )
+        })
+        .collect();
+    (panel, rects)
 }
 
 pub struct ControlCenterLayout {
@@ -1027,6 +1116,22 @@ pub struct LauncherLayout {
     pub panel: RectF,
     pub search: RectF,
     pub tiles: [RectF; APP_COUNT],
+}
+
+impl LauncherLayout {
+    pub fn result_capacity(&self) -> usize {
+        let top = self.search.bottom() + 12.0;
+        (((self.panel.bottom() - 12.0 - top) / 38.0).floor() as usize).max(1)
+    }
+
+    pub fn result_row(&self, index: usize) -> RectF {
+        RectF::new(
+            self.panel.x + 14.0,
+            self.search.bottom() + 12.0 + index as f32 * 38.0,
+            self.panel.w - 28.0,
+            34.0,
+        )
+    }
 }
 
 pub fn launcher_layout(width: u32, height: u32) -> LauncherLayout {

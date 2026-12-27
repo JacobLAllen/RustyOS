@@ -882,6 +882,217 @@ mod backup {
     }
 }
 
+/// Bounded copy and remove helpers for the `files` app-sandbox profile.
+/// Paths must be strict children of `/home/rusty`, and symlinks are refused so
+/// neither operation can walk out of the home tree.
+#[cfg(any(unix, test))]
+mod app_files {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    pub const HOME: &str = "/home/rusty";
+    pub const MAX_COPY_BYTES: u64 = 32 * 1024 * 1024;
+    pub const MAX_COPY_ENTRIES: usize = 512;
+    pub const MAX_REMOVE_ENTRIES: usize = 4096;
+
+    /// Validate a requested path and reject `..`, `.`, symlinked prefixes, and
+    /// the home root itself.
+    pub fn home_subpath(path: &str) -> Result<PathBuf, String> {
+        if path.contains('\0') {
+            return Err("path contains NUL".to_string());
+        }
+        let prefix = "/home/rusty/";
+        let Some(rest) = path.strip_prefix(prefix) else {
+            return Err(format!("refusing path outside {HOME}: {path}"));
+        };
+        let mut normalized = PathBuf::from(HOME);
+        let mut segments = 0usize;
+        for segment in rest.split('/') {
+            if segment.is_empty() {
+                continue;
+            }
+            if segment == "." || segment == ".." {
+                return Err(format!("refusing path with . or ..: {path}"));
+            }
+            let candidate = normalized.join(segment);
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing symlink in path: {}", candidate.display()));
+                }
+            }
+            normalized.push(segment);
+            segments += 1;
+        }
+        if segments == 0 {
+            return Err(format!("refusing to modify {HOME} itself"));
+        }
+        Ok(normalized)
+    }
+
+    struct CopyBudget {
+        bytes: u64,
+        entries: usize,
+    }
+
+    /// Copy one file or directory tree with a byte and entry budget. The target
+    /// must not exist, and the operation is rejected if the target is inside
+    /// the source. A failed copy removes any partial target.
+    pub fn copy_tree_bounded(
+        source: &Path,
+        target: &Path,
+        max_bytes: u64,
+        max_entries: usize,
+    ) -> Result<(), String> {
+        if fs::symlink_metadata(target).is_ok() {
+            return Err(format!("copy target exists: {}", target.display()));
+        }
+        let meta = fs::symlink_metadata(source)
+            .map_err(|err| format!("stat {}: {err}", source.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to copy symlink: {}", source.display()));
+        }
+        if target.starts_with(source) {
+            return Err(format!(
+                "copy target is inside the source: {} -> {}",
+                source.display(),
+                target.display()
+            ));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("mkdir {}: {err}", parent.display()))?;
+        }
+        let mut budget = CopyBudget {
+            bytes: 0,
+            entries: 0,
+        };
+        let result = copy_node(source, target, &meta, &mut budget, max_bytes, max_entries);
+        if result.is_err() {
+            let _ = remove_any(target);
+        }
+        result
+    }
+
+    fn copy_node(
+        source: &Path,
+        target: &Path,
+        meta: &fs::Metadata,
+        budget: &mut CopyBudget,
+        max_bytes: u64,
+        max_entries: usize,
+    ) -> Result<(), String> {
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            return Err(format!("refusing to copy symlink: {}", source.display()));
+        }
+        budget.entries += 1;
+        if budget.entries > max_entries {
+            return Err(format!("copy exceeds {max_entries} entries"));
+        }
+        if file_type.is_dir() {
+            fs::create_dir(target).map_err(|err| format!("mkdir {}: {err}", target.display()))?;
+            let mut children = Vec::new();
+            for entry in
+                fs::read_dir(source).map_err(|err| format!("read {}: {err}", source.display()))?
+            {
+                children.push(entry.map_err(|err| format!("read {}: {err}", source.display()))?);
+            }
+            children.sort_by_key(|entry| entry.file_name());
+            for entry in children {
+                let child_source = entry.path();
+                let child_target = target.join(entry.file_name());
+                let child_meta = fs::symlink_metadata(&child_source)
+                    .map_err(|err| format!("stat {}: {err}", child_source.display()))?;
+                copy_node(
+                    &child_source,
+                    &child_target,
+                    &child_meta,
+                    budget,
+                    max_bytes,
+                    max_entries,
+                )?;
+            }
+            Ok(())
+        } else if file_type.is_file() {
+            let size = meta.len();
+            if budget.bytes.saturating_add(size) > max_bytes {
+                return Err(format!("copy exceeds {max_bytes} bytes"));
+            }
+            budget.bytes = budget.bytes.saturating_add(size);
+            let copied = fs::copy(source, target).map_err(|err| {
+                format!("copy {} -> {}: {err}", source.display(), target.display())
+            })?;
+            if copied != size {
+                return Err(format!("short copy for {}", source.display()));
+            }
+            Ok(())
+        } else {
+            Err(format!(
+                "refusing to copy special file: {}",
+                source.display()
+            ))
+        }
+    }
+
+    fn remove_any(path: &Path) -> Result<(), String> {
+        let meta =
+            fs::symlink_metadata(path).map_err(|err| format!("stat {}: {err}", path.display()))?;
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(path).map_err(|err| format!("remove {}: {err}", path.display()))
+        } else {
+            fs::remove_file(path).map_err(|err| format!("remove {}: {err}", path.display()))
+        }
+    }
+
+    /// Remove one file or directory tree with an entry cap. Symlinks are
+    /// unlinked, never followed, when they are inside a removed directory.
+    pub fn remove_entry(path: &Path, max_entries: usize) -> Result<(), String> {
+        let meta =
+            fs::symlink_metadata(path).map_err(|err| format!("stat {}: {err}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to remove symlink: {}", path.display()));
+        }
+        if meta.file_type().is_dir() {
+            let mut count = 0usize;
+            count_tree(path, &mut count, max_entries)?;
+            fs::remove_dir_all(path).map_err(|err| format!("remove {}: {err}", path.display()))
+        } else if meta.file_type().is_file() {
+            fs::remove_file(path).map_err(|err| format!("remove {}: {err}", path.display()))
+        } else {
+            Err(format!(
+                "refusing to remove special file: {}",
+                path.display()
+            ))
+        }
+    }
+
+    fn count_tree(dir: &Path, count: &mut usize, max_entries: usize) -> Result<(), String> {
+        for entry in fs::read_dir(dir).map_err(|err| format!("read {}: {err}", dir.display()))? {
+            let entry = entry.map_err(|err| format!("read {}: {err}", dir.display()))?;
+            *count += 1;
+            if *count > max_entries {
+                return Err(format!("remove exceeds {max_entries} entries"));
+            }
+            let child = entry.path();
+            let meta = fs::symlink_metadata(&child)
+                .map_err(|err| format!("stat {}: {err}", child.display()))?;
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                count_tree(&child, count, max_entries)?;
+            } else if !file_type.is_file() {
+                return Err(format!(
+                    "refusing to remove special file: {}",
+                    child.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 mod platform {
     use std::collections::{BTreeMap, BTreeSet};
@@ -3230,6 +3441,39 @@ mod platform {
                     Err(err) => error(&format!("rename {path} -> {target}: {err}")),
                 }
             }
+            ("files", "--copy") => {
+                let Some(target) = op_args.get(2) else {
+                    return error("missing copy target");
+                };
+                let source = match crate::app_files::home_subpath(path) {
+                    Ok(path) => path,
+                    Err(err) => return error(&err),
+                };
+                let target = match crate::app_files::home_subpath(target) {
+                    Ok(path) => path,
+                    Err(err) => return error(&err),
+                };
+                match crate::app_files::copy_tree_bounded(
+                    &source,
+                    &target,
+                    crate::app_files::MAX_COPY_BYTES,
+                    crate::app_files::MAX_COPY_ENTRIES,
+                ) {
+                    Ok(()) => 0,
+                    Err(err) => error(&err),
+                }
+            }
+            ("files", "--remove") => {
+                let target = match crate::app_files::home_subpath(path) {
+                    Ok(path) => path,
+                    Err(err) => return error(&err),
+                };
+                match crate::app_files::remove_entry(&target, crate::app_files::MAX_REMOVE_ENTRIES)
+                {
+                    Ok(()) => 0,
+                    Err(err) => error(&err),
+                }
+            }
             ("files" | "notes" | "settings" | "reminders", "--write") => {
                 match app_op_write_stdin(path, APP_OP_MAX_BYTES) {
                     Ok(()) => 0,
@@ -4515,6 +4759,79 @@ mod tests {
         .expect_err("missing home must fail");
         assert!(err.contains("does not exist"));
         assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_files_guard_accepts_home_children_and_rejects_escapes() {
+        assert!(crate::app_files::home_subpath("/home/rusty/Documents/a.txt").is_ok());
+        assert!(crate::app_files::home_subpath("/home/rusty/Pictures").is_ok());
+        for path in [
+            "/home/rusty",
+            "/home/rusty/",
+            "/home/rusty/..",
+            "/home/rusty/Documents/../etc/passwd",
+            "/home/rusty/./a.txt",
+            "/home/other/a.txt",
+            "/home/rusty2/a.txt",
+            "/etc/passwd",
+            "home/rusty/a.txt",
+            "",
+            "/home/rusty/a\0b",
+        ] {
+            assert!(
+                crate::app_files::home_subpath(path).is_err(),
+                "path {path:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn app_files_copy_and_remove_are_bounded_and_reject_existing_targets() {
+        let root = std::env::temp_dir().join(format!("rustyos-app-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("a.txt"), b"hello").unwrap();
+        std::fs::write(source.join("sub/b.txt"), b"world").unwrap();
+        let target = root.join("copy");
+        crate::app_files::copy_tree_bounded(
+            &source,
+            &target,
+            crate::app_files::MAX_COPY_BYTES,
+            crate::app_files::MAX_COPY_ENTRIES,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(target.join("sub/b.txt")).unwrap(), b"world");
+        assert!(crate::app_files::copy_tree_bounded(&source, &target, 1024, 10).is_err());
+        assert!(
+            crate::app_files::copy_tree_bounded(&source, &source.join("inner"), 1024, 10).is_err()
+        );
+        let too_small = root.join("tiny");
+        assert!(crate::app_files::copy_tree_bounded(&source, &too_small, 4, 10).is_err());
+        assert!(!too_small.exists());
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            let link_source = root.join("link");
+            std::os::unix::fs::symlink(&outside, &link_source).unwrap();
+            assert!(crate::app_files::copy_tree_bounded(
+                &link_source,
+                &root.join("linked"),
+                1024,
+                10
+            )
+            .is_err());
+            assert!(crate::app_files::remove_entry(&link_source, 10).is_err());
+            assert!(outside.join("keep.txt").exists());
+        }
+        crate::app_files::remove_entry(&target, crate::app_files::MAX_REMOVE_ENTRIES).unwrap();
+        assert!(!target.exists());
+        crate::app_files::remove_entry(&source, crate::app_files::MAX_REMOVE_ENTRIES).unwrap();
+        assert!(!source.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

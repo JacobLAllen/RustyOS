@@ -400,7 +400,19 @@ function filesControls(rect) {
   const root = { x: newFolder.x - 6 - 42, y: inner.y + 8, w: 42, h: 26 };
   const documents = { x: root.x - 6 - 78, y: inner.y + 8, w: 78, h: 26 };
   const list = { x: inner.x + 10, y: inner.y + 48, w: inner.w - 20, h: inner.h - 48 - 26 };
-  return { documents, newFolder, list, up, rowHeight: 30, rowCenter: (i) => ({ x: list.x + 60, y: list.y + i * 30 + 15 }) };
+  const actionY = inner.y + inner.h - 25;
+  const newFile = { x: inner.x + 10, y: actionY, w: 70, h: 22 };
+  const rename = { x: newFile.x + 70 + 6, y: actionY, w: 64, h: 22 };
+  const trash = { x: rename.x + 64 + 6, y: actionY, w: 58, h: 22 };
+  const copy = { x: trash.x + 58 + 6, y: actionY, w: 46, h: 22 };
+  const cut = { x: copy.x + 46 + 6, y: actionY, w: 40, h: 22 };
+  const paste = { x: cut.x + 40 + 6, y: actionY, w: 50, h: 22 };
+  return {
+    documents, newFolder, list, up, rowHeight: 30,
+    rowCenter: (i) => ({ x: list.x + 60, y: list.y + i * 30 + 15 }),
+    newFile: center(newFile), rename: center(rename), trash: center(trash),
+    copy: center(copy), cut: center(cut), paste: center(paste),
+  };
 }
 
 function previewControls(rect) {
@@ -410,7 +422,19 @@ function previewControls(rect) {
   const zoomIn = { x: inner.x + inner.w - pad - 36, y: inner.y + 14, w: 36, h: btnH };
   const fit = { x: zoomIn.x - 8 - 54, y: inner.y + 14, w: 54, h: btnH };
   const zoomOut = { x: fit.x - 8 - 36, y: inner.y + 14, w: 36, h: btnH };
-  return { zoomOut: center(zoomOut), fit: center(fit), zoomIn: center(zoomIn) };
+  const slideshow = { x: zoomOut.x - 10 - 76, y: inner.y + 14, w: 76, h: btnH };
+  const rotate = { x: slideshow.x - 6 - 52, y: inner.y + 14, w: 52, h: btnH };
+  return {
+    zoomOut: center(zoomOut), fit: center(fit), zoomIn: center(zoomIn),
+    slideshow: center(slideshow), rotate: center(rotate),
+  };
+}
+
+function notificationsControls() {
+  const panel = { x: WIDTH - 330 - 10, y: 28 + 6, w: 330, h: 318 };
+  const dnd = { x: panel.x + panel.w - 16 - 40, y: panel.y + 14, w: 40, h: 22 };
+  const clear = { x: panel.x + panel.w - 16 - 52, y: panel.y + 44, w: 52, h: 24 };
+  return { dnd: center(dnd), clear: center(clear) };
 }
 
 function readProcessCpuMs(pid) {
@@ -713,10 +737,12 @@ async function main() {
     if (!/RUSTYOS_SANDBOX applied=landlock\+seccomp landlock_abi=\d+ no_new_privs=1 seccomp_mode=2 landlock_probe=blocked seccomp_probe=blocked/.test(bootLog)) {
       fail('desktop session did not apply Landlock + seccomp and pass both sandbox probes');
     }
-    const menuBar = bootLog.match(/RUSTYOS_MENU_BAR search_x=([0-9.]+) control_x=([0-9.]+)/);
+    const menuBar = bootLog.match(/RUSTYOS_MENU_BAR search_x=([0-9.]+) control_x=([0-9.]+) app_x=([0-9.]+) clock_x=([0-9.]+)/);
     if (!menuBar) fail('menu bar layout was not reported');
     const searchX = Number(menuBar[1]);
     const controlX = Number(menuBar[2]);
+    const appX = Number(menuBar[3]);
+    const clockX = Number(menuBar[4]);
     const inputReady = bootLog.match(/RUSTYOS_INPUT_READY devices=(\d+)/);
     if (!inputReady || Number(inputReady[1]) < 3) {
       fail(`expected at least 3 input devices, got: ${inputReady ? inputReady[0] : 'no RUSTYOS_INPUT_READY'}`);
@@ -988,8 +1014,10 @@ async function main() {
     const historyRow = calcHistory.rowCenter(0);
     await click(historyRow.x, historyRow.y);
     await waitMarker('RUSTYOS_CALC_HISTORY_RECALL index=0 value=12 count=2', 10000);
+    await sendKey(['ctrl', 'c'], 30);
+    await waitMarker('RUSTYOS_CLIPBOARD_COPY app=calculator text=12', 10000);
     await settle(FRAME_SETTLE_MS);
-    console.log('calculator: evaluated 6*7 and 9+3, history shows both, clicking the newest row recalled 12');
+    console.log('calculator: evaluated 6*7 and 9+3, history shows both, clicking the newest row recalled 12, and Ctrl+C copied it to the clipboard');
 
     // ---------- Settings: light theme ----------
     await click(dockSettings.x, dockSettings.y);
@@ -1339,7 +1367,8 @@ async function main() {
     // Clock is focused; Alt+Tab goes to the previously focused window (Reminders).
     await sendKey(['alt', 'tab'], 30);
     await waitMarker('RUSTYOS_WINDOW_SWITCH app=reminders', 10000);
-    console.log('window switch: Alt+Tab focused the previous window (Reminders)');
+    await screendump('vm-alt-tab');
+    console.log('window switch: Alt+Tab focused the previous window (Reminders) with the switcher overlay');
 
     // ---------- Preview: open the PNG viewer from the Dock ----------
     await click(dockPreview.x, dockPreview.y, 350);
@@ -1374,6 +1403,23 @@ async function main() {
     await settle(FRAME_SETTLE_MS);
     console.log('control center: screenshot saved to /home/rusty/Pictures');
 
+    // ---------- Notifications: screenshot entry, Do Not Disturb, Clear ----------
+    await waitMarker('RUSTYOS_NOTIFICATION kind=screenshot title="Screenshot saved"', 10000);
+    await click(clockX, 14, 350);
+    await waitMarker('RUSTYOS_NOTIFICATIONS_OPEN shown=true', 10000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-notifications');
+    const notif = notificationsControls();
+    await click(notif.dnd.x, notif.dnd.y, 350);
+    await waitMarker('RUSTYOS_NOTIFICATIONS_DND enabled=true', 10000);
+    await click(notif.clear.x, notif.clear.y, 350);
+    await waitMarker('RUSTYOS_NOTIFICATIONS_CLEARED', 10000);
+    await click(notif.dnd.x, notif.dnd.y, 350);
+    await waitMarker('RUSTYOS_NOTIFICATIONS_DND enabled=false', 10000);
+    await sendKey(['esc']);
+    await sleep(600);
+    console.log('notifications: screenshot entry recorded, notification center opened, Do Not Disturb toggled, and Clear emptied the list');
+
     // ---------- Files -> Pictures -> screenshot PNG opens in Preview ----------
     await click(dockFiles.x, dockFiles.y, 350);
     await settle(FRAME_SETTLE_MS);
@@ -1401,6 +1447,103 @@ async function main() {
     await settle(FRAME_SETTLE_MS);
     await screendump('vm-preview-zoom');
     console.log('preview: opened the saved screenshot PNG from Files (1280 x 800, Fit) and zoomed to 100%');
+
+    // ---------- Preview polish: second image, rotate, slideshow ----------
+    await click(dockTerminal.x, dockTerminal.y, 350);
+    await terminalCommand('cp /home/rusty/Pictures/Screenshot-*.png /home/rusty/Pictures/Slide2.png', 10000);
+    await click(dockFiles.x, dockFiles.y, 350);
+    await settle(FRAME_SETTLE_MS);
+    const previewOpensBefore2 = (cleanSerial().match(/RUSTYOS_PREVIEW_OPEN /g) || []).length;
+    await click(screenshotRow.x, screenshotRow.y, 350);
+    await waitUntil(
+      () => (cleanSerial().match(/RUSTYOS_PREVIEW_OPEN /g) || []).length > previewOpensBefore2,
+      15000,
+      'reopening screenshot with two slides',
+    );
+    await settle(FRAME_SETTLE_MS);
+    const previewCtl2 = previewControls(nextWindowRect('preview', 11));
+    await click(previewCtl2.rotate.x, previewCtl2.rotate.y, 350);
+    await waitMarker('RUSTYOS_PREVIEW_ROTATE degrees=90', 10000);
+    await click(previewCtl2.slideshow.x, previewCtl2.slideshow.y, 350);
+    await waitMarker('RUSTYOS_PREVIEW_SLIDESHOW state=started', 10000);
+    await waitUntil(
+      () => /RUSTYOS_PREVIEW_SLIDE index=1 path=\/home\/rusty\/Pictures\/Slide2\.png/.test(cleanSerial()),
+      15000,
+      'Preview slideshow advanced to Slide2.png',
+    );
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-preview-slide');
+    await click(previewCtl2.slideshow.x, previewCtl2.slideshow.y, 350);
+    await waitMarker('RUSTYOS_PREVIEW_SLIDESHOW state=stopped', 15000);
+    console.log('preview: added a second image, rotated 90 degrees, started the slideshow, advanced to Slide2.png, and stopped');
+
+    // ---------- Files: copy/cut/paste buttons and Full Screen ----------
+    await click(dockFiles.x, dockFiles.y, 350);
+    await settle(FRAME_SETTLE_MS);
+    const filesUp2 = center(files.up);
+    await click(filesUp2.x, filesUp2.y, 350);
+    await settle(FRAME_SETTLE_MS);
+    const newFolder2 = center(files.newFolder);
+    await click(newFolder2.x, newFolder2.y, 350);
+    await click(files.copy.x, files.copy.y, 350);
+    await waitMarker('RUSTYOS_FILE_COPIED name=New Folder', 10000);
+    const docs2 = center(files.documents);
+    await click(docs2.x, docs2.y, 350);
+    await settle(FRAME_SETTLE_MS);
+    await click(files.paste.x, files.paste.y, 350);
+    await waitMarker('RUSTYOS_FILE_PASTED name=New Folder', 10000);
+    await click(files.newFile.x, files.newFile.y, 350);
+    await typeText('move-me.txt');
+    await sendKey(['ret']);
+    await waitMarker('RUSTYOS_FILE_NAME_OK op=new-file name=move-me.txt', 10000);
+    await click(files.cut.x, files.cut.y, 350);
+    await waitMarker('RUSTYOS_FILE_CUT name=move-me.txt', 10000);
+    const up3 = center(files.up);
+    await click(up3.x, up3.y, 350);
+    await settle(FRAME_SETTLE_MS);
+    await click(files.paste.x, files.paste.y, 350);
+    await waitMarker('RUSTYOS_FILE_PASTED name=move-me.txt', 10000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-files-clipboard');
+    console.log('files: copied New Folder to Documents, then cut move-me.txt from Documents and pasted it in Home');
+
+    await click(appX, 14, 350);
+    await click(160, 192, 350);
+    await waitMarker('RUSTYOS_WINDOW_FULLSCREEN app=files state=fullscreen', 10000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-fullscreen');
+    await click(appX, 14, 350);
+    await click(160, 192, 350);
+    await waitMarker('RUSTYOS_WINDOW_FULLSCREEN app=files state=restored', 10000);
+    console.log('window: Full Screen filled the workspace for Files and restored its old size');
+
+    // ---------- Launcher global search: Settings page and home file ----------
+    let launcherCount = (cleanSerial().match(/RUSTYOS_LAUNCHER_OPEN/g) || []).length;
+    await click(searchX, 14, 350);
+    await waitUntil(
+      () => (cleanSerial().match(/RUSTYOS_LAUNCHER_OPEN/g) || []).length > launcherCount,
+      10000,
+      'reopening Launcher for Settings search',
+    );
+    await typeText('display');
+    await sendKey(['ret']);
+    await waitMarker('RUSTYOS_SEARCH_OPEN kind=setting title="Display"', 10000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-launcher-search-setting');
+    console.log('launcher: search for "display" opened the Settings Display page');
+    launcherCount = (cleanSerial().match(/RUSTYOS_LAUNCHER_OPEN/g) || []).length;
+    await click(searchX, 14, 350);
+    await waitUntil(
+      () => (cleanSerial().match(/RUSTYOS_LAUNCHER_OPEN/g) || []).length > launcherCount,
+      10000,
+      'reopening Launcher for file search',
+    );
+    await typeText('ideas');
+    await sendKey(['ret']);
+    await waitMarker('RUSTYOS_SEARCH_OPEN kind=file title="ideas.txt"', 10000);
+    await settle(FRAME_SETTLE_MS);
+    await screendump('vm-launcher-search-file');
+    console.log('launcher: search for "ideas" opened Documents/ideas.txt in Notes');
 
     // ---------- System menu -> Shut Down -> confirmation -> poweroff ----------
     // Clicking outside an open Control Center only closes it, so dismiss the

@@ -154,6 +154,31 @@ fn render_files(
         11.5,
         p.text_primary,
     );
+    for (rect, label) in [
+        (il.new_file, "New File"),
+        (il.rename, "Rename"),
+        (il.trash, "Trash"),
+        (il.copy, "Copy"),
+        (il.cut, "Cut"),
+        (il.paste, "Paste"),
+    ] {
+        canvas.fill_round_rect_gradient(
+            rect,
+            7.0,
+            button_fill.lighten(0.04),
+            button_fill.darken(0.02),
+        );
+        canvas.stroke_round_rect(rect.inset(0.5), 6.5, 1.0, p.separator);
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Medium,
+            label,
+            rect.center_x(),
+            rect.center_y(),
+            10.5,
+            p.text_primary,
+        );
+    }
     fonts.draw_center_middle(
         canvas,
         FontWeight::Medium,
@@ -1178,9 +1203,17 @@ fn render_preview(canvas: &mut Canvas, inner: RectF, state: &PreviewState, fonts
     );
     let info = match (&state.image, state.dimensions()) {
         (Some(_), Some((width, height))) => {
-            format!("{width} x {height}  -  {}", state.zoom_label())
+            if state.rotation == 0 {
+                format!("{width} x {height}  -  {}", state.zoom_label())
+            } else {
+                format!(
+                    "{width} x {height}  -  {}  -  {}°",
+                    state.zoom_label(),
+                    state.rotation
+                )
+            }
         }
-        _ => "PNG image viewer".to_string(),
+        _ => "PNG, JPEG, GIF, and WebP viewer".to_string(),
     };
     fonts.draw_middle(
         canvas,
@@ -1209,10 +1242,19 @@ fn render_preview(canvas: &mut Canvas, inner: RectF, state: &PreviewState, fonts
         11.0,
     );
     draw_preview_button(canvas, pl.zoom_in, "+", can_zoom_in, fonts, 14.0);
+    draw_preview_button(canvas, pl.rotate, "Rotate", has_image, fonts, 11.0);
+    draw_preview_button(
+        canvas,
+        pl.slideshow,
+        if state.slideshow { "Stop" } else { "Slideshow" },
+        state.can_slideshow(),
+        fonts,
+        11.0,
+    );
 
     canvas.fill_round_rect(pl.area, 10.0, Color::hex(0x0A0B0E));
     canvas.stroke_round_rect(pl.area.inset(0.5), 9.5, 1.0, Color::WHITE.with_alpha(18));
-    let Some(image) = &state.image else {
+    let Some(source) = &state.image else {
         fonts.draw_center_middle(
             canvas,
             FontWeight::Medium,
@@ -1225,7 +1267,7 @@ fn render_preview(canvas: &mut Canvas, inner: RectF, state: &PreviewState, fonts
         fonts.draw_center_middle(
             canvas,
             FontWeight::Regular,
-            "Open a PNG image from Files.",
+            "Open an image from Files.",
             pl.area.center_x(),
             pl.area.center_y() + 14.0,
             11.0,
@@ -1233,6 +1275,12 @@ fn render_preview(canvas: &mut Canvas, inner: RectF, state: &PreviewState, fonts
         );
         return;
     };
+    let rotated = if state.rotation.is_multiple_of(360) {
+        None
+    } else {
+        Some(rotate_canvas_cw(source, state.rotation / 90))
+    };
+    let image = rotated.as_ref().unwrap_or(source);
     let view_w = pl.area.w.round().max(1.0) as u32;
     let view_h = pl.area.h.round().max(1.0) as u32;
     let mut view = Canvas::new(view_w, view_h, Color::hex(0x0A0B0E));
@@ -1249,6 +1297,28 @@ fn render_preview(canvas: &mut Canvas, inner: RectF, state: &PreviewState, fonts
     let dst_y = (view_h as f32 - draw_h) * 0.5;
     view.blit_layer_scaled(image, (0.0, 0.0), (dst_x, dst_y), scale, scale, 1.0);
     canvas.blit_layer(&view, pl.area.x.round() as i32, pl.area.y.round() as i32);
+}
+
+/// Rotate a canvas clockwise by 90-degree steps without changing alpha.
+fn rotate_canvas_cw(source: &Canvas, quarters: u16) -> Canvas {
+    let mut current = source.clone();
+    for _ in 0..(quarters % 4) {
+        let w = current.width();
+        let h = current.height();
+        let src = current.data();
+        let mut out = vec![0u8; src.len()];
+        for y in 0..h {
+            for x in 0..w {
+                let si = ((y * w + x) * 4) as usize;
+                let dx = h - 1 - y;
+                let dy = x;
+                let di = ((dy * h + dx) * 4) as usize;
+                out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            }
+        }
+        current = Canvas::from_rgba(h, w, out).unwrap_or_else(|| source.clone());
+    }
+    current
 }
 
 #[allow(clippy::too_many_arguments)]

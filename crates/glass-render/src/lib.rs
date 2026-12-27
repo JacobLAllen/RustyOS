@@ -9,7 +9,10 @@
 #![forbid(unsafe_code)]
 
 pub mod icons;
+mod image_decode;
 pub mod scenes;
+#[cfg(test)]
+mod test_fixtures;
 pub mod text;
 
 use std::path::Path;
@@ -1378,6 +1381,30 @@ impl Canvas {
             data,
         })
     }
+
+    /// Decode PNG, JPEG, GIF (first frame), or WebP (lossy, lossless, or the
+    /// first animation frame) bytes into an opaque RGBA canvas. The same
+    /// dimension limits as PNG apply: at most 4096 pixels per side and
+    /// 8,000,000 pixels.
+    pub fn load_image_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Self::load_png_bytes(bytes);
+        }
+        let (label, width, height, data) = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            let (width, height, data) = image_decode::decode_jpeg(bytes)?;
+            ("JPEG", width, height, data)
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            let (width, height, data) = image_decode::decode_gif(bytes)?;
+            ("GIF", width, height, data)
+        } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+            let (width, height, data) = image_decode::decode_webp(bytes)?;
+            ("WebP", width, height, data)
+        } else {
+            return Err("unsupported image format (expected PNG, JPEG, GIF, or WebP)".to_string());
+        };
+        Self::from_rgba(width, height, data)
+            .ok_or_else(|| format!("{label} decoder returned an unexpected buffer size"))
+    }
 }
 
 /// Signed distance from a point to a rounded rectangle (negative inside).
@@ -1616,6 +1643,95 @@ mod tests {
             writer.finish().unwrap();
         }
         let error = Canvas::load_png_bytes(&huge).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn image_bytes_decode_jpeg_gif_webp_and_png() {
+        // JPEG baseline 2x2 fixture (blue-ish, lossy).
+        let baseline = test_fixtures::decode_hex(test_fixtures::JPEG_BASELINE_HEX);
+        let decoded = Canvas::load_image_bytes(&baseline).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let pixel = decoded.pixel(x, y);
+            assert!(pixel.a == 255, "{pixel:?}");
+            assert!(
+                (0x20..=0x50).contains(&pixel.r)
+                    && (0x50..=0x90).contains(&pixel.g)
+                    && (0xA0..=0xF0).contains(&pixel.b),
+                "unexpected JPEG pixel {pixel:?}"
+            );
+        }
+
+        // JPEG progressive 1x1 fixture.
+        let progressive = test_fixtures::decode_hex(test_fixtures::JPEG_PROGRESSIVE_HEX);
+        let decoded = Canvas::load_image_bytes(&progressive).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1, 1));
+        assert_eq!(decoded.pixel(0, 0).a, 255);
+
+        // GIF first frame: 1x1 blue pixel.
+        let gif = test_fixtures::decode_hex(test_fixtures::GIF_1X1_HEX);
+        let decoded = Canvas::load_image_bytes(&gif).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1, 1));
+        assert_eq!(decoded.pixel(0, 0), Color::hex(0x3366CC));
+
+        // WebP lossless 2x2 fixture with alpha.
+        let lossless = test_fixtures::decode_hex(test_fixtures::WEBP_LOSSLESS_HEX);
+        let decoded = Canvas::load_image_bytes(&lossless).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        assert_eq!(decoded.pixel(0, 0), Color::hex(0x3366CC));
+        assert_eq!(decoded.pixel(1, 0), Color::hex(0xCC6633));
+        assert_eq!(decoded.pixel(0, 1), Color::hex(0x3366CC));
+        assert_eq!(decoded.pixel(1, 1), Color::hex(0xCC6633));
+
+        // WebP lossy 2x2 fixture (approximate colors, opaque alpha).
+        let lossy = test_fixtures::decode_hex(test_fixtures::WEBP_LOSSY_HEX);
+        let decoded = Canvas::load_image_bytes(&lossy).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let pixel = decoded.pixel(x, y);
+            assert_eq!(pixel.a, 255, "{pixel:?}");
+            assert!(pixel.r > 10 && pixel.g > 10 && pixel.b > 10, "{pixel:?}");
+        }
+
+        // PNG is accepted through the same entry point.
+        let source = Canvas::new(3, 2, Color::hex(0x112233));
+        let png = source.encode_png().unwrap();
+        assert_eq!(Canvas::load_image_bytes(&png).unwrap(), source);
+
+        assert!(Canvas::load_image_bytes(b"not an image").is_err());
+        assert!(Canvas::load_image_bytes(&[]).is_err());
+    }
+
+    #[test]
+    fn image_bytes_reject_oversized_dimensions() {
+        // Replace the JPEG SOF dimensions with 5000x4.
+        let mut huge_jpeg = test_fixtures::decode_hex(test_fixtures::JPEG_BASELINE_HEX);
+        let sof = huge_jpeg
+            .windows(9)
+            .position(|window| window == [0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x02])
+            .expect("JPEG SOF marker");
+        huge_jpeg[sof + 5..sof + 7].copy_from_slice(&4u16.to_be_bytes());
+        huge_jpeg[sof + 7..sof + 9].copy_from_slice(&5000u16.to_be_bytes());
+        let error = Canvas::load_image_bytes(&huge_jpeg).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+
+        // GIF logical screen 5000x4.
+        let mut huge_gif = test_fixtures::decode_hex(test_fixtures::GIF_1X1_HEX);
+        huge_gif[6..8].copy_from_slice(&5000u16.to_le_bytes());
+        huge_gif[8..10].copy_from_slice(&4u16.to_le_bytes());
+        let error = Canvas::load_image_bytes(&huge_gif).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+
+        // Minimal VP8 header with a 5000x4 frame.
+        let mut huge_webp = b"RIFF".to_vec();
+        huge_webp.extend_from_slice(&22u32.to_le_bytes());
+        huge_webp.extend_from_slice(b"WEBPVP8 ");
+        huge_webp.extend_from_slice(&10u32.to_le_bytes());
+        huge_webp.extend_from_slice(&[0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A]);
+        huge_webp.extend_from_slice(&5000u16.to_le_bytes());
+        huge_webp.extend_from_slice(&4u16.to_le_bytes());
+        let error = Canvas::load_image_bytes(&huge_webp).unwrap_err();
         assert!(error.contains("too large"), "{error}");
     }
 

@@ -29,6 +29,9 @@ rustyos-sys = { path = "crates/sys" }
 rustyos-shell = { path = "crates/shell" }
 fontdue = "0.9"
 png = "0.17"
+jpeg-decoder = { version = "0.3", default-features = false }
+gif = { version = "0.14", default-features = false, features = ["std", "raii_no_panic"] }
+image-webp = "0.2"
 libc = "0.2"
 flate2 = "1"
 ruzstd = "0.9"

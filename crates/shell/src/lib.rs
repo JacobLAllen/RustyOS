@@ -25,7 +25,7 @@ pub mod wallpaper;
 pub mod window;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use design_tokens::theme::Accent;
 use design_tokens::Theme;
@@ -36,8 +36,9 @@ use crate::animation::{
     OVERLAY_MS, WINDOW_MOTION_MS, WINDOW_OPEN_MS,
 };
 use crate::apps::{
-    filter_apps, AppKind, AppState, CalculatorState, CalendarState, ClockState, FilesPromptAction,
-    FilesState, InstallerState, InstallerTab, MonitorState, NotesState, PreviewState,
+    filter_apps, filter_settings, is_preview_image_path, parse_reminders, AppKind, AppState,
+    CalculatorState, CalendarState, ClockState, DesktopNotification, FilesPromptAction, FilesState,
+    InstallerState, InstallerTab, LauncherResult, MonitorState, NotesState, PreviewState,
     RemindersState, SettingsState, TerminalState,
 };
 use crate::keys::{DesktopInput, Key, Modifiers, MouseButton};
@@ -159,7 +160,21 @@ enum OverlayKind {
     SystemMenu,
     AppMenu,
     ControlCenter,
+    Notifications,
     Launcher,
+}
+
+#[derive(Clone, Debug)]
+struct FileClipboard {
+    source: PathBuf,
+    cut: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileOp {
+    Copy,
+    Cut,
+    Paste,
 }
 
 pub struct Desktop {
@@ -183,6 +198,10 @@ pub struct Desktop {
 
     launcher_open: bool,
     launcher_query: String,
+    launcher_results: Vec<LauncherResult>,
+    notifications: Vec<DesktopNotification>,
+    notifications_open: bool,
+    do_not_disturb: bool,
     system_menu_open: bool,
     app_menu_open: bool,
     app_menu_anchor: RectF,
@@ -207,6 +226,8 @@ pub struct Desktop {
     dock_hover: Option<usize>,
     drag: Option<DragState>,
     clipboard: String,
+    file_clipboard: Option<FileClipboard>,
+    alt_switcher_until: Option<u64>,
 
     background: Canvas,
     menubar_layer: Canvas,
@@ -257,6 +278,10 @@ impl Desktop {
             cascade: 0,
             launcher_open: false,
             launcher_query: String::new(),
+            launcher_results: Vec::new(),
+            notifications: Vec::new(),
+            notifications_open: false,
+            do_not_disturb: false,
             system_menu_open: false,
             app_menu_open: false,
             app_menu_anchor: RectF::new(0.0, 0.0, 0.0, 0.0),
@@ -280,6 +305,8 @@ impl Desktop {
             dock_hover: None,
             drag: None,
             clipboard: String::new(),
+            file_clipboard: None,
+            alt_switcher_until: None,
             background,
             menubar_layer,
             dock_layer,
@@ -298,9 +325,11 @@ impl Desktop {
         if log_enabled {
             let mb = menu_bar_layout(width, &desktop.fonts, "Desktop", &desktop.clock);
             eprintln!(
-                "RUSTYOS_MENU_BAR search_x={:.1} control_x={:.1}",
+                "RUSTYOS_MENU_BAR search_x={:.1} control_x={:.1} app_x={:.1} clock_x={:.1}",
                 mb.search.center_x(),
-                mb.control.center_x()
+                mb.control.center_x(),
+                mb.app.center_x(),
+                mb.clock.center_x()
             );
             eprintln!(
                 "RUSTYOS_SETTINGS_LOADED path={} {}",
@@ -360,10 +389,12 @@ impl Desktop {
         self.system_menu_open = false;
         self.app_menu_open = false;
         self.control_center_open = false;
+        self.notifications_open = false;
         self.launcher_open = false;
         self.about_open = false;
         self.confirm = None;
         self.drag = None;
+        self.alt_switcher_until = None;
         self.pointer_pressed = false;
         self.settle_animations();
         self.mark_dirty();
@@ -483,6 +514,242 @@ impl Desktop {
         }
     }
 
+    /// Add a notification to the center unless Do Not Disturb is on.
+    fn push_notification(&mut self, kind: &str, title: &str, body: &str) {
+        if self.do_not_disturb {
+            self.log(&format!("RUSTYOS_NOTIFICATION kind={kind} suppressed=true"));
+            return;
+        }
+        let time = clock::format_clock(self.current_unix(), true, false).text;
+        self.notifications.insert(
+            0,
+            DesktopNotification {
+                title: title.to_string(),
+                body: body.to_string(),
+                time,
+            },
+        );
+        self.notifications.truncate(20);
+        self.log(&format!(
+            "RUSTYOS_NOTIFICATION kind={kind} title={title:?} count={}",
+            self.notifications.len()
+        ));
+        if self.notifications_open {
+            self.mark_dirty();
+        }
+    }
+
+    fn collect_search_files(dir: &Path, query: &str, out: &mut Vec<LauncherResult>, depth: usize) {
+        if depth > 2 || out.len() >= 12 {
+            return;
+        }
+        let Ok(entries) = crate::app_sandbox::list_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            if out.len() >= 12 {
+                break;
+            }
+            if entry.name.starts_with('.')
+                || entry.name == "Applications"
+                || entry.name == "Trash"
+                || entry.name == "node_modules"
+            {
+                continue;
+            }
+            let path = dir.join(&entry.name);
+            if entry.name.to_ascii_lowercase().contains(query) {
+                out.push(LauncherResult::File(path.clone()));
+                if out.len() >= 12 {
+                    break;
+                }
+            }
+            if entry.is_dir {
+                Self::collect_search_files(&path, query, out, depth + 1);
+            }
+        }
+    }
+
+    /// Recompute mixed Launcher results when the query changes.
+    fn rebuild_launcher_results(&mut self) {
+        let query = self.launcher_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            self.launcher_results = filter_apps("")
+                .into_iter()
+                .map(LauncherResult::App)
+                .collect();
+            return;
+        }
+        let mut out: Vec<LauncherResult> = filter_apps(&query)
+            .into_iter()
+            .map(LauncherResult::App)
+            .collect();
+        for page in filter_settings(&query) {
+            out.push(LauncherResult::Setting(page));
+        }
+        let reminder_path = self.home.join(crate::apps::REMINDERS_RELATIVE_PATH);
+        if reminder_path.exists() {
+            if let Ok(text) = crate::app_sandbox::read_text("files", &reminder_path) {
+                for item in parse_reminders(&text) {
+                    if !item.done && item.text.to_ascii_lowercase().contains(&query) {
+                        out.push(LauncherResult::Reminder(item.text));
+                    }
+                }
+            }
+        }
+        Self::collect_search_files(&self.home, &query, &mut out, 0);
+        out.truncate(24);
+        self.launcher_results = out;
+    }
+
+    fn activate_launcher_result(&mut self, result: LauncherResult) {
+        let kind = result.id();
+        let title = result.title();
+        self.log(&format!("RUSTYOS_SEARCH_OPEN kind={kind} title={title:?}"));
+        match result {
+            LauncherResult::App(app) => self.open_app(app),
+            LauncherResult::Setting(page) => {
+                self.open_app(AppKind::Settings);
+                if let Some(index) = self.window_index_by_kind(AppKind::Settings) {
+                    if let AppState::Settings(state) = &mut self.windows[index].state {
+                        state.page = page;
+                    }
+                    self.windows[index].layer_dirty = true;
+                    self.mark_dirty();
+                }
+            }
+            LauncherResult::File(path) => {
+                if path.is_dir() {
+                    self.open_files_at(path);
+                } else if is_preview_image_path(&path) {
+                    match crate::app_sandbox::read_bytes("files", &path) {
+                        Ok(bytes) => match PreviewState::open(path.clone(), &bytes) {
+                            Ok(mut preview) => {
+                                preview.load_slides();
+                                self.open_preview_window(preview);
+                            }
+                            Err(_) => self.open_file_parent(&path),
+                        },
+                        Err(_) => self.open_file_parent(&path),
+                    }
+                } else if let Ok(text) = crate::app_sandbox::read_text("files", &path) {
+                    self.open_file_notes_window(path.clone(), text);
+                } else {
+                    self.open_file_parent(&path);
+                }
+            }
+            LauncherResult::Reminder(_) => self.open_app(AppKind::Reminders),
+        }
+    }
+
+    fn open_file_parent(&mut self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            self.open_files_at(parent.to_path_buf());
+        }
+    }
+
+    /// Copy, cut, or paste the selected Files entry through the files helper
+    /// profile. Returns the serial marker on success.
+    fn files_clipboard_op(&mut self, index: usize, op: FileOp) -> Option<String> {
+        match op {
+            FileOp::Copy | FileOp::Cut => {
+                let source = {
+                    let window = self.windows.get_mut(index)?;
+                    let AppState::Files(files) = &mut window.state else {
+                        return None;
+                    };
+                    let Some(name) = files.selected.clone() else {
+                        files.status = "Select a file or folder first".to_string();
+                        return None;
+                    };
+                    let source = files.cwd.join(&name);
+                    if !source.exists() {
+                        files.status = format!("{name} no longer exists");
+                        return None;
+                    }
+                    files.status = format!(
+                        "{} {name}",
+                        if op == FileOp::Cut { "Cut" } else { "Copied" }
+                    );
+                    source
+                };
+                let name = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.clipboard = source.display().to_string();
+                self.file_clipboard = Some(FileClipboard {
+                    source,
+                    cut: op == FileOp::Cut,
+                });
+                Some(format!(
+                    "RUSTYOS_FILE_{} name={name}",
+                    if op == FileOp::Cut { "CUT" } else { "COPIED" }
+                ))
+            }
+            FileOp::Paste => {
+                let Some(clipboard) = self.file_clipboard.clone() else {
+                    if let Some(window) = self.windows.get_mut(index) {
+                        if let AppState::Files(files) = &mut window.state {
+                            files.status = "Clipboard is empty".to_string();
+                        }
+                    }
+                    return None;
+                };
+                let source_name = clipboard
+                    .source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let target = {
+                    let window = self.windows.get_mut(index)?;
+                    let AppState::Files(files) = &mut window.state else {
+                        return None;
+                    };
+                    let target = files.cwd.join(&source_name);
+                    if target.exists() {
+                        files.status = format!("{source_name} already exists here");
+                        return None;
+                    }
+                    target
+                };
+                if let Err(error) = crate::app_sandbox::copy_path(&clipboard.source, &target) {
+                    if let Some(window) = self.windows.get_mut(index) {
+                        if let AppState::Files(files) = &mut window.state {
+                            files.status = format!("Cannot paste: {error}");
+                        }
+                    }
+                    return None;
+                }
+                if clipboard.cut {
+                    if let Err(error) = crate::app_sandbox::remove_path(&clipboard.source) {
+                        if let Some(window) = self.windows.get_mut(index) {
+                            if let AppState::Files(files) = &mut window.state {
+                                files.status = format!("Copied, but cannot remove source: {error}");
+                            }
+                        }
+                        return None;
+                    }
+                    self.file_clipboard = None;
+                }
+                let mut updated = false;
+                if let Some(window) = self.windows.get_mut(index) {
+                    if let AppState::Files(files) = &mut window.state {
+                        files.refresh();
+                        files.selected = Some(source_name.clone());
+                        files.status = format!("Pasted {source_name}");
+                        window.layer_dirty = true;
+                        updated = true;
+                    }
+                }
+                if updated {
+                    self.mark_dirty();
+                }
+                Some(format!("RUSTYOS_FILE_PASTED name={source_name}"))
+            }
+        }
+    }
+
     fn window_index(&self, id: u64) -> Option<usize> {
         self.windows.iter().position(|window| window.id == id)
     }
@@ -559,6 +826,8 @@ impl Desktop {
             OverlayKind::AppMenu
         } else if self.control_center_open {
             OverlayKind::ControlCenter
+        } else if self.notifications_open {
+            OverlayKind::Notifications
         } else if self.launcher_open {
             OverlayKind::Launcher
         } else {
@@ -597,6 +866,9 @@ impl Desktop {
         } else if self.control_center_open {
             let cl = control_center_layout(self.width);
             (cl.panel.right() - 12.0, cl.panel.y + 10.0)
+        } else if self.notifications_open {
+            let nl = notifications_layout(self.width);
+            (nl.panel.right() - 12.0, nl.panel.y + 10.0)
         } else if self.launcher_open {
             let ll = launcher_layout(self.width, self.height);
             (ll.panel.center_x(), ll.panel.y + 24.0)
@@ -626,34 +898,72 @@ impl Desktop {
     }
 
     /// Wake interval in milliseconds for live apps (the Clock stopwatch or
-    /// timer while running), or `None` when nothing needs a periodic redraw.
+    /// timer while running, or a Preview slideshow), or `None` when nothing
+    /// needs a periodic redraw.
     pub fn next_tick_ms(&self) -> Option<u64> {
-        self.windows
-            .iter()
-            .any(|window| matches!(&window.state, AppState::Clock(clock_state) if clock_state.needs_tick()))
-            .then_some(250)
+        if self.alt_switcher_until.is_some() {
+            return Some(100);
+        }
+        let live = self.windows.iter().any(|window| match &window.state {
+            AppState::Clock(clock_state) => clock_state.needs_tick(),
+            AppState::Preview(preview) => preview.needs_tick(),
+            _ => false,
+        });
+        live.then_some(250)
     }
 
     /// Advance live apps to the current monotonic time and redraw a window
-    /// only when its displayed second or finished state changed.
+    /// only when its displayed second, finished state, or slide changed.
     pub fn tick_live(&mut self) {
         let now = self.mono_ms();
         let mut markers = Vec::new();
+        let mut notifications: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
         let mut changed = false;
+        if let Some(until) = self.alt_switcher_until {
+            if now >= until {
+                self.alt_switcher_until = None;
+                changed = true;
+            }
+        }
         for window in &mut self.windows {
-            if let AppState::Clock(clock_state) = &mut window.state {
-                let (marker, redraw) = clock_state.tick(now);
-                if redraw {
-                    window.layer_dirty = true;
-                    changed = true;
+            let mut new_title: Option<String> = None;
+            match &mut window.state {
+                AppState::Clock(clock_state) => {
+                    let (marker, redraw) = clock_state.tick(now);
+                    if redraw {
+                        window.layer_dirty = true;
+                        changed = true;
+                    }
+                    if let Some(marker) = marker {
+                        if marker == "RUSTYOS_CLOCK_TIMER_DONE" {
+                            notifications.push(("timer", "Clock", "Time's up!"));
+                        }
+                        markers.push(marker);
+                    }
                 }
-                if let Some(marker) = marker {
-                    markers.push(marker);
+                AppState::Preview(preview) => {
+                    let (marker, redraw) = preview.tick_slideshow(now);
+                    if redraw {
+                        window.layer_dirty = true;
+                        changed = true;
+                        new_title = Some(format!("Preview - {}", preview.file_name));
+                    }
+                    if let Some(marker) = marker {
+                        markers.push(marker);
+                    }
                 }
+                _ => {}
+            }
+            if let Some(title) = new_title {
+                window.title = title;
+                window.chrome_dirty = true;
             }
         }
         for marker in &markers {
             self.log(marker);
+        }
+        for (kind, title, body) in notifications {
+            self.push_notification(kind, title, body);
         }
         if changed {
             self.mark_dirty();
@@ -1034,6 +1344,30 @@ impl Desktop {
             );
         }
         Self::start_window_motion(window, old_rect, animate);
+        self.mark_dirty();
+    }
+
+    /// Toggle the focused window between its old rectangle and a full-screen
+    /// workspace rectangle.
+    fn toggle_fullscreen(&mut self, index: usize) {
+        let ws = workspace_rect(self.width, self.height);
+        let animate = self.motion_enabled();
+        let (app, fullscreen) = {
+            let window = &mut self.windows[index];
+            let old_rect = window.rect;
+            if let Some(restore) = window.restore_rect.take() {
+                window.rect = restore;
+            } else {
+                window.restore_rect = Some(window.rect);
+                window.rect = RectF::new(ws.x, ws.y, ws.w.max(200.0), ws.h.max(160.0));
+            }
+            Self::start_window_motion(window, old_rect, animate);
+            (window.kind.id(), window.restore_rect.is_some())
+        };
+        self.log(&format!(
+            "RUSTYOS_WINDOW_FULLSCREEN app={app} state={}",
+            if fullscreen { "fullscreen" } else { "restored" }
+        ));
         self.mark_dirty();
     }
 
@@ -1432,6 +1766,11 @@ impl Desktop {
         match crate::app_sandbox::write_bytes("files", &path, &bytes) {
             Ok(()) => {
                 self.log(&format!("RUSTYOS_SCREENSHOT_SAVED path={}", path.display()));
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.push_notification("screenshot", "Screenshot saved", &name);
                 Some(path)
             }
             Err(error) => {
@@ -1471,6 +1810,7 @@ impl Desktop {
             AppMenuItem::Zoom => self.toggle_zoom(index),
             AppMenuItem::TileLeft => self.tile_focused(true),
             AppMenuItem::TileRight => self.tile_focused(false),
+            AppMenuItem::Fullscreen => self.toggle_fullscreen(index),
             AppMenuItem::Close => self.close_window(id),
         }
     }
@@ -1488,6 +1828,7 @@ impl Desktop {
         let mut follow: Option<FollowUp> = None;
         let mut layer_dirty = false;
         let mut file_marker: Option<String> = None;
+        let mut file_op: Option<FileOp> = None;
         {
             let window = &mut self.windows[index];
             match &mut window.state {
@@ -1524,6 +1865,12 @@ impl Desktop {
                             file_marker = Some(format!("RUSTYOS_FILE_TRASHED name={name}"));
                         }
                         layer_dirty = true;
+                    } else if fl.copy.contains(x, y) {
+                        file_op = Some(FileOp::Copy);
+                    } else if fl.cut.contains(x, y) {
+                        file_op = Some(FileOp::Cut);
+                    } else if fl.paste.contains(x, y) {
+                        file_op = Some(FileOp::Paste);
                     } else if fl.list.contains(x, y) {
                         let row = ((y - fl.list.y) / fl.row_height).floor() as usize;
                         let visible =
@@ -1536,13 +1883,11 @@ impl Desktop {
                             if entry.is_dir {
                                 files.open_path(path);
                                 layer_dirty = true;
-                            } else if path
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-                            {
+                            } else if is_preview_image_path(&path) {
                                 match crate::app_sandbox::read_bytes("files", &path) {
                                     Ok(bytes) => match PreviewState::open(path, &bytes) {
-                                        Ok(preview) => {
+                                        Ok(mut preview) => {
+                                            preview.load_slides();
                                             follow = Some(FollowUp::OpenPreview(preview))
                                         }
                                         Err(error) => {
@@ -1894,6 +2239,10 @@ impl Desktop {
                         preview.zoom_in()
                     } else if layout.fit.contains(x, y) {
                         preview.reset_zoom()
+                    } else if layout.rotate.contains(x, y) {
+                        preview.rotate_cw()
+                    } else if layout.slideshow.contains(x, y) {
+                        preview.toggle_slideshow(now_ms)
                     } else {
                         None
                     };
@@ -1904,6 +2253,12 @@ impl Desktop {
                 }
                 AppState::Terminal(_) => {}
             }
+        }
+        if let Some(op) = file_op {
+            if let Some(marker) = self.files_clipboard_op(index, op) {
+                file_marker = Some(marker);
+            }
+            layer_dirty = true;
         }
         if layer_dirty {
             if let Some(window) = self.windows.get_mut(index) {
@@ -2026,6 +2381,7 @@ impl Desktop {
             || self.system_menu_open
             || self.app_menu_open
             || self.control_center_open
+            || self.notifications_open
             || self.confirm.is_some();
         let new_dock_hover = if overlay_open || !self.settings.show_dock {
             None
@@ -2082,6 +2438,9 @@ impl Desktop {
         self.pointer = (px, py);
         self.pointer_pressed = true;
         self.dirty = true;
+        if self.alt_switcher_until.take().is_some() {
+            self.mark_dirty();
+        }
 
         if let Some(kind) = self.confirm {
             let cl: ConfirmLayout = render::confirm_dialog_rects(self.width, self.height);
@@ -2116,21 +2475,34 @@ impl Desktop {
         }
         if self.launcher_open {
             let ll = launcher_layout(self.width, self.height);
-            let apps = filter_apps(&self.launcher_query);
-            let mut chosen: Option<AppKind> = None;
-            for (i, app) in apps.iter().take(ll.tiles.len()).enumerate() {
-                if ll.tiles[i].contains(px, py) {
-                    chosen = Some(*app);
-                    break;
+            let mut chosen: Option<LauncherResult> = None;
+            if self.launcher_query.trim().is_empty() {
+                let apps = filter_apps("");
+                for (i, app) in apps.iter().take(ll.tiles.len()).enumerate() {
+                    if ll.tiles[i].contains(px, py) {
+                        chosen = Some(LauncherResult::App(*app));
+                        break;
+                    }
+                }
+            } else {
+                let capacity = ll.result_capacity();
+                for (i, result) in self.launcher_results.iter().take(capacity).enumerate() {
+                    if ll.result_row(i).contains(px, py) {
+                        chosen = Some(result.clone());
+                        break;
+                    }
                 }
             }
-            if let Some(app) = chosen {
+            if let Some(result) = chosen {
                 self.launcher_open = false;
                 self.launcher_query.clear();
-                self.open_app(app);
+                self.launcher_results.clear();
+                self.activate_launcher_result(result);
                 self.mark_dirty();
             } else if !ll.panel.contains(px, py) {
                 self.launcher_open = false;
+                self.launcher_query.clear();
+                self.launcher_results.clear();
                 self.mark_dirty();
             }
             return None;
@@ -2174,6 +2546,26 @@ impl Desktop {
             self.update_hover();
             return None;
         }
+        if self.notifications_open {
+            let nl = notifications_layout(self.width);
+            if nl.panel.contains(px, py) {
+                if nl.dnd_toggle.contains(px, py) {
+                    self.do_not_disturb = !self.do_not_disturb;
+                    self.log(&format!(
+                        "RUSTYOS_NOTIFICATIONS_DND enabled={}",
+                        self.do_not_disturb
+                    ));
+                } else if nl.clear.contains(px, py) && !self.notifications.is_empty() {
+                    self.notifications.clear();
+                    self.log("RUSTYOS_NOTIFICATIONS_CLEARED");
+                }
+            } else {
+                self.notifications_open = false;
+            }
+            self.update_hover();
+            self.mark_dirty();
+            return None;
+        }
 
         // Menu bar.
         let active = self.active_app_label();
@@ -2194,12 +2586,16 @@ impl Desktop {
                 MenuBarHit::Search => {
                     self.launcher_open = true;
                     self.launcher_query.clear();
+                    self.rebuild_launcher_results();
                     self.log("RUSTYOS_LAUNCHER_OPEN");
                 }
                 MenuBarHit::Control => {
                     self.control_center_open = true;
                 }
-                MenuBarHit::Clock => {}
+                MenuBarHit::Clock => {
+                    self.notifications_open = true;
+                    self.log("RUSTYOS_NOTIFICATIONS_OPEN shown=true");
+                }
             }
             self.update_hover();
             self.mark_dirty();
@@ -2300,6 +2696,10 @@ impl Desktop {
     // ---------- Keyboard handling ----------
 
     fn handle_key(&mut self, key: Key, mods: Modifiers) -> Option<DesktopAction> {
+        if !(key == Key::Tab && mods.alt && !mods.ctrl) && self.alt_switcher_until.take().is_some()
+        {
+            self.mark_dirty();
+        }
         if let Some(kind) = self.confirm {
             match key {
                 Key::Escape => {
@@ -2331,11 +2731,16 @@ impl Desktop {
             }
             return None;
         }
-        if self.system_menu_open || self.app_menu_open || self.control_center_open {
+        if self.system_menu_open
+            || self.app_menu_open
+            || self.control_center_open
+            || self.notifications_open
+        {
             if key == Key::Escape {
                 self.system_menu_open = false;
                 self.app_menu_open = false;
                 self.control_center_open = false;
+                self.notifications_open = false;
                 self.hover_system = None;
                 self.hover_app = None;
                 self.mark_dirty();
@@ -2346,22 +2751,26 @@ impl Desktop {
             match key {
                 Key::Escape => {
                     self.launcher_open = false;
+                    self.launcher_query.clear();
+                    self.launcher_results.clear();
                     self.mark_dirty();
                 }
                 Key::Backspace => {
                     if self.launcher_query.pop().is_some() {
+                        self.rebuild_launcher_results();
                         self.mark_dirty();
                     } else {
                         self.launcher_open = false;
+                        self.launcher_results.clear();
                         self.mark_dirty();
                     }
                 }
                 Key::Enter => {
-                    let apps = filter_apps(&self.launcher_query);
-                    if let Some(app) = apps.first().copied() {
+                    if let Some(result) = self.launcher_results.first().cloned() {
                         self.launcher_open = false;
                         self.launcher_query.clear();
-                        self.open_app(app);
+                        self.launcher_results.clear();
+                        self.activate_launcher_result(result);
                         self.mark_dirty();
                     }
                 }
@@ -2369,6 +2778,7 @@ impl Desktop {
                     if !mods.ctrl && !mods.alt && self.launcher_query.chars().count() < 40 =>
                 {
                     self.launcher_query.push(ch);
+                    self.rebuild_launcher_results();
                     self.mark_dirty();
                 }
                 _ => {}
@@ -2379,12 +2789,35 @@ impl Desktop {
         // Alt+Tab (and Shift+Alt+Tab) cycles through open windows.
         if key == Key::Tab && mods.alt && !mods.ctrl {
             self.switch_window(mods.shift);
+            self.alt_switcher_until = Some(self.mono_ms() + 1500);
+            self.mark_dirty();
             return None;
         }
 
         let index = self.focused_index()?;
         if self.windows[index].minimized {
             return None;
+        }
+        if mods.ctrl && !mods.alt {
+            if let Key::Char(ch) = key {
+                let files_ready = matches!(&self.windows[index].state, AppState::Files(files) if files.prompt.is_none());
+                if files_ready {
+                    let op = match ch.to_ascii_lowercase() {
+                        'c' => Some(FileOp::Copy),
+                        'x' => Some(FileOp::Cut),
+                        'v' => Some(FileOp::Paste),
+                        _ => None,
+                    };
+                    if let Some(op) = op {
+                        if let Some(marker) = self.files_clipboard_op(index, op) {
+                            self.log(&marker);
+                        }
+                        self.windows[index].layer_dirty = true;
+                        self.mark_dirty();
+                        return None;
+                    }
+                }
+            }
         }
         let mut layer_dirty = false;
         let mut terminal_marker: Option<String> = None;
@@ -2406,6 +2839,22 @@ impl Desktop {
                     Key::Char(ch) if mods.ctrl && (ch == 'l' || ch == 'L') => {
                         terminal.lines.clear();
                         layer_dirty = true;
+                    }
+                    Key::Char(ch) if mods.ctrl && (ch == 'v' || ch == 'V') => {
+                        for ch in clipboard.chars() {
+                            if terminal.input.chars().count() >= 240 {
+                                break;
+                            }
+                            let ch = if ch == '\n' || ch == '\r' || ch == '\t' {
+                                ' '
+                            } else {
+                                ch
+                            };
+                            if !ch.is_control() {
+                                terminal.input.push(ch);
+                                layer_dirty = true;
+                            }
+                        }
                     }
                     Key::Char(ch) if !mods.ctrl && !mods.alt => {
                         if !ch.is_control() && terminal.input.chars().count() < 240 {
@@ -2523,12 +2972,20 @@ impl Desktop {
                     }
                 }
                 AppState::Calculator(calc) => {
-                    let changed = match key {
-                        Key::Char(ch) if !mods.ctrl && !mods.alt => calc.press(&ch.to_string()),
-                        Key::Enter => calc.press("="),
-                        Key::Backspace | Key::Delete => calc.press("DEL"),
-                        Key::Escape => calc.press("AC"),
-                        _ => false,
+                    let changed = if mods.ctrl && matches!(key, Key::Char('c' | 'C')) {
+                        let text = calc.display();
+                        next_clipboard = Some(text.clone());
+                        file_marker =
+                            Some(format!("RUSTYOS_CLIPBOARD_COPY app=calculator text={text}"));
+                        true
+                    } else {
+                        match key {
+                            Key::Char(ch) if !mods.ctrl && !mods.alt => calc.press(&ch.to_string()),
+                            Key::Enter => calc.press("="),
+                            Key::Backspace | Key::Delete => calc.press("DEL"),
+                            Key::Escape => calc.press("AC"),
+                            _ => false,
+                        }
                     };
                     if changed {
                         layer_dirty = true;
@@ -2586,6 +3043,9 @@ impl Desktop {
                         }
                         Key::Escape => changed = reminders.clear_input(),
                         Key::Backspace => changed = reminders.backspace(),
+                        Key::Char(ch) if mods.ctrl && (ch == 'v' || ch == 'V') => {
+                            changed = reminders.paste_text(&clipboard);
+                        }
                         Key::Char(ch) if !mods.ctrl && !mods.alt && !ch.is_control() => {
                             changed = reminders.push_input(ch);
                         }
@@ -2668,6 +3128,7 @@ impl Desktop {
                     self.system_menu_open = false;
                     self.app_menu_open = false;
                     self.control_center_open = false;
+                    self.notifications_open = false;
                     self.mark_dirty();
                     None
                 } else {
@@ -2691,6 +3152,7 @@ impl Desktop {
             || self.system_menu_open
             || self.app_menu_open
             || self.control_center_open
+            || self.notifications_open
             || self.confirm.is_some()
         {
             return;
@@ -3087,7 +3549,24 @@ impl Desktop {
                 .blit_layer(&self.dock_layer, 0, self.dock_origin_y);
         }
 
-        if self.overlay_kind() != OverlayKind::None {
+        let alt_tab_entries: Vec<(String, String, bool)> = if self.alt_switcher_until.is_some() {
+            self.windows
+                .iter()
+                .rev()
+                .filter(|window| !window.minimized)
+                .take(8)
+                .map(|window| {
+                    (
+                        window.title.clone(),
+                        window.kind.short_name().to_string(),
+                        Some(window.id) == self.focused,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self.overlay_kind() != OverlayKind::None || !alt_tab_entries.is_empty() {
             let draw_current = |target: &mut Canvas| {
                 draw_overlays(
                     target,
@@ -3101,8 +3580,17 @@ impl Desktop {
                     self.app_menu_anchor,
                     self.hover_app,
                     self.control_center_open,
+                    self.notifications_open,
+                    &self.notifications,
+                    self.do_not_disturb,
+                    if alt_tab_entries.is_empty() {
+                        None
+                    } else {
+                        Some(alt_tab_entries.as_slice())
+                    },
                     self.launcher_open,
                     &self.launcher_query,
+                    &self.launcher_results,
                     &self.settings,
                     &self.theme,
                     &self.fonts,
@@ -3183,6 +3671,36 @@ impl Desktop {
         for ch in text.chars() {
             let _ = self.synthetic_key(Key::Char(ch), none);
         }
+    }
+
+    /// Click the Files row whose visible label is `name`.
+    fn synthetic_click_files_row(&mut self, name: &str) -> bool {
+        let Some(rect) = self.window_rect_by_kind(AppKind::Files) else {
+            return false;
+        };
+        let fl = files_layout(window_content_rect(rect));
+        let show_hidden = self.settings.show_hidden_files;
+        let row = self.windows.iter().find_map(|window| match &window.state {
+            AppState::Files(files) => files
+                .visible_entry_indices(show_hidden)
+                .iter()
+                .position(|&index| {
+                    files
+                        .entries
+                        .get(index)
+                        .is_some_and(|entry| entry.name == name)
+                })
+                .map(|row| row.saturating_sub(files.scroll)),
+            _ => None,
+        });
+        let Some(row) = row else {
+            return false;
+        };
+        self.synthetic_click(
+            fl.list.x + 60.0,
+            fl.list.y + row as f32 * fl.row_height + fl.row_height * 0.5,
+        );
+        true
     }
 
     fn window_rect_by_kind(&self, kind: AppKind) -> Option<RectF> {
@@ -3542,7 +4060,274 @@ impl Desktop {
             passed += 1;
         }
 
-        // 15. Compose a frame to prove layers render.
+        // 15. Preview polish: create a second image, rotate, and run the slideshow.
+        total += 1;
+        let preview_path2 = self.home.join("Pictures/SelfTest2.png");
+        let second_png = Canvas::new(20, 30, design_tokens::Color::hex(0xFF8A3D))
+            .encode_png()
+            .unwrap_or_default();
+        let wrote_second =
+            crate::app_sandbox::write_bytes("files", &preview_path2, &second_png).is_ok();
+        let previous_preview_name = self.windows.iter().find_map(|window| match &window.state {
+            AppState::Preview(preview) => Some(preview.file_name.clone()),
+            _ => None,
+        });
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Preview) {
+            for window in &mut self.windows {
+                if let AppState::Preview(preview) = &mut window.state {
+                    preview.load_slides();
+                }
+            }
+            let pl = preview_layout(window_content_rect(rect));
+            self.synthetic_click(pl.rotate.center_x(), pl.rotate.center_y());
+            self.synthetic_click(pl.slideshow.center_x(), pl.slideshow.center_y());
+        }
+        let mut preview_polish_ok = false;
+        if wrote_second {
+            let mut rotated = false;
+            let mut started = false;
+            for window in &mut self.windows {
+                if let AppState::Preview(preview) = &mut window.state {
+                    rotated = preview.rotation == 90 && preview.slides.len() >= 2;
+                    started = preview.slideshow && preview.can_slideshow();
+                    if started {
+                        let next = preview
+                            .slide_started_ms
+                            .saturating_add(crate::apps::PREVIEW_SLIDE_MS);
+                        let _ = preview.tick_slideshow(next);
+                    }
+                }
+            }
+            let slid = self.windows.iter().any(|window| match &window.state {
+                AppState::Preview(preview) => {
+                    previous_preview_name.as_deref() != Some(preview.file_name.as_str())
+                        && preview.rotation == 0
+                }
+                _ => false,
+            });
+            for window in &mut self.windows {
+                if let AppState::Preview(preview) = &mut window.state {
+                    preview.slideshow = false;
+                }
+            }
+            preview_polish_ok = rotated && started && slid;
+        }
+        self.log(&format!(
+            "RUSTYOS_SELFTEST_PREVIEW_POLISH ok={preview_polish_ok}"
+        ));
+        if preview_polish_ok {
+            passed += 1;
+        }
+
+        // 16. Files clipboard: copy and cut through the footer buttons, paste into a folder.
+        total += 1;
+        let (fx, fy) = dock_icon_center(&dock, AppKind::Files.dock_index());
+        self.synthetic_click(fx, fy);
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Files) {
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.new_file.center_x(), fl.new_file.center_y());
+            self.synthetic_type("copy-src.txt");
+            let _ = self.synthetic_key(Key::Enter, Modifiers::default());
+        }
+        let created_copy_src = self.home.join("copy-src.txt").exists();
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Files) {
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.copy.center_x(), fl.copy.center_y());
+        }
+        let copied = self
+            .file_clipboard
+            .as_ref()
+            .is_some_and(|entry| !entry.cut && entry.source.ends_with("copy-src.txt"));
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Files) {
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.new_folder.center_x(), fl.new_folder.center_y());
+        }
+        let made_folder = self.home.join("New Folder").is_dir();
+        let entered = self.synthetic_click_files_row("New Folder");
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Files) {
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.paste.center_x(), fl.paste.center_y());
+        }
+        let copy_pasted = self.home.join("New Folder/copy-src.txt").exists()
+            && self.home.join("copy-src.txt").exists();
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Files) {
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.up.center_x(), fl.up.center_y());
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.new_file.center_x(), fl.new_file.center_y());
+            self.synthetic_type("cut-src.txt");
+            let _ = self.synthetic_key(Key::Enter, Modifiers::default());
+        }
+        let created_cut_src = self.home.join("cut-src.txt").exists();
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Files) {
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.cut.center_x(), fl.cut.center_y());
+        }
+        let cut_copied = self.file_clipboard.as_ref().is_some_and(|entry| entry.cut);
+        let entered_again = self.synthetic_click_files_row("New Folder");
+        if let Some(rect) = self.window_rect_by_kind(AppKind::Files) {
+            let fl = files_layout(window_content_rect(rect));
+            self.synthetic_click(fl.paste.center_x(), fl.paste.center_y());
+        }
+        let cut_pasted = !self.home.join("cut-src.txt").exists()
+            && self.home.join("New Folder/cut-src.txt").exists();
+        let files_clipboard_ok = created_copy_src
+            && copied
+            && made_folder
+            && entered
+            && copy_pasted
+            && created_cut_src
+            && cut_copied
+            && entered_again
+            && cut_pasted;
+        self.log(&format!(
+            "RUSTYOS_SELFTEST_FILES_CLIPBOARD ok={files_clipboard_ok}"
+        ));
+        if files_clipboard_ok {
+            passed += 1;
+        }
+
+        // 17. Notifications: screenshot entry, Do Not Disturb, Clear, and close.
+        total += 1;
+        let mb = self.menu_bar();
+        self.synthetic_click(mb.clock.center_x(), mb.clock.center_y());
+        let mut notifications_ok = self.notifications_open
+            && self
+                .notifications
+                .iter()
+                .any(|entry| entry.title == "Screenshot saved");
+        let nl = notifications_layout(self.width);
+        self.synthetic_click(nl.dnd_toggle.center_x(), nl.dnd_toggle.center_y());
+        let dnd_on = self.do_not_disturb;
+        let before = self.notifications.len();
+        let _ = self.take_screenshot();
+        let suppressed = self.notifications.len() == before;
+        let nl = notifications_layout(self.width);
+        self.synthetic_click(nl.clear.center_x(), nl.clear.center_y());
+        let cleared = self.notifications.is_empty();
+        let nl = notifications_layout(self.width);
+        self.synthetic_click(nl.dnd_toggle.center_x(), nl.dnd_toggle.center_y());
+        let dnd_off = !self.do_not_disturb;
+        let _ = self.synthetic_key(Key::Escape, Modifiers::default());
+        notifications_ok = notifications_ok && dnd_on && suppressed && cleared && dnd_off;
+        self.log(&format!(
+            "RUSTYOS_SELFTEST_NOTIFICATIONS ok={notifications_ok}"
+        ));
+        if notifications_ok {
+            passed += 1;
+        }
+
+        // 18. Launcher global search: a Settings page and a home file.
+        total += 1;
+        let mb = self.menu_bar();
+        self.synthetic_click(mb.search.center_x(), mb.search.center_y());
+        self.synthetic_type("display");
+        let found_setting = self
+            .launcher_results
+            .iter()
+            .any(|result| matches!(result, LauncherResult::Setting(SettingsPage::Display)));
+        let _ = self.synthetic_key(Key::Escape, Modifiers::default());
+        let mb = self.menu_bar();
+        self.synthetic_click(mb.search.center_x(), mb.search.center_y());
+        self.synthetic_type("untitled");
+        let found_file = self.launcher_results.iter().any(|result| {
+            matches!(result, LauncherResult::File(path) if path.ends_with("Documents/Untitled.txt"))
+        });
+        let _ = self.synthetic_key(Key::Escape, Modifiers::default());
+        let search_ok = found_setting && found_file && !self.launcher_open;
+        self.log(&format!("RUSTYOS_SELFTEST_SEARCH ok={search_ok}"));
+        if search_ok {
+            passed += 1;
+        }
+
+        // 19. Clipboard, Full Screen, and the Alt+Tab switcher overlay.
+        total += 1;
+        let ctrl = Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        let alt = Modifiers {
+            ctrl: false,
+            shift: false,
+            alt: true,
+        };
+        let (cx, cy) = dock_icon_center(&dock, AppKind::Calculator.dock_index());
+        self.synthetic_click(cx, cy);
+        let _ = self.synthetic_key(Key::Char('c'), ctrl);
+        let copied_display = self.clipboard == "42";
+        for window in &mut self.windows {
+            if let AppState::Reminders(reminders) = &mut window.state {
+                reminders.input.clear();
+            }
+        }
+        let (rx, ry) = dock_icon_center(&dock, AppKind::Reminders.dock_index());
+        self.synthetic_click(rx, ry);
+        let _ = self.synthetic_key(Key::Char('v'), ctrl);
+        let pasted_clipboard = self.windows.iter().any(|window| match &window.state {
+            AppState::Reminders(reminders) => reminders.input == "42",
+            _ => false,
+        });
+        for window in &mut self.windows {
+            if let AppState::Reminders(reminders) = &mut window.state {
+                reminders.input.clear();
+            }
+        }
+        let before_rect = self.window_rect_by_kind(AppKind::Reminders);
+        let mb = self.menu_bar();
+        self.synthetic_click(mb.app.center_x(), mb.app.center_y());
+        let (_, items) = app_menu_layout(mb.app);
+        if let Some((_, fullscreen)) = items
+            .iter()
+            .find(|(item, _)| *item == AppMenuItem::Fullscreen)
+        {
+            self.synthetic_click(fullscreen.center_x(), fullscreen.center_y());
+        }
+        let ws = workspace_rect(self.width, self.height);
+        let full_ok = self
+            .window_rect_by_kind(AppKind::Reminders)
+            .is_some_and(|rect| {
+                (rect.x - ws.x).abs() < 0.5
+                    && (rect.y - ws.y).abs() < 0.5
+                    && (rect.w - ws.w).abs() < 0.5
+                    && (rect.h - ws.h).abs() < 0.5
+            });
+        let mb = self.menu_bar();
+        self.synthetic_click(mb.app.center_x(), mb.app.center_y());
+        let (_, items) = app_menu_layout(mb.app);
+        if let Some((_, fullscreen)) = items
+            .iter()
+            .find(|(item, _)| *item == AppMenuItem::Fullscreen)
+        {
+            self.synthetic_click(fullscreen.center_x(), fullscreen.center_y());
+        }
+        let restored_ok = match (before_rect, self.window_rect_by_kind(AppKind::Reminders)) {
+            (Some(before), Some(restored)) => {
+                (before.x - restored.x).abs() < 0.5 && (before.w - restored.w).abs() < 0.5
+            }
+            _ => false,
+        };
+        let _ = self.synthetic_key(Key::Tab, alt);
+        let switched =
+            self.focused_index().map(|index| self.windows[index].kind) == Some(AppKind::Calculator);
+        let overlay_on = self.alt_switcher_until.is_some();
+        let _ = self.synthetic_key(Key::Escape, Modifiers::default());
+        let overlay_off = self.alt_switcher_until.is_none();
+        let desktop_polish_ok = copied_display
+            && pasted_clipboard
+            && full_ok
+            && restored_ok
+            && switched
+            && overlay_on
+            && overlay_off;
+        self.log(&format!(
+            "RUSTYOS_SELFTEST_DESKTOP_POLISH ok={desktop_polish_ok}"
+        ));
+        if desktop_polish_ok {
+            passed += 1;
+        }
+
+        // 20. Compose a frame to prove layers render.
         total += 1;
         let width = self.width;
         let height = self.height;
@@ -3581,8 +4366,13 @@ fn draw_overlays(
     app_menu_anchor: RectF,
     hover_app: Option<AppMenuItem>,
     control_center_open: bool,
+    notifications_open: bool,
+    notifications: &[DesktopNotification],
+    do_not_disturb: bool,
+    alt_tab: Option<&[(String, String, bool)]>,
     launcher_open: bool,
     launcher_query: &str,
+    launcher_results: &[LauncherResult],
     settings: &SessionSettings,
     theme: &Theme,
     fonts: &Fonts,
@@ -3601,11 +4391,28 @@ fn draw_overlays(
         if control_center_open {
             render::draw_control_center(target, width, settings, theme, fonts);
         }
+        if notifications_open {
+            render::draw_notifications(target, width, notifications, do_not_disturb, theme, fonts);
+        }
         if launcher_open {
-            render::draw_launcher(target, width, height, launcher_query, theme, fonts);
+            render::draw_launcher(
+                target,
+                width,
+                height,
+                launcher_query,
+                launcher_results,
+                theme,
+                fonts,
+            );
         }
     }
+    if let Some(entries) = alt_tab {
+        render::draw_alt_tab_switcher(target, width, height, entries, theme, fonts);
+    }
 }
+
+#[cfg(test)]
+mod tests_extra;
 
 #[cfg(test)]
 mod tests {

@@ -7,6 +7,45 @@ are later roadmap work, not requirements to boot or test the current VM.
 
 ## Done in 0.2 (desktop preview and follow-up)
 
+- **Desktop polish wave 1 (2026-12-27, local only, not committed or run in QEMU):**
+  **Preview** now decodes PNG, JPEG, GIF (first frame), and WebP (first
+  animation frame) through new pure-Rust crates (`jpeg-decoder`, `gif`,
+  `image-webp`; see `docs/licenses.md`), adds 90° clockwise **Rotate**, and a
+  **Slideshow** through sibling images in the same folder (3 s per slide,
+  wraps, stops on a read error); markers `RUSTYOS_PREVIEW_ROTATE`,
+  `RUSTYOS_PREVIEW_SLIDESHOW`, `RUSTYOS_PREVIEW_SLIDE`. **Files** adds
+  **Copy**, **Cut**, and **Paste** footer buttons and Ctrl+C/X/V, backed by
+  new `files` helper operations `--copy <src> <dst>` and `--remove <path>`
+  (home-only, no overwrite, no symlinks or `..`; copy capped at 32 MiB and
+  512 entries, remove at 4,096 entries; host fallback for unit tests).
+  **Notifications:** clicking the menu bar clock opens a notification center
+  with Do Not Disturb, Clear, and a list (newest first) that records timer
+  completion and saved screenshots; markers `RUSTYOS_NOTIFICATIONS_OPEN`,
+  `RUSTYOS_NOTIFICATIONS_DND`, `RUSTYOS_NOTIFICATIONS_CLEARED`, and
+  `RUSTYOS_NOTIFICATION`. **Clipboard and window polish:** the shared desktop
+  clipboard now works in Notes (Ctrl+C/X/V), Calculator (Ctrl+C copies the
+  display), Reminders (Ctrl+V paste), Terminal (Ctrl+V paste), and Files
+  (Copy/Cut also places the path on the clipboard); the app menu adds **Full
+  Screen** (fills the workspace, toggles back to the old rect); Alt+Tab and
+  Shift+Alt+Tab show a switcher overlay for 1.5 s or until the next non-Tab
+  key or click. **Launcher** now mixes apps, Settings pages, unfinished open
+  Reminders, and home file/folder names (depth 2, skips hidden entries,
+  `Applications`, `Trash`, and `node_modules`; at most 12 files and 24 total
+  results); click or Enter opens the choice, marker `RUSTYOS_SEARCH_OPEN`.
+  Host checks passed: `cargo fmt --all --check`, host and musl clippy with
+  `-D warnings`, and 246 workspace tests (including five new desktop-polish
+  UI tests for Preview rotation/slideshow, Files copy/cut/paste buttons,
+  notification center DND/clear, Launcher mixed search, and clipboard +
+  Full Screen + Alt+Tab overlay). Built `test.iso` (111,669,248 bytes, SHA-256
+  `ea6656ae…`, initramfs 94,563,037 bytes); the self-test was extended to
+  20 checks and passed 20/20 in QEMU on DRM + FAT16 disk (`uptime_ms=19640`),
+  and `tests/qemu-smoke.mjs` passed on the new ISO (desktop ready 21,669 ms
+  wall, persistence reboot 21,309 ms; 44 screenshots, 21 frames, guest uptime
+  678,230 ms). The smoke test now checks notifications DND/Clear, Preview
+  rotate/slideshow, Files copy/cut/paste, Full Screen, Launcher Settings/file
+  search, Alt+Tab overlay capture, and Calculator Ctrl+C. Still deferred from the brainstorm: Photos grid app and
+  set-as-wallpaper, Files multi-select/search/ZIP/Open With UI, reminder due
+  times while Clock is closed, and Notes content search.
 - **Clock, Preview, Calculator history, and Alt+Tab (2026-12-27):** the
   desktop now has twelve built-in apps. **Clock** (dock index 10) shows UTC
   session time and date with a stopwatch (Start/Pause, Reset, shows MM:SS or H:MM:SS) and a 1–60

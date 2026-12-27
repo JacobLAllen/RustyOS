@@ -132,6 +132,81 @@ pub fn filter_apps(query: &str) -> Vec<AppKind> {
         .collect()
 }
 
+/// One mixed result in the Launcher search list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherResult {
+    App(AppKind),
+    Setting(SettingsPage),
+    File(PathBuf),
+    Reminder(String),
+}
+
+impl LauncherResult {
+    pub fn title(&self) -> String {
+        match self {
+            LauncherResult::App(app) => app.name().to_string(),
+            LauncherResult::Setting(page) => page.label().to_string(),
+            LauncherResult::File(path) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string()),
+            LauncherResult::Reminder(text) => text.clone(),
+        }
+    }
+
+    pub fn subtitle(&self) -> String {
+        match self {
+            LauncherResult::App(_) => "Application".to_string(),
+            LauncherResult::Setting(_) => "System Settings".to_string(),
+            LauncherResult::File(path) => path
+                .parent()
+                .map(|parent| parent.display().to_string())
+                .unwrap_or_default(),
+            LauncherResult::Reminder(_) => "Reminders".to_string(),
+        }
+    }
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            LauncherResult::App(_) => "app",
+            LauncherResult::Setting(_) => "setting",
+            LauncherResult::File(_) => "file",
+            LauncherResult::Reminder(_) => "reminder",
+        }
+    }
+}
+
+/// Settings pages whose names match a Launcher query.
+pub fn filter_settings(query: &str) -> Vec<SettingsPage> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    SettingsPage::ALL
+        .iter()
+        .copied()
+        .filter(|page| page.label().to_ascii_lowercase().contains(&needle))
+        .collect()
+}
+
+/// True when a path has an image extension that Preview can open.
+pub fn is_preview_image_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        matches!(
+            ext.to_string_lossy().to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp"
+        )
+    })
+}
+
+/// A notification shown in the notification center.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopNotification {
+    pub title: String,
+    pub body: String,
+    pub time: String,
+}
+
 /// A directory row in Files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntryItem {
@@ -1040,6 +1115,25 @@ impl RemindersState {
         self.input.pop().is_some()
     }
 
+    /// Append clipboard text to the input. Newlines become spaces and control
+    /// characters are skipped. Returns true when the input changed.
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        let mut changed = false;
+        for ch in text.chars() {
+            if self.input.chars().count() >= REMINDERS_MAX_CHARS {
+                break;
+            }
+            if ch == '\n' || ch == '\r' || ch == '\t' {
+                if self.push_input(' ') {
+                    changed = true;
+                }
+            } else if !ch.is_control() && self.push_input(ch) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn clear_input(&mut self) -> bool {
         if self.input.is_empty() {
             false
@@ -1710,14 +1804,24 @@ impl PreviewZoom {
     }
 }
 
-/// State of the Preview app. Images are decoded once when opened; zoom
-/// changes only affect drawing.
+/// Milliseconds each slideshow image stays on screen.
+pub const PREVIEW_SLIDE_MS: u64 = 3000;
+
+/// State of the Preview app. Images are decoded once when opened; zoom and
+/// rotation changes only affect drawing.
 #[derive(Clone, Debug)]
 pub struct PreviewState {
     pub path: Option<PathBuf>,
     pub file_name: String,
     pub image: Option<glass_render::Canvas>,
     pub zoom: PreviewZoom,
+    /// Clockwise rotation in degrees: 0, 90, 180, or 270.
+    pub rotation: u16,
+    /// Image files in the opened file's folder, in folder order.
+    pub slides: Vec<PathBuf>,
+    pub slide_index: usize,
+    pub slideshow: bool,
+    pub slide_started_ms: u64,
 }
 
 impl PreviewState {
@@ -1727,10 +1831,16 @@ impl PreviewState {
             file_name: String::new(),
             image: None,
             zoom: PreviewZoom::Fit,
+            rotation: 0,
+            slides: Vec::new(),
+            slide_index: 0,
+            slideshow: false,
+            slide_started_ms: 0,
         }
     }
 
-    /// Decode PNG bytes read from `path` and build a Preview state.
+    /// Decode image bytes read from `path` and build a Preview state.
+    /// Supports PNG, JPEG, GIF (first frame), and WebP.
     pub fn open(path: PathBuf, bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > PREVIEW_MAX_FILE_BYTES {
             return Err(format!(
@@ -1738,7 +1848,7 @@ impl PreviewState {
                 bytes.len()
             ));
         }
-        let image = glass_render::Canvas::load_png_bytes(bytes)?;
+        let image = glass_render::Canvas::load_image_bytes(bytes)?;
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -1748,7 +1858,112 @@ impl PreviewState {
             file_name,
             image: Some(image),
             zoom: PreviewZoom::Fit,
+            rotation: 0,
+            slides: Vec::new(),
+            slide_index: 0,
+            slideshow: false,
+            slide_started_ms: 0,
         })
+    }
+
+    /// Fill `slides` from the image's folder so slideshow can step through
+    /// sibling images.
+    pub fn load_slides(&mut self) {
+        self.slides.clear();
+        self.slide_index = 0;
+        let Some(path) = &self.path else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let Ok(entries) = crate::app_sandbox::list_dir(parent) else {
+            return;
+        };
+        for entry in entries {
+            if entry.is_dir {
+                continue;
+            }
+            let candidate = parent.join(&entry.name);
+            if is_preview_image_path(&candidate) {
+                if self.path.as_deref() == Some(candidate.as_path()) {
+                    self.slide_index = self.slides.len();
+                }
+                self.slides.push(candidate);
+            }
+        }
+        if self.slides.is_empty() {
+            if let Some(path) = &self.path {
+                self.slides.push(path.clone());
+            }
+        }
+    }
+
+    pub fn can_slideshow(&self) -> bool {
+        self.slides.len() > 1
+    }
+
+    /// Rotate the view 90 degrees clockwise. Returns a serial marker.
+    pub fn rotate_cw(&mut self) -> Option<String> {
+        self.image.as_ref()?;
+        self.rotation = (self.rotation + 90) % 360;
+        Some(format!("RUSTYOS_PREVIEW_ROTATE degrees={}", self.rotation))
+    }
+
+    /// Start or stop the slideshow. Returns a serial marker on change.
+    pub fn toggle_slideshow(&mut self, now_ms: u64) -> Option<String> {
+        if self.image.is_none() || !self.can_slideshow() {
+            return None;
+        }
+        self.slideshow = !self.slideshow;
+        self.slide_started_ms = now_ms;
+        Some(format!(
+            "RUSTYOS_PREVIEW_SLIDESHOW state={}",
+            if self.slideshow { "started" } else { "stopped" }
+        ))
+    }
+
+    pub fn needs_tick(&self) -> bool {
+        self.slideshow
+    }
+
+    /// Advance the slideshow when its dwell time has passed. Returns the
+    /// marker to log (or None) and whether the window must redraw.
+    pub fn tick_slideshow(&mut self, now_ms: u64) -> (Option<String>, bool) {
+        if !self.slideshow || self.slides.len() < 2 {
+            return (None, false);
+        }
+        if now_ms.saturating_sub(self.slide_started_ms) < PREVIEW_SLIDE_MS {
+            return (None, false);
+        }
+        let next_index = (self.slide_index + 1) % self.slides.len();
+        let next_path = self.slides[next_index].clone();
+        let loaded = crate::app_sandbox::read_bytes("files", &next_path)
+            .ok()
+            .and_then(|bytes| PreviewState::open(next_path.clone(), &bytes).ok());
+        let Some(next) = loaded else {
+            self.slideshow = false;
+            return (
+                Some("RUSTYOS_PREVIEW_SLIDESHOW state=stopped error=read".to_string()),
+                true,
+            );
+        };
+        self.path = next.path;
+        self.file_name = next.file_name;
+        self.image = next.image;
+        self.rotation = 0;
+        self.slide_index = next_index;
+        self.slide_started_ms = now_ms;
+        (
+            Some(format!(
+                "RUSTYOS_PREVIEW_SLIDE index={next_index} path={}",
+                self.path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+            )),
+            true,
+        )
     }
 
     pub fn dimensions(&self) -> Option<(u32, u32)> {

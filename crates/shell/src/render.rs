@@ -8,7 +8,7 @@ use glass_render::icons::{draw_app_icon, draw_glyph, AppIcon, Glyph};
 use glass_render::{Canvas, FontWeight, Fonts, RectF};
 
 use crate::animation::dock_bounce_offset;
-use crate::apps::{filter_apps, AppKind};
+use crate::apps::{filter_apps, AppKind, DesktopNotification, LauncherResult};
 use crate::layout::*;
 use crate::settings::{SessionSettings, ThemePreset};
 use crate::ui::{draw_button, draw_toggle, truncate_to_width};
@@ -439,12 +439,13 @@ pub fn draw_app_menu(
             AppMenuItem::Zoom => ("Zoom", false),
             AppMenuItem::TileLeft => ("Tile Left", false),
             AppMenuItem::TileRight => ("Tile Right", false),
+            AppMenuItem::Fullscreen => ("Full Screen", false),
             AppMenuItem::Close => ("Close Window", true),
         };
         let hovered = hovered == Some(item);
         draw_menu_row(canvas, rect, label, hovered, danger, theme, fonts);
     }
-    let sep_y = items[3].1.bottom() + 8.0;
+    let sep_y = items[4].1.bottom() + 8.0;
     canvas.fill_rect(
         RectF::new(panel.x + 10.0, sep_y, panel.w - 20.0, 1.0),
         p.separator,
@@ -561,6 +562,7 @@ pub fn draw_launcher(
     width: u32,
     height: u32,
     query: &str,
+    results: &[LauncherResult],
     theme: &Theme,
     fonts: &Fonts,
 ) {
@@ -611,7 +613,7 @@ pub fn draw_launcher(
         fonts.draw_middle(
             canvas,
             FontWeight::Regular,
-            "Search apps",
+            "Search apps, files, and settings",
             text_x,
             ll.search.center_y(),
             13.0,
@@ -639,12 +641,51 @@ pub fn draw_launcher(
         );
     }
 
-    let apps = filter_apps(query);
-    if apps.is_empty() {
+    if query.trim().is_empty() {
+        let apps = filter_apps("");
+        for (index, app) in apps.iter().take(ll.tiles.len()).enumerate() {
+            let tile = ll.tiles[index];
+            let card_fill = if theme.uses_opaque_surfaces() {
+                theme.surface(Material::GlassClear).effective_fill(true)
+            } else {
+                p.fill_subtle.mix(p.fill, 0.35)
+            };
+            canvas.fill_round_rect_gradient(
+                tile,
+                14.0,
+                card_fill.lighten(0.03),
+                card_fill.darken(0.02),
+            );
+            canvas.stroke_round_rect(tile.inset(0.5), 13.5, 1.0, p.separator);
+            let icon_size = 46.0_f32.min(tile.h * 0.4);
+            let icon_y = tile.y + tile.h * 0.36;
+            draw_app_icon(
+                canvas,
+                tile.center_x(),
+                icon_y,
+                icon_size,
+                app.icon(),
+                theme,
+            );
+            let label =
+                truncate_to_width(fonts, FontWeight::Medium, app.name(), 12.0, tile.w - 16.0);
+            fonts.draw_center_middle(
+                canvas,
+                FontWeight::Medium,
+                &label,
+                tile.center_x(),
+                tile.bottom() - 24.0,
+                12.0,
+                p.text_primary,
+            );
+        }
+        return;
+    }
+    if results.is_empty() {
         fonts.draw_center_middle(
             canvas,
             FontWeight::Regular,
-            "No apps match your search.",
+            "No apps, files, reminders, or settings match.",
             ll.panel.center_x(),
             ll.search.bottom() + 70.0,
             13.0,
@@ -652,39 +693,261 @@ pub fn draw_launcher(
         );
         return;
     }
-    for (index, app) in apps.iter().take(ll.tiles.len()).enumerate() {
-        let tile = ll.tiles[index];
-        let card_fill = if theme.uses_opaque_surfaces() {
+    let capacity = ll.result_capacity();
+    if results.len() > capacity {
+        let more = format!("+{} more results", results.len() - capacity);
+        fonts.draw_right(
+            canvas,
+            FontWeight::Regular,
+            &more,
+            ll.panel.right() - 18.0,
+            ll.panel.bottom() - 14.0,
+            10.5,
+            p.text_tertiary,
+        );
+    }
+    for (index, result) in results.iter().take(capacity).enumerate() {
+        let row = ll.result_row(index);
+        let fill = if theme.uses_opaque_surfaces() {
             theme.surface(Material::GlassClear).effective_fill(true)
         } else {
-            p.fill_subtle.mix(p.fill, 0.35)
+            p.fill_subtle.mix(p.fill, 0.3)
         };
-        canvas.fill_round_rect_gradient(
-            tile,
-            14.0,
-            card_fill.lighten(0.03),
-            card_fill.darken(0.02),
-        );
-        canvas.stroke_round_rect(tile.inset(0.5), 13.5, 1.0, p.separator);
-        let icon_size = 46.0_f32.min(tile.h * 0.4);
-        let icon_y = tile.y + tile.h * 0.36;
-        draw_app_icon(
-            canvas,
-            tile.center_x(),
-            icon_y,
-            icon_size,
-            app.icon(),
-            theme,
-        );
-        let label = truncate_to_width(fonts, FontWeight::Medium, app.name(), 12.0, tile.w - 16.0);
-        fonts.draw_center_middle(
+        canvas.fill_round_rect(row, 10.0, fill);
+        canvas.stroke_round_rect(row.inset(0.5), 9.5, 1.0, p.separator);
+        match result {
+            LauncherResult::App(app) => {
+                draw_app_icon(
+                    canvas,
+                    row.x + 22.0,
+                    row.center_y(),
+                    22.0,
+                    app.icon(),
+                    theme,
+                );
+            }
+            LauncherResult::File(path) => {
+                let glyph = if path.is_dir() {
+                    Glyph::Folder
+                } else {
+                    Glyph::Document
+                };
+                draw_glyph(
+                    canvas,
+                    glyph,
+                    row.x + 22.0,
+                    row.center_y(),
+                    16.0,
+                    p.text_secondary,
+                );
+            }
+            LauncherResult::Setting(_) | LauncherResult::Reminder(_) => {
+                draw_glyph(
+                    canvas,
+                    Glyph::Document,
+                    row.x + 22.0,
+                    row.center_y(),
+                    16.0,
+                    p.text_secondary,
+                );
+            }
+        }
+        let title = result.title();
+        let shown = truncate_to_width(fonts, FontWeight::Medium, &title, 12.5, row.w - 120.0);
+        fonts.draw_middle(
             canvas,
             FontWeight::Medium,
-            &label,
-            tile.center_x(),
-            tile.bottom() - 24.0,
+            &shown,
+            row.x + 42.0,
+            row.center_y() - 6.0,
+            12.5,
+            p.text_primary,
+        );
+        let subtitle = truncate_to_width(
+            fonts,
+            FontWeight::Regular,
+            &result.subtitle(),
+            10.0,
+            row.w - 120.0,
+        );
+        fonts.draw_middle(
+            canvas,
+            FontWeight::Regular,
+            &subtitle,
+            row.x + 42.0,
+            row.center_y() + 9.0,
+            10.0,
+            p.text_tertiary,
+        );
+        let kind = match result {
+            LauncherResult::App(_) => "App",
+            LauncherResult::Setting(_) => "Setting",
+            LauncherResult::File(_) => "File",
+            LauncherResult::Reminder(_) => "Reminder",
+        };
+        fonts.draw_right(
+            canvas,
+            FontWeight::Regular,
+            kind,
+            row.right() - 10.0,
+            row.center_y() + 4.0,
+            10.0,
+            p.text_tertiary,
+        );
+    }
+}
+
+// ---------- Notifications ----------
+
+pub fn draw_notifications(
+    canvas: &mut Canvas,
+    width: u32,
+    notifications: &[DesktopNotification],
+    do_not_disturb: bool,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    let nl = notifications_layout(width);
+    draw_popover(canvas, nl.panel, 16.0, theme);
+    fonts.draw_middle(
+        canvas,
+        FontWeight::SemiBold,
+        "Notifications",
+        nl.panel.x + 16.0,
+        nl.panel.y + 25.0,
+        14.0,
+        p.text_primary,
+    );
+    fonts.draw_right(
+        canvas,
+        FontWeight::Regular,
+        "Do Not Disturb",
+        nl.dnd_toggle.x - 8.0,
+        nl.panel.y + 29.0,
+        11.0,
+        p.text_secondary,
+    );
+    draw_toggle(canvas, nl.dnd_toggle, do_not_disturb, theme);
+    draw_button(canvas, nl.clear, "Clear", false, theme, fonts, 11.0);
+    if notifications.is_empty() {
+        fonts.draw_center_middle(
+            canvas,
+            FontWeight::Regular,
+            "No notifications",
+            nl.panel.center_x(),
+            nl.panel.center_y() + 20.0,
+            12.5,
+            p.text_tertiary,
+        );
+        return;
+    }
+    for (index, item) in notifications.iter().take(NOTIFICATION_VISIBLE).enumerate() {
+        let row = nl.rows[index];
+        let fill = if theme.uses_opaque_surfaces() {
+            theme.surface(Material::GlassClear).effective_fill(true)
+        } else {
+            p.fill_subtle.mix(p.fill, 0.3)
+        };
+        canvas.fill_round_rect(row, 10.0, fill);
+        canvas.stroke_round_rect(row.inset(0.5), 9.5, 1.0, p.separator);
+        let title = truncate_to_width(fonts, FontWeight::SemiBold, &item.title, 12.0, row.w - 60.0);
+        fonts.draw_middle(
+            canvas,
+            FontWeight::SemiBold,
+            &title,
+            row.x + 10.0,
+            row.y + 15.0,
             12.0,
             p.text_primary,
+        );
+        fonts.draw_right(
+            canvas,
+            FontWeight::Regular,
+            &item.time,
+            row.right() - 10.0,
+            row.y + 19.0,
+            10.0,
+            p.text_tertiary,
+        );
+        let body = truncate_to_width(fonts, FontWeight::Regular, &item.body, 11.0, row.w - 20.0);
+        fonts.draw_middle(
+            canvas,
+            FontWeight::Regular,
+            &body,
+            row.x + 10.0,
+            row.y + 31.0,
+            11.0,
+            p.text_secondary,
+        );
+    }
+}
+
+// ---------- Alt+Tab switcher ----------
+
+pub fn draw_alt_tab_switcher(
+    canvas: &mut Canvas,
+    width: u32,
+    height: u32,
+    entries: &[(String, String, bool)],
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let p = &theme.palette;
+    let (panel, rows) = alt_tab_layout(width, height, entries.len());
+    canvas.fill_rect(
+        RectF::new(
+            0.0,
+            MENU_BAR_H,
+            width as f32,
+            (height as f32 - MENU_BAR_H).max(0.0),
+        ),
+        Color::BLACK.with_alpha(48),
+    );
+    draw_popover(canvas, panel, 16.0, theme);
+    fonts.draw_middle(
+        canvas,
+        FontWeight::SemiBold,
+        "Switch Windows",
+        panel.x + 16.0,
+        panel.y + 22.0,
+        12.5,
+        p.text_primary,
+    );
+    for (index, (title, app, focused)) in entries.iter().take(rows.len()).enumerate() {
+        let row = rows[index];
+        if *focused {
+            canvas.fill_round_rect(row, 9.0, p.selection.with_alpha(210));
+        } else {
+            canvas.fill_round_rect(row, 9.0, p.fill_subtle.mix(p.fill, 0.25));
+        }
+        let ink = if *focused {
+            p.text_on_accent
+        } else {
+            p.text_primary
+        };
+        let shown = truncate_to_width(fonts, FontWeight::Medium, title, 12.0, row.w - 110.0);
+        fonts.draw_middle(
+            canvas,
+            FontWeight::Medium,
+            &shown,
+            row.x + 12.0,
+            row.center_y(),
+            12.0,
+            ink,
+        );
+        fonts.draw_right(
+            canvas,
+            FontWeight::Regular,
+            app,
+            row.right() - 10.0,
+            row.center_y() + 4.0,
+            10.5,
+            if *focused {
+                p.text_on_accent.with_alpha(215)
+            } else {
+                p.text_tertiary
+            },
         );
     }
 }

@@ -11,3 +11,6 @@ publish.workspace = true
 design-tokens.workspace = true
 fontdue.workspace = true
 png.workspace = true
+jpeg-decoder.workspace = true
+gif.workspace = true
+image-webp.workspace = true
