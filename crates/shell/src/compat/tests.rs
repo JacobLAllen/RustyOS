@@ -1386,3 +1386,45 @@ fn unknown_or_unsupported_packages_fail_cleanly() {
         .any(|probe| probe.format == PackageFormat::LinuxElf));
     assert!(scan_installed(home.path()).is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn timeout_kills_child_process_group() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new("process-group");
+    let pid_file = dir.path().join("child.pid");
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("sleep 30 & echo $! > \"$1\"; wait")
+        .arg("sh")
+        .arg(&pid_file);
+    let started = Instant::now();
+    let (exit_code, timed_out, _) = run_bounded(command, Duration::from_millis(300)).unwrap();
+    assert!(timed_out, "command should time out");
+    assert_eq!(exit_code, None);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("child pid file")
+        .trim()
+        .parse()
+        .expect("child pid");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = rustyos_sys::process_is_alive(pid)
+            && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| {
+                    !stat
+                        .split(')')
+                        .nth(1)
+                        .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+                })
+                .unwrap_or(false);
+        if !alive || Instant::now() >= deadline {
+            assert!(!alive, "background child {pid} survived the timeout");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

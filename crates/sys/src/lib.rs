@@ -24,6 +24,56 @@ fn c_string(label: &str, value: &str) -> io::Result<CString> {
     })
 }
 
+/// Send SIGKILL to the process group `pgid` (a child started in its own
+/// process group). Returns true when the signal was sent.
+#[cfg(target_os = "linux")]
+pub fn kill_process_group(pgid: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: kill(2) has no memory effects; a negative pid targets the
+    // process group with that id.
+    unsafe { libc::kill(-pgid, libc::SIGKILL) == 0 }
+}
+
+/// Non-Linux stub: process-group signals are only used inside the Linux guest.
+#[cfg(not(target_os = "linux"))]
+pub fn kill_process_group(_pgid: i32) -> bool {
+    false
+}
+
+/// Return true when the process group `pgid` still has a member.
+#[cfg(target_os = "linux")]
+pub fn process_group_alive(pgid: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes the process group; it touches no memory.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_group_alive(_pgid: i32) -> bool {
+    false
+}
+
+/// Return true when process `pid` exists.
+#[cfg(target_os = "linux")]
+pub fn process_is_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes the process; it touches no memory.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_is_alive(_pid: i32) -> bool {
+    false
+}
+
 /// Mount `source` on `target` with filesystem type `fstype`.
 ///
 /// `data` is the optional comma-separated mount option string.

@@ -1299,10 +1299,19 @@ async function main() {
       `rustyos-run install ${testDir}/Wine-Api-Probe.exe`,
       15000,
     );
-    await terminalCommand(
-      'rustyos-run run wine-api-probe > /home/rusty/Documents/wine-probe.txt',
+    const wineProbeCmd = 'rustyos-run run wine-api-probe > /home/rusty/Documents/wine-probe.txt';
+    await typeText(wineProbeCmd);
+    await sendKey(['ret']);
+    await waitUntil(
+      () =>
+        cleanSerial().includes(`RUSTYOS_TERMINAL_EXIT code=0 cmd="${wineProbeCmd}"`) ||
+        cleanSerial().includes(`RUSTYOS_TERMINAL_EXIT code=1 cmd="${wineProbeCmd}"`),
       180000,
+      'Wine API probe run finished',
     );
+    if (!cleanSerial().includes(`RUSTYOS_TERMINAL_EXIT code=0 cmd="${wineProbeCmd}"`)) {
+      fail(`Wine API probe run failed with exit 1: ${wineProbeCmd}`);
+    }
     if (!/RUSTYOS_APP_SANDBOX app=wine-api-probe profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=socket-unix signals=blocked metadata=blocked approved=0/.test(cleanSerial())) {
       fail('Wine API probe did not report the stricter Wine sandbox profile');
     }

@@ -1515,9 +1515,49 @@ fn join_reader_bounded(
     reader.join().unwrap_or_default()
 }
 
+/// Kill every process in a child process group and wait briefly for the
+/// group to disappear. Wine leaves child processes and wineserver behind when
+/// its launcher is killed; without this, a timed-out Wine app can keep its
+/// deleted prefix files open on the `/tmp` tmpfs.
+#[cfg(unix)]
+fn kill_process_group(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    rustyos_sys::kill_process_group(pid);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while std::time::Instant::now() < deadline {
+        if !rustyos_sys::process_group_alive(pid) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: i32) {}
+
 fn run_bounded(
+    command: Command,
+    timeout: std::time::Duration,
+) -> Result<(Option<i32>, bool, String), String> {
+    run_bounded_inner(command, timeout, false)
+}
+
+/// Like `run_bounded`, but also kills remaining child processes and Wine's
+/// wineserver after the direct child exits so a removed Wine prefix is not
+/// kept open and the output pipes close promptly.
+fn run_bounded_clean(
+    command: Command,
+    timeout: std::time::Duration,
+) -> Result<(Option<i32>, bool, String), String> {
+    run_bounded_inner(command, timeout, true)
+}
+
+fn run_bounded_inner(
     mut command: Command,
     timeout: std::time::Duration,
+    kill_group_after_exit: bool,
 ) -> Result<(Option<i32>, bool, String), String> {
     use std::process::Stdio;
     use std::time::Instant;
@@ -1525,9 +1565,15 @@ fn run_bounded(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("launch failed: {error}"))?;
+    let child_pid = child.id() as i32;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_reader = std::thread::spawn(move || read_limited(stdout));
@@ -1539,10 +1585,14 @@ fn run_bounded(
         match child.try_wait() {
             Ok(Some(status)) => {
                 exit_code = status.code();
+                if kill_group_after_exit {
+                    kill_process_group(child_pid);
+                }
                 break;
             }
             Ok(None) => {}
             Err(error) => {
+                kill_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("wait for app: {error}"));
@@ -1550,11 +1600,13 @@ fn run_bounded(
         }
         if Instant::now() >= deadline {
             timed_out = true;
+            kill_process_group(child_pid);
             let _ = child.kill();
             if let Ok(Some(status)) = child.try_wait() {
                 exit_code = status.code();
             }
             let _ = child.wait();
+            kill_process_group(child_pid);
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1657,7 +1709,7 @@ pub fn launch_installed(home: &Path, query: &str) -> Result<LaunchOutcome, Strin
                 .env("WINEDLLOVERRIDES", "mscoree,mshtml=;explorer.exe=d")
                 .env("WINEARCH", "win64")
                 .env("DISPLAY", "");
-            let (exit_code, timed_out, output) = run_bounded(command, WINE_LAUNCH_TIMEOUT)?;
+            let (exit_code, timed_out, output) = run_bounded_clean(command, WINE_LAUNCH_TIMEOUT)?;
             let ok = !timed_out && exit_code == Some(0);
             Ok(outcome(exit_code, timed_out, output, ok))
         }
