@@ -36,16 +36,22 @@ are later roadmap work, not requirements to boot or test the current VM.
   `-D warnings`, and 246 workspace tests (including five new desktop-polish
   UI tests for Preview rotation/slideshow, Files copy/cut/paste buttons,
   notification center DND/clear, Launcher mixed search, and clipboard +
-  Full Screen + Alt+Tab overlay). Built `test.iso` (111,669,248 bytes, SHA-256
-  `ea6656ae…`, initramfs 94,563,037 bytes); the self-test was extended to
-  20 checks and passed 20/20 in QEMU on DRM + FAT16 disk (`uptime_ms=19640`),
-  and `tests/qemu-smoke.mjs` passed on the new ISO (desktop ready 21,669 ms
-  wall, persistence reboot 21,309 ms; 44 screenshots, 21 frames, guest uptime
-  678,230 ms). The smoke test now checks notifications DND/Clear, Preview
+  Full Screen + Alt+Tab overlay).   Built `test.iso` (111,671,296 bytes, SHA-256
+  `db746882…`, initramfs 94,566,380 bytes); the self-test was extended to
+  20 checks and passed 20/20 in QEMU on DRM + FAT16 disk (`uptime_ms=27270`),
+  and `tests/qemu-smoke.mjs` passed on the ISO (desktop ready 23,825 ms
+  wall, persistence reboot 26,288 ms; 44 screenshots, 20 frames, guest uptime
+  690,680 ms). The smoke test checks notifications DND/Clear, Preview
   rotate/slideshow, Files copy/cut/paste, Full Screen, Launcher Settings/file
-  search, Alt+Tab overlay capture, and Calculator Ctrl+C. GitHub Actions run
-  `52154905516` passed both jobs (`Licenses, bans, advisories, sources` and
-  `Format, lint, test, ISO, QEMU smoke`; report in B-005). Still deferred from the brainstorm: Photos grid app and
+  search, Alt+Tab overlay capture, and Calculator Ctrl+C. The first CI run
+  after the feature commit (`52156961803` at docs commit `c9f6a03`) failed in
+  the smoke Wine API probe step: a timed-out Wine app could leave child
+  processes and wineserver alive, keeping deleted prefix files on `/tmp`.
+  Commit `81f70c7` reaps the Wine process group on timeout and exit (plus a
+  Unix unit test) and makes the smoke probe fail fast with its real exit code;
+  local QEMU self-test (20/20) and smoke passed again. GitHub Actions run
+  `52161538518` at `81f70c7` passed both jobs (`Licenses, bans, advisories,
+  sources` and `Format, lint, test, ISO, QEMU smoke`; report in B-005). Still deferred from the brainstorm: Photos grid app and
   set-as-wallpaper, Files multi-select/search/ZIP/Open With UI, reminder due
   times while Clock is closed, and Notes content search.
 - **Clock, Preview, Calculator history, and Alt+Tab (2026-12-27):** the
