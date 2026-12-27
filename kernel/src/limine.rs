@@ -39,8 +39,21 @@ const HHDM_REQUEST_ID: [u64; 4] = [
     0x48dcf1cb8ad2b852,
     0x63984e959a98244b,
 ];
+const EXECUTABLE_ADDRESS_REQUEST_ID: [u64; 4] = [
+    COMMON_MAGIC_0,
+    COMMON_MAGIC_1,
+    0x71ba76863cc55f63,
+    0xb2644a48c516a487,
+];
 
-const MEMMAP_USABLE: u64 = 0;
+/// Limine memory map entry type for usable RAM.
+pub const MEMMAP_USABLE: u64 = 0;
+/// Limine memory map entry type for bootloader-reclaimable memory.
+pub const MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
+/// Limine memory map entry type for the executable and modules.
+pub const MEMMAP_EXECUTABLE_AND_MODULES: u64 = 6;
+/// Limine memory map entry type for framebuffer memory.
+pub const MEMMAP_FRAMEBUFFER: u64 = 7;
 const MAX_MEMMAP_ENTRIES: u64 = 4096;
 
 #[repr(C)]
@@ -99,7 +112,7 @@ struct MemmapResponse {
 
 #[repr(C)]
 struct MemmapEntry {
-    _base: u64,
+    base: u64,
     length: u64,
     entry_type: u64,
 }
@@ -115,6 +128,20 @@ struct HhdmRequest {
 struct HhdmResponse {
     revision: u64,
     offset: u64,
+}
+
+#[repr(C)]
+struct ExecutableAddressRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *const ExecutableAddressResponse,
+}
+
+#[repr(C)]
+struct ExecutableAddressResponse {
+    revision: u64,
+    physical_base: u64,
+    virtual_base: u64,
 }
 
 #[used]
@@ -162,6 +189,14 @@ static mut MEMMAP_REQUEST: MemmapRequest = MemmapRequest {
 #[link_section = ".limine_requests"]
 static mut HHDM_REQUEST: HhdmRequest = HhdmRequest {
     id: HHDM_REQUEST_ID,
+    revision: 0,
+    response: core::ptr::null(),
+};
+
+#[used]
+#[link_section = ".limine_requests"]
+static mut EXECUTABLE_ADDRESS_REQUEST: ExecutableAddressRequest = ExecutableAddressRequest {
+    id: EXECUTABLE_ADDRESS_REQUEST_ID,
     revision: 0,
     response: core::ptr::null(),
 };
@@ -242,39 +277,80 @@ pub fn framebuffer_info() -> Result<FramebufferInfo, &'static str> {
     })
 }
 
+/// One memory map entry copied from Limine's response.
+#[derive(Clone, Copy)]
+pub struct MemmapEntryInfo {
+    pub base: u64,
+    pub length: u64,
+    pub entry_type: u64,
+}
+
 /// Summed memory-map information reported by Limine.
 pub struct MemmapSummary {
     pub entries: u64,
     pub usable_bytes: u64,
 }
 
-/// Walk the Limine memory map and total usable memory.
-pub fn memmap_summary() -> Result<MemmapSummary, &'static str> {
-    // SAFETY: Taking the address of a static mut field does not read or write
-    // it; the response helper reads the pointer with read_volatile.
-    let field = unsafe { addr_of!(MEMMAP_REQUEST.response) };
-    let response = response(field).ok_or("no-response")?;
-    let count = response.entry_count;
-    if count == 0 || count > MAX_MEMMAP_ENTRIES || response.entries.is_null() {
-        return Err("invalid-table");
+/// Validated Limine memory map response.
+#[derive(Clone, Copy)]
+pub struct MemoryMapTable {
+    response: &'static MemmapResponse,
+}
+
+impl MemoryMapTable {
+    /// Number of memory map entries.
+    pub fn len(&self) -> usize {
+        self.response.entry_count as usize
     }
-    let mut usable_bytes = 0u64;
-    for index in 0..count as usize {
+
+    /// Copy one memory map entry.
+    pub fn get(&self, index: usize) -> Result<MemmapEntryInfo, &'static str> {
+        if index >= self.len() {
+            return Err("out-of-range");
+        }
         // SAFETY: The response holds `entry_count` pointers in mapped memory.
-        let entry = unsafe { *response.entries.add(index) };
+        let entry = unsafe { *self.response.entries.add(index) };
         if entry.is_null() {
             return Err("null-entry");
         }
         // SAFETY: The pointer array entry points to a valid memory-map entry.
         let entry = unsafe { &*entry };
-        if entry.entry_type == MEMMAP_USABLE {
-            usable_bytes = usable_bytes.saturating_add(entry.length);
-        }
+        Ok(MemmapEntryInfo {
+            base: entry.base,
+            length: entry.length,
+            entry_type: entry.entry_type,
+        })
     }
-    Ok(MemmapSummary {
-        entries: count,
-        usable_bytes,
-    })
+
+    /// Total usable memory bytes across all usable entries.
+    pub fn summary(&self) -> Result<MemmapSummary, &'static str> {
+        let mut usable_bytes = 0u64;
+        for index in 0..self.len() {
+            let entry = self.get(index)?;
+            if entry.entry_type == MEMMAP_USABLE {
+                usable_bytes = usable_bytes.saturating_add(entry.length);
+            }
+        }
+        Ok(MemmapSummary {
+            entries: self.len() as u64,
+            usable_bytes,
+        })
+    }
+}
+
+/// Read and validate the Limine memory map.
+pub fn memory_map() -> Result<MemoryMapTable, &'static str> {
+    // SAFETY: Taking the address of a static mut field does not read or write
+    // it; the response helper reads the pointer with read_volatile.
+    let field = unsafe { addr_of!(MEMMAP_REQUEST.response) };
+    let response = response(field).ok_or("no-response")?;
+    if response.entry_count == 0
+        || response.entry_count > MAX_MEMMAP_ENTRIES
+        || response.entries.is_null()
+    {
+        return Err("invalid-table");
+    }
+    Ok(MemoryMapTable { response })
 }
 
 /// Higher-half direct map offset reported by Limine.
@@ -284,4 +360,26 @@ pub fn hhdm_offset() -> Result<u64, &'static str> {
     let field = unsafe { addr_of!(HHDM_REQUEST.response) };
     let response = response(field).ok_or("no-response")?;
     Ok(response.offset)
+}
+
+/// Physical and virtual load base of the kernel executable.
+#[derive(Clone, Copy)]
+pub struct ExecutableInfo {
+    pub physical_base: u64,
+    pub virtual_base: u64,
+}
+
+/// Read the kernel executable's physical and virtual base addresses.
+pub fn executable_address() -> Result<ExecutableInfo, &'static str> {
+    // SAFETY: Taking the address of a static mut field does not read or write
+    // it; the response helper reads the pointer with read_volatile.
+    let field = unsafe { addr_of!(EXECUTABLE_ADDRESS_REQUEST.response) };
+    let response = response(field).ok_or("no-response")?;
+    if response.physical_base == 0 || response.virtual_base == 0 {
+        return Err("null-address");
+    }
+    Ok(ExecutableInfo {
+        physical_base: response.physical_base,
+        virtual_base: response.virtual_base,
+    })
 }

@@ -96,6 +96,11 @@ function verifyMarkers(log, label) {
     'RUSTYOS_KERNEL_BOOTLOADER ok=true name=Limine version=',
     'RUSTYOS_KERNEL_MEMMAP ok=true entries=',
     'RUSTYOS_KERNEL_HHDM ok=true offset=0x',
+    'RUSTYOS_KERNEL_PMM_INIT ok=true',
+    'RUSTYOS_KERNEL_PMM_TEST ok=true',
+    'RUSTYOS_KERNEL_PAGING_MAP ok=true',
+    'RUSTYOS_KERNEL_PAGING_SWITCH ok=true',
+    'RUSTYOS_KERNEL_PAGING_TEST ok=true',
     'RUSTYOS_KERNEL_BOOT ok=true',
     'RUSTYOS_KERNEL_HALT',
   ];
@@ -123,7 +128,96 @@ function verifyMarkers(log, label) {
   if (entries < 1 || usableBytes < 1024 * 1024) {
     throw new Error(`${label}: memory map looks invalid: entries=${entries} usable_bytes=${usableBytes}`);
   }
-  return { width, height, bpp, entries, usableBytes };
+
+  const pmmInit = log.match(
+    /RUSTYOS_KERNEL_PMM_INIT ok=true page_size=(\d+) total_frames=(\d+) free_frames=(\d+)/,
+  );
+  if (!pmmInit) throw new Error(`${label}: serial log has no valid PMM init marker`);
+  const pageSize = Number(pmmInit[1]);
+  const totalFrames = Number(pmmInit[2]);
+  const pmmFreeFrames = Number(pmmInit[3]);
+  const usableFrames = Math.floor(usableBytes / pageSize);
+  if (
+    pageSize !== 4096 ||
+    totalFrames < 1024 ||
+    pmmFreeFrames !== totalFrames ||
+    totalFrames > usableFrames ||
+    usableFrames - totalFrames > 1
+  ) {
+    throw new Error(
+      `${label}: PMM init looks invalid: page_size=${pageSize} total=${totalFrames} free=${pmmFreeFrames} usable_frames=${usableFrames}`,
+    );
+  }
+
+  const pmmTest = log.match(
+    /RUSTYOS_KERNEL_PMM_TEST ok=true first=0x([0-9a-f]+) second=0x([0-9a-f]+) aligned=(true|false) distinct=(true|false) zeroed=(true|false) readback=(true|false) reused=(true|false) free_restored=(true|false) free_frames=(\d+) total_frames=(\d+)/,
+  );
+  if (!pmmTest) throw new Error(`${label}: serial log has no valid PMM test marker`);
+  const firstFrame = parseInt(pmmTest[1], 16);
+  const secondFrame = parseInt(pmmTest[2], 16);
+  const pmmTestFlagsOk = pmmTest.slice(3, 9).every((flag) => flag === 'true');
+  const pmmFreeAfterTest = Number(pmmTest[9]);
+  const pmmTotalAfterTest = Number(pmmTest[10]);
+  if (
+    !pmmTestFlagsOk ||
+    firstFrame === 0 ||
+    secondFrame === 0 ||
+    firstFrame === secondFrame ||
+    firstFrame % pageSize !== 0 ||
+    secondFrame % pageSize !== 0 ||
+    pmmFreeAfterTest !== totalFrames ||
+    pmmTotalAfterTest !== totalFrames
+  ) {
+    throw new Error(
+      `${label}: PMM test looks invalid: first=0x${firstFrame.toString(16)} second=0x${secondFrame.toString(16)} free=${pmmFreeAfterTest}/${totalFrames}`,
+    );
+  }
+
+  const pagingMap = log.match(
+    /RUSTYOS_KERNEL_PAGING_MAP ok=true regions=(\d+) mapped_2m=(\d+) mapped_4k=(\d+) hhdm_2m=true kernel_text=true kernel_rodata=true kernel_data=true/,
+  );
+  if (!pagingMap) throw new Error(`${label}: serial log has no valid paging map marker`);
+  const regions = Number(pagingMap[1]);
+  const mapped2m = Number(pagingMap[2]);
+  const mapped4k = Number(pagingMap[3]);
+  if (regions < 1 || mapped2m < 1 || mapped4k < 1) {
+    throw new Error(
+      `${label}: paging map looks invalid: regions=${regions} 2m=${mapped2m} 4k=${mapped4k}`,
+    );
+  }
+
+  const pagingSwitch = log.match(
+    /RUSTYOS_KERNEL_PAGING_SWITCH ok=true cr3=0x([0-9a-f]+) pml4=0x([0-9a-f]+)/,
+  );
+  if (!pagingSwitch) throw new Error(`${label}: serial log has no valid paging switch marker`);
+  const cr3 = BigInt(`0x${pagingSwitch[1]}`);
+  const pml4 = BigInt(`0x${pagingSwitch[2]}`);
+  if (cr3 === 0n || cr3 !== pml4 || cr3 % BigInt(pageSize) !== 0n) {
+    throw new Error(`${label}: paging switch looks invalid: cr3=0x${cr3.toString(16)} pml4=0x${pml4.toString(16)}`);
+  }
+
+  const pagingTest = log.match(
+    /RUSTYOS_KERNEL_PAGING_TEST ok=true virt=0x([0-9a-f]+) phys=0x([0-9a-f]+) translated=(true|false) readback=(true|false) unmapped=(true|false) reused=(true|false) free_frames=(\d+)/,
+  );
+  if (!pagingTest) throw new Error(`${label}: serial log has no valid paging test marker`);
+  const testVirt = BigInt(`0x${pagingTest[1]}`);
+  const testPhys = BigInt(`0x${pagingTest[2]}`);
+  const pagingTestFlagsOk = pagingTest.slice(3, 7).every((flag) => flag === 'true');
+  const pagingFreeFrames = Number(pagingTest[7]);
+  if (
+    !pagingTestFlagsOk ||
+    testVirt < 0xffff800000000000n ||
+    testPhys === 0n ||
+    testPhys % BigInt(pageSize) !== 0n ||
+    pagingFreeFrames <= 0 ||
+    pagingFreeFrames >= totalFrames
+  ) {
+    throw new Error(
+      `${label}: paging test looks invalid: virt=0x${testVirt.toString(16)} phys=0x${testPhys.toString(16)} free=${pagingFreeFrames}/${totalFrames}`,
+    );
+  }
+
+  return { width, height, bpp, entries, usableBytes, totalFrames, regions, mapped2m, mapped4k };
 }
 
 const SAMPLE_LOG = [
@@ -133,6 +227,11 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_FRAMEBUFFER ok=true count=1 width=1280 height=800 bpp=32 pitch=5120',
   'RUSTYOS_KERNEL_MEMMAP ok=true entries=16 usable_bytes=266985472',
   'RUSTYOS_KERNEL_HHDM ok=true offset=0xffff800000000000',
+  'RUSTYOS_KERNEL_PMM_INIT ok=true page_size=4096 total_frames=65181 free_frames=65181',
+  'RUSTYOS_KERNEL_PMM_TEST ok=true first=0xfe00000 second=0xfdff000 aligned=true distinct=true zeroed=true readback=true reused=true free_restored=true free_frames=65181 total_frames=65181',
+  'RUSTYOS_KERNEL_PAGING_MAP ok=true regions=11 mapped_2m=126 mapped_4k=32 hhdm_2m=true kernel_text=true kernel_rodata=true kernel_data=true',
+  'RUSTYOS_KERNEL_PAGING_SWITCH ok=true cr3=0xfd00000 pml4=0xfd00000',
+  'RUSTYOS_KERNEL_PAGING_TEST ok=true virt=0xffffa00000000000 phys=0xfcef000 translated=true readback=true unmapped=true reused=true free_frames=65175',
   'RUSTYOS_KERNEL_BOOT ok=true',
   'RUSTYOS_KERNEL_HALT',
   '',
@@ -147,6 +246,32 @@ function selfTest() {
     ['panic', `${SAMPLE_LOG}RUSTYOS_KERNEL_PANIC boom\n`],
     ['bad framebuffer', SAMPLE_LOG.replace('width=1280', 'width=0')],
     ['bad memmap', SAMPLE_LOG.replace('usable_bytes=266985472', 'usable_bytes=0')],
+    ['missing pmm init', SAMPLE_LOG.replace('RUSTYOS_KERNEL_PMM_INIT', 'RUSTYOS_KERNEL_OTHER')],
+    [
+      'bad pmm init counts',
+      SAMPLE_LOG.replace('total_frames=65181 free_frames=65181', 'total_frames=65181 free_frames=65180'),
+    ],
+    [
+      'bad pmm test flag',
+      SAMPLE_LOG.replace('reused=true free_restored=true', 'reused=false free_restored=true'),
+    ],
+    [
+      'bad pmm test free count',
+      SAMPLE_LOG.replace('free_frames=65181 total_frames=65181', 'free_frames=65180 total_frames=65181'),
+    ],
+    ['bad paging map 2m', SAMPLE_LOG.replace('mapped_2m=126', 'mapped_2m=0')],
+    ['bad paging map 4k', SAMPLE_LOG.replace('mapped_4k=32', 'mapped_4k=0')],
+    ['bad hhdm 2m probe', SAMPLE_LOG.replace('hhdm_2m=true', 'hhdm_2m=false')],
+    ['bad kernel rodata mapping', SAMPLE_LOG.replace('kernel_rodata=true', 'kernel_rodata=false')],
+    [
+      'bad paging switch cr3',
+      SAMPLE_LOG.replace('cr3=0xfd00000 pml4=0xfd00000', 'cr3=0xfd00000 pml4=0xfd01000'),
+    ],
+    [
+      'bad paging test flag',
+      SAMPLE_LOG.replace('unmapped=true reused=true', 'unmapped=false reused=true'),
+    ],
+    ['missing paging test', SAMPLE_LOG.replace('RUSTYOS_KERNEL_PAGING_TEST', 'RUSTYOS_KERNEL_OTHER')],
   ];
   for (const [name, log] of badCases) {
     let rejected = false;
@@ -227,7 +352,7 @@ async function bootMode({ label, firmware, iso, tempDir, ovmfCode, ovmfVars }) {
     while (!exited && Date.now() < killDeadline) await sleep(50);
 
     console.log(
-      `${label} booted in ${haltedAt - start} ms: Limine, ${info.width}x${info.height} ${info.bpp}bpp framebuffer, ${info.entries} memory map entries, ${Math.round(info.usableBytes / (1024 * 1024))} MiB usable`,
+      `${label} booted in ${haltedAt - start} ms: Limine, ${info.width}x${info.height} ${info.bpp}bpp framebuffer, ${info.entries} memory map entries, ${Math.round(info.usableBytes / (1024 * 1024))} MiB usable, ${info.totalFrames} frames, ${info.regions} HHDM regions (${info.mapped2m}x2MiB + ${info.mapped4k}x4KiB), CR3 switch and paging test passed`,
     );
     return log;
   } catch (error) {
