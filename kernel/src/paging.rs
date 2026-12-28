@@ -97,6 +97,18 @@ pub struct LeafInfo {
     pub huge: bool,
 }
 
+impl LeafInfo {
+    /// True when the leaf has the writable bit set.
+    pub fn writable(&self) -> bool {
+        self.permissions & FLAG_WRITABLE != 0
+    }
+
+    /// True when the leaf has the no-execute bit set.
+    pub fn non_executable(&self) -> bool {
+        self.permissions & FLAG_NX != 0
+    }
+}
+
 /// Fresh 4-level page table rooted at a physical PML4 frame.
 pub struct PageTables {
     hhdm: u64,

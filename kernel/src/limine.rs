@@ -84,7 +84,7 @@ struct FramebufferResponse {
     framebuffers: *const *const Framebuffer,
 }
 
-// Prefix of struct limine_framebuffer used by this milestone. The request uses
+// Prefix of struct limine_framebuffer through unused[7]. The request uses
 // revision 0; Limine fills the full structure and these leading fields have the
 // same offsets in every protocol revision.
 #[repr(C)]
@@ -94,6 +94,14 @@ struct Framebuffer {
     height: u64,
     pitch: u64,
     bpp: u16,
+    memory_model: u8,
+    red_mask_size: u8,
+    red_mask_shift: u8,
+    green_mask_size: u8,
+    green_mask_shift: u8,
+    blue_mask_size: u8,
+    blue_mask_shift: u8,
+    unused: [u8; 7],
 }
 
 #[repr(C)]
@@ -240,7 +248,7 @@ pub fn bootloader_strings() -> Result<(*const u8, *const u8), &'static str> {
     Ok((info.name, info.version))
 }
 
-/// Framebuffer geometry reported by Limine.
+/// Framebuffer geometry and pixel format reported by Limine.
 pub struct FramebufferInfo {
     pub count: u64,
     pub address: *const u8,
@@ -248,6 +256,13 @@ pub struct FramebufferInfo {
     pub height: u64,
     pub pitch: u64,
     pub bpp: u16,
+    pub memory_model: u8,
+    pub red_size: u8,
+    pub red_shift: u8,
+    pub green_size: u8,
+    pub green_shift: u8,
+    pub blue_size: u8,
+    pub blue_shift: u8,
 }
 
 /// Read the first framebuffer's geometry.
@@ -274,6 +289,13 @@ pub fn framebuffer_info() -> Result<FramebufferInfo, &'static str> {
         height: framebuffer.height,
         pitch: framebuffer.pitch,
         bpp: framebuffer.bpp,
+        memory_model: framebuffer.memory_model,
+        red_size: framebuffer.red_mask_size,
+        red_shift: framebuffer.red_mask_shift,
+        green_size: framebuffer.green_mask_size,
+        green_shift: framebuffer.green_mask_shift,
+        blue_size: framebuffer.blue_mask_size,
+        blue_shift: framebuffer.blue_mask_shift,
     })
 }
 

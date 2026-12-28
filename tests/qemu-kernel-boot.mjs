@@ -4,7 +4,10 @@
 // Builds the separate `kernel/` Limine-protocol crate, wraps it in a minimal
 // Limine ISO with `rustyos-image-builder kernel-iso`, boots it under both
 // legacy BIOS/SeaBIOS and UEFI/OVMF in QEMU, and asserts the startup markers
-// on serial. The Linux-based RustyOS desktop image is not modified or booted.
+// on serial. The boot check also drives the QEMU monitor to take screenshots
+// and verifies the framebuffer splash screen and the fatal double-fault panic
+// screen pixels. The Linux-based RustyOS desktop image is not modified or
+// booted.
 //
 // Environment overrides:
 //   QEMU_BIN    QEMU binary (default: qemu-system-x86_64)
@@ -18,9 +21,11 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { tcgCpuArgs } from './qemu-args.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -35,6 +40,103 @@ function fail(message) {
   console.error(`FAIL: ${message}`);
   process.exitCode = 1;
   throw new Error(message);
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function connectTcp(port, connectTimeoutMs = 15000) {
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.once('connect', () => resolve(socket));
+      socket.once('error', () => {
+        socket.destroy();
+        if (Date.now() - start > connectTimeoutMs) {
+          reject(new Error(`TCP connect to 127.0.0.1:${port} timed out`));
+        } else {
+          setTimeout(attempt, 50);
+        }
+      });
+    };
+    attempt();
+  });
+}
+
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (const byte of buf) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i++) {
+      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const typeAndData = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(typeAndData), 0);
+  return Buffer.concat([length, typeAndData, crc]);
+}
+
+// Parse a binary PPM (P6) monitor screendump and encode it as an 8-bit RGB PNG.
+function parsePpm(buf) {
+  const header = [];
+  let i = 0;
+  while (header.length < 4) {
+    while (i < buf.length && [10, 13, 32, 9].includes(buf[i])) i++;
+    if (buf[i] === 35) {
+      while (i < buf.length && buf[i] !== 10) i++;
+      continue;
+    }
+    let token = '';
+    while (i < buf.length && buf[i] > 32) token += String.fromCharCode(buf[i++]);
+    header.push(token);
+  }
+  i++;
+  const [magic, widthText, heightText, maxText] = header;
+  const width = Number(widthText);
+  const height = Number(heightText);
+  if (magic !== 'P6' || Number(maxText) !== 255 || !(width > 0) || !(height > 0)) {
+    fail(`unsupported PPM screendump header: ${header.join(' ')}`);
+  }
+  const rgb = buf.subarray(i, i + width * height * 3);
+  if (rgb.length < width * height * 3) fail('truncated PPM screendump');
+  const stride = width * 3;
+  const raw = Buffer.alloc(height * (1 + stride));
+  for (let y = 0; y < height; y++) {
+    raw[y * (1 + stride)] = 0;
+    rgb.copy(raw, y * (1 + stride) + 1, y * stride, (y + 1) * stride);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  return {
+    width,
+    height,
+    rgb,
+    png: Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk('IHDR', ihdr),
+      pngChunk('IDAT', zlib.deflateSync(raw)),
+      pngChunk('IEND', Buffer.alloc(0)),
+    ]),
+  };
 }
 
 function findOvmf() {
@@ -115,12 +217,15 @@ function verifyMarkers(log, label) {
     'RUSTYOS_KERNEL_PAGING_MAP ok=true',
     'RUSTYOS_KERNEL_PAGING_SWITCH ok=true',
     'RUSTYOS_KERNEL_PAGING_TEST ok=true',
+    'RUSTYOS_KERNEL_DISPLAY ok=true',
+    'RUSTYOS_KERNEL_CONSOLE_TEST ok=true',
     'RUSTYOS_KERNEL_GDT_TSS ok=true',
     'RUSTYOS_KERNEL_IDT ok=true',
     'RUSTYOS_KERNEL_PIC ok=true',
     'RUSTYOS_KERNEL_TIMER_INIT ok=true',
     'RUSTYOS_KERNEL_TIMER_TEST ok=true',
     'RUSTYOS_KERNEL_FAULT_TEST ok=true',
+    'RUSTYOS_KERNEL_SPLASH ok=true',
     'RUSTYOS_KERNEL_BOOT ok=true',
     'RUSTYOS_KERNEL_HALT',
   ];
@@ -234,6 +339,76 @@ function verifyMarkers(log, label) {
   ) {
     throw new Error(
       `${label}: paging test looks invalid: virt=0x${testVirt.toString(16)} phys=0x${testPhys.toString(16)} free=${pagingFreeFrames}/${totalFrames}`,
+    );
+  }
+
+  const display = log.match(
+    /RUSTYOS_KERNEL_DISPLAY ok=true width=(\d+) height=(\d+) bpp=(\d+) pitch=(\d+) bytes=(\d+) address=0x([0-9a-f]+) pages=(\d+) mapped=true writable=true nx=true readback=true red_size=(\d+) red_shift=(\d+) green_size=(\d+) green_shift=(\d+) blue_size=(\d+) blue_shift=(\d+) memory_model=1/,
+  );
+  if (!display) throw new Error(`${label}: serial log has no valid display marker`);
+  const displayWidth = Number(display[1]);
+  const displayHeight = Number(display[2]);
+  const displayBpp = Number(display[3]);
+  const displayPitch = Number(display[4]);
+  const displayBytes = Number(display[5]);
+  const displayAddress = BigInt(`0x${display[6]}`);
+  const displayPages = Number(display[7]);
+  const channels = [
+    ['red', Number(display[8]), Number(display[9])],
+    ['green', Number(display[10]), Number(display[11])],
+    ['blue', Number(display[12]), Number(display[13])],
+  ];
+  let channelMask = 0;
+  for (const [name, size, shift] of channels) {
+    if (size < 1 || size > 8 || shift >= 32 || size + shift > displayBpp) {
+      throw new Error(
+        `${label}: ${name} channel is invalid: size=${size} shift=${shift} bpp=${displayBpp}`,
+      );
+    }
+    const mask = (((1 << size) - 1) << shift) >>> 0;
+    if (mask === 0 || (mask & channelMask) !== 0) {
+      throw new Error(`${label}: ${name} channel mask 0x${mask.toString(16)} overlaps or is empty`);
+    }
+    channelMask |= mask;
+  }
+  if (
+    displayWidth !== width ||
+    displayHeight !== height ||
+    displayBpp !== bpp ||
+    displayPitch !== pitch ||
+    displayBytes !== displayPitch * displayHeight ||
+    displayAddress < 0xffff800000000000n ||
+    displayPages !== Math.ceil(displayBytes / pageSize)
+  ) {
+    throw new Error(
+      `${label}: display marker looks invalid: ${displayWidth}x${displayHeight} ${displayBpp}bpp pitch=${displayPitch} bytes=${displayBytes} address=0x${displayAddress.toString(16)} pages=${displayPages}`,
+    );
+  }
+
+  const consoleTest = log.match(
+    /RUSTYOS_KERNEL_CONSOLE_TEST ok=true cols=(\d+) rows=(\d+) cell_w=(\d+) cell_h=(\d+) glyphs=(\d+) chars=(\d+) wraps=(\d+) scrolls=(\d+) wrapped=true scrolled=true colored=true cleared=true glyphs_drawn=true/,
+  );
+  if (!consoleTest) throw new Error(`${label}: serial log has no valid console test marker`);
+  const consoleCols = Number(consoleTest[1]);
+  const consoleRows = Number(consoleTest[2]);
+  const consoleCellW = Number(consoleTest[3]);
+  const consoleCellH = Number(consoleTest[4]);
+  const consoleGlyphs = Number(consoleTest[5]);
+  const consoleChars = Number(consoleTest[6]);
+  const consoleWraps = Number(consoleTest[7]);
+  const consoleScrolls = Number(consoleTest[8]);
+  if (
+    consoleCols < 52 ||
+    consoleRows < 25 ||
+    consoleCellW !== 12 ||
+    consoleCellH !== 16 ||
+    consoleGlyphs !== 95 ||
+    consoleChars <= 0 ||
+    consoleWraps < 1 ||
+    consoleScrolls < 1
+  ) {
+    throw new Error(
+      `${label}: console test looks invalid: cols=${consoleCols} rows=${consoleRows} cell=${consoleCellW}x${consoleCellH} glyphs=${consoleGlyphs} chars=${consoleChars} wraps=${consoleWraps} scrolls=${consoleScrolls}`,
     );
   }
 
@@ -368,9 +543,6 @@ function verifyMarkers(log, label) {
       `${label}: register dump does not match the page fault: rax=0x${registers.rax.toString(16)} rsp=0x${registers.rsp.toString(16)} expected_rsp=0x${excRsp.toString(16)}`,
     );
   }
-  if (!(exceptionIndex >= 0 && exceptionIndex < registersIndex && registersIndex < faultTestIndex)) {
-    throw new Error(`${label}: exception, register, and fault-test markers are out of order`);
-  }
 
   const faultTest = log.match(
     /RUSTYOS_KERNEL_FAULT_TEST ok=true vector=14 name=page-fault cr2=0x([0-9a-f]+) error=0x([0-9a-f]+) recovered=true cs=0x([0-9a-f]+) rip=0x([0-9a-f]+) rflags=0x([0-9a-f]+) rsp=0x([0-9a-f]+)/,
@@ -393,6 +565,57 @@ function verifyMarkers(log, label) {
     throw new Error(`${label}: fault test record does not match the exception diagnostics`);
   }
 
+  const splash = log.match(
+    /RUSTYOS_KERNEL_SPLASH ok=true stages=(\d+) progress=(\d+) width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="([^"]+)"/,
+  );
+  if (!splash) throw new Error(`${label}: serial log has no valid splash marker`);
+  const splashStages = Number(splash[1]);
+  const splashProgress = Number(splash[2]);
+  const splashWidth = Number(splash[3]);
+  const splashHeight = Number(splash[4]);
+  const splashStage = splash[5];
+  if (
+    splashStages < 3 ||
+    splashProgress !== 100 ||
+    splashWidth !== width ||
+    splashHeight !== height ||
+    splashStage !== 'Boot checks passed'
+  ) {
+    throw new Error(
+      `${label}: splash marker looks invalid: stages=${splashStages} progress=${splashProgress} ${splashWidth}x${splashHeight} stage=${JSON.stringify(splashStage)}`,
+    );
+  }
+
+  const pagingTestIndex = log.indexOf('RUSTYOS_KERNEL_PAGING_TEST ok=true');
+  const displayIndex = log.indexOf('RUSTYOS_KERNEL_DISPLAY ok=true');
+  const consoleIndex = log.indexOf('RUSTYOS_KERNEL_CONSOLE_TEST ok=true');
+  const gdtIndex = log.indexOf('RUSTYOS_KERNEL_GDT_TSS ok=true');
+  const splashIndex = log.indexOf('RUSTYOS_KERNEL_SPLASH ok=true');
+  const bootIndex = log.indexOf('RUSTYOS_KERNEL_BOOT ok=true');
+  const haltIndex = log.indexOf('RUSTYOS_KERNEL_HALT');
+  if (
+    !(
+      pagingTestIndex >= 0 &&
+      pagingTestIndex < displayIndex &&
+      displayIndex < consoleIndex &&
+      consoleIndex < gdtIndex
+    )
+  ) {
+    throw new Error(`${label}: paging, display, console, and GDT/TSS markers are out of order`);
+  }
+  if (
+    !(
+      exceptionIndex >= 0 &&
+      exceptionIndex < registersIndex &&
+      registersIndex < faultTestIndex &&
+      faultTestIndex < splashIndex &&
+      splashIndex < bootIndex &&
+      bootIndex < haltIndex
+    )
+  ) {
+    throw new Error(`${label}: exception, register, fault, splash, boot, and halt markers are out of order`);
+  }
+
   return {
     width,
     height,
@@ -404,6 +627,10 @@ function verifyMarkers(log, label) {
     mapped2m,
     mapped4k,
     timerTicks,
+    displayPages,
+    consoleCols,
+    consoleRows,
+    splashStages,
   };
 }
 
@@ -453,12 +680,97 @@ function verifyFatalMarkers(log, label) {
   if (BigInt(`0x${panic[1]}`) !== fatalError || BigInt(`0x${panic[2]}`) !== fatalRip || BigInt(`0x${panic[3]}`) !== fatalCr2) {
     throw new Error(`${label}: panic marker does not match the double-fault diagnostics`);
   }
-  const registersIndex = log.indexOf('RUSTYOS_KERNEL_REGISTERS', Math.max(exceptionIndex, 0));
-  const panicIndex = log.indexOf('RUSTYOS_KERNEL_PANIC');
-  if (!(fatalIndex >= 0 && fatalIndex < exceptionIndex && exceptionIndex < registersIndex && registersIndex < panicIndex)) {
-    throw new Error(`${label}: fatal test, double-fault, register, and panic markers are out of order`);
+  const display = log.match(/RUSTYOS_KERNEL_DISPLAY ok=true width=(\d+) height=(\d+)/);
+  if (!display) throw new Error(`${label}: fatal log has no display marker`);
+  const displayWidth = Number(display[1]);
+  const displayHeight = Number(display[2]);
+  const crash = log.match(
+    /RUSTYOS_KERNEL_CRASH_SCREEN ok=true source=exception vector=8 name=double-fault width=(\d+) height=(\d+) title=true details=true registers=true/,
+  );
+  if (!crash) throw new Error(`${label}: fatal log has no valid crash screen marker`);
+  const crashWidth = Number(crash[1]);
+  const crashHeight = Number(crash[2]);
+  if (
+    crashWidth !== displayWidth ||
+    crashHeight !== displayHeight ||
+    crashWidth < 640 ||
+    crashHeight < 480
+  ) {
+    throw new Error(
+      `${label}: crash screen geometry is invalid: ${crashWidth}x${crashHeight} display=${displayWidth}x${displayHeight}`,
+    );
   }
-  return { rip: fatalRip };
+  const registersIndex = log.indexOf('RUSTYOS_KERNEL_REGISTERS', Math.max(exceptionIndex, 0));
+  const crashIndex = log.indexOf('RUSTYOS_KERNEL_CRASH_SCREEN');
+  const panicIndex = log.indexOf('RUSTYOS_KERNEL_PANIC ');
+  if (
+    !(
+      fatalIndex >= 0 &&
+      fatalIndex < exceptionIndex &&
+      exceptionIndex < registersIndex &&
+      registersIndex < crashIndex &&
+      crashIndex < panicIndex
+    )
+  ) {
+    throw new Error(`${label}: fatal test, double-fault, register, crash screen, and panic markers are out of order`);
+  }
+  return { rip: fatalRip, width: crashWidth, height: crashHeight, displayWidth, displayHeight };
+}
+
+// Rust panic-handler test build: boot checks and the 100% splash pass, then a
+// deliberate panic draws the panic screen with the panic message. There is no
+// exception or register dump on this path.
+function verifyRustPanicMarkers(log, label) {
+  if (log.includes('RUSTYOS_KERNEL_HALT')) throw new Error(`${label}: Rust panic log has a halt marker`);
+  if (log.includes('RUSTYOS_KERNEL_BOOT ')) {
+    throw new Error(`${label}: Rust panic log has a normal boot marker`);
+  }
+  if (log.includes('RUSTYOS_KERNEL_EXCEPTION vector=8') || log.includes('recovered=false')) {
+    throw new Error(`${label}: Rust panic log has a fatal CPU exception marker`);
+  }
+  const display = log.match(/RUSTYOS_KERNEL_DISPLAY ok=true width=(\d+) height=(\d+)/);
+  if (!display) throw new Error(`${label}: Rust panic log has no display marker`);
+  const displayWidth = Number(display[1]);
+  const displayHeight = Number(display[2]);
+  const splash = log.match(
+    /RUSTYOS_KERNEL_SPLASH ok=true stages=(\d+) progress=100 width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="Boot checks passed"/,
+  );
+  if (!splash) throw new Error(`${label}: Rust panic log has no valid splash marker`);
+  const test = log.match(/RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic/);
+  if (!test) throw new Error(`${label}: Rust panic log has no panic test marker`);
+  const crash = log.match(
+    /RUSTYOS_KERNEL_CRASH_SCREEN ok=true source=panic width=(\d+) height=(\d+) title=true details=true registers=false/,
+  );
+  if (!crash) throw new Error(`${label}: Rust panic log has no valid crash screen marker`);
+  const crashWidth = Number(crash[1]);
+  const crashHeight = Number(crash[2]);
+  if (
+    crashWidth !== displayWidth ||
+    crashHeight !== displayHeight ||
+    crashWidth < 640 ||
+    crashHeight < 480
+  ) {
+    throw new Error(
+      `${label}: Rust panic screen geometry is invalid: ${crashWidth}x${crashHeight} display=${displayWidth}x${displayHeight}`,
+    );
+  }
+  const panic = log.match(/RUSTYOS_KERNEL_PANIC deliberate test panic for the kernel panic screen/);
+  if (!panic) throw new Error(`${label}: Rust panic log has no valid panic marker`);
+  const splashIndex = log.indexOf('RUSTYOS_KERNEL_SPLASH ok=true');
+  const testIndex = log.indexOf('RUSTYOS_KERNEL_PANIC_TEST');
+  const crashIndex = log.indexOf('RUSTYOS_KERNEL_CRASH_SCREEN');
+  const panicIndex = log.indexOf('RUSTYOS_KERNEL_PANIC ');
+  if (
+    !(
+      splashIndex >= 0 &&
+      splashIndex < testIndex &&
+      testIndex < crashIndex &&
+      crashIndex < panicIndex
+    )
+  ) {
+    throw new Error(`${label}: splash, panic test, crash screen, and panic markers are out of order`);
+  }
+  return { width: crashWidth, height: crashHeight, displayWidth, displayHeight };
 }
 
 const SAMPLE_LOG = [
@@ -473,6 +785,8 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_PAGING_MAP ok=true regions=11 mapped_2m=126 mapped_4k=32 hhdm_2m=true kernel_text=true kernel_rodata=true kernel_data=true',
   'RUSTYOS_KERNEL_PAGING_SWITCH ok=true cr3=0xfd00000 pml4=0xfd00000',
   'RUSTYOS_KERNEL_PAGING_TEST ok=true virt=0xffffa00000000000 phys=0xfcef000 translated=true readback=true unmapped=true reused=true free_frames=65175',
+  'RUSTYOS_KERNEL_DISPLAY ok=true width=1280 height=800 bpp=32 pitch=5120 bytes=4096000 address=0xffff8000fd000000 pages=1000 mapped=true writable=true nx=true readback=true red_size=8 red_shift=16 green_size=8 green_shift=8 blue_size=8 blue_shift=0 memory_model=1',
+  'RUSTYOS_KERNEL_CONSOLE_TEST ok=true cols=105 rows=49 cell_w=12 cell_h=16 glyphs=95 chars=1306 wraps=1 scrolls=8 wrapped=true scrolled=true colored=true cleared=true glyphs_drawn=true',
   'RUSTYOS_KERNEL_GDT_TSS ok=true gdt_limit=39 gdt_base=0xffffffff80006000 tss_base=0xffffffff80007000 ist1_top=0xffffffff80008000 cs=0x8 tr=0x18',
   'RUSTYOS_KERNEL_IDT ok=true entries=256 handlers=48 limit=4095 base=0xffffffff80002100 cs=0x8',
   'RUSTYOS_KERNEL_PIC ok=true master_vector=32 slave_vector=40 master_mask=0xfe slave_mask=0xff',
@@ -481,21 +795,200 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_EXCEPTION vector=14 name=page-fault error=0x0 rip=0xffffffff80001234 cs=0x8 rflags=0x246 cr2=0x1000 rsp=0xffff80000fffe000 recovered=true',
   'RUSTYOS_KERNEL_REGISTERS rax=0x1000 rbx=0x0 rcx=0x1869f rdx=0x3f8 rsi=0xffffffff80004c00 rdi=0x65 rbp=0xffff80000fffdf00 rsp=0xffff80000fffe000 r8=0x0 r9=0xffffffff r10=0x0 r11=0x60000020 r12=0x1 r13=0x2 r14=0x1 r15=0xffffffff80004000',
   'RUSTYOS_KERNEL_FAULT_TEST ok=true vector=14 name=page-fault cr2=0x1000 error=0x0 recovered=true cs=0x8 rip=0xffffffff80001234 rflags=0x246 rsp=0xffff80000fffe000',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=3 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_BOOT ok=true',
   'RUSTYOS_KERNEL_HALT',
   '',
 ].join('\n');
 
 const FATAL_SAMPLE_LOG = [
+  'RUSTYOS_KERNEL_DISPLAY ok=true width=1280 height=800 bpp=32 pitch=5120 bytes=4096000 address=0xffff8000fd000000 pages=1000 mapped=true writable=true nx=true readback=true red_size=8 red_shift=16 green_size=8 green_shift=8 blue_size=8 blue_shift=0 memory_model=1',
   'RUSTYOS_KERNEL_FATAL_TEST armed=true mode=double-fault',
   'RUSTYOS_KERNEL_EXCEPTION vector=8 name=double-fault error=0x0 rip=0xffffffff800025c0 cs=0x8 rflags=0x246 cr2=0x0 rsp=0x0 recovered=false',
   'RUSTYOS_KERNEL_REGISTERS rax=0x0 rbx=0x0 rcx=0x0 rdx=0x0 rsi=0x0 rdi=0x0 rbp=0x0 rsp=0x0 r8=0x0 r9=0x0 r10=0x0 r11=0x0 r12=0x0 r13=0x0 r14=0x0 r15=0x0',
+  'RUSTYOS_KERNEL_CRASH_SCREEN ok=true source=exception vector=8 name=double-fault width=1280 height=800 title=true details=true registers=true',
   'RUSTYOS_KERNEL_PANIC unhandled exception vector=8 name=double-fault error=0x0 rip=0xffffffff800025c0 cr2=0x0',
   '',
 ].join('\n');
 
+const RUST_PANIC_SAMPLE_LOG = [
+  'RUSTYOS_KERNEL_DISPLAY ok=true width=1280 height=800 bpp=32 pitch=5120 bytes=4096000 address=0xffff8000fd000000 pages=1000 mapped=true writable=true nx=true readback=true red_size=8 red_shift=16 green_size=8 green_shift=8 blue_size=8 blue_shift=0 memory_model=1',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=3 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic',
+  'RUSTYOS_KERNEL_CRASH_SCREEN ok=true source=panic width=1280 height=800 title=true details=true registers=false',
+  'RUSTYOS_KERNEL_PANIC deliberate test panic for the kernel panic screen',
+  '',
+].join('\n');
+
+// Summarize a screendump for the splash and panic screen checks.
+function analyzeImage(image) {
+  const { width, height, rgb } = image;
+  const pixels = width * height;
+  const topRows = Math.max(1, Math.floor(height / 10));
+  let nonBlack = 0;
+  let copper = 0;
+  let white = 0;
+  let ice = 0;
+  let red = 0;
+  let light = 0;
+  let sumRed = 0;
+  let sumGreen = 0;
+  let sumBlue = 0;
+  let topBlue = 0;
+  let bottomBlue = 0;
+  const distinct = new Set();
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = (y * width + x) * 3;
+      const r = rgb[offset];
+      const g = rgb[offset + 1];
+      const b = rgb[offset + 2];
+      sumRed += r;
+      sumGreen += g;
+      sumBlue += b;
+      if (Math.max(r, g, b) > 8) nonBlack += 1;
+      if (r >= 150 && g >= 60 && g <= 175 && b <= 135 && r - g >= 35 && g - b >= 10) copper += 1;
+      if (Math.min(r, g, b) >= 225) white += 1;
+      if (b >= 200 && g >= 160 && r <= 170) ice += 1;
+      if (r >= 190 && g <= 100 && b <= 100) red += 1;
+      if (Math.min(r, g, b) >= 200) light += 1;
+      if (distinct.size < 4096) distinct.add((r << 16) | (g << 8) | b);
+      if (y < topRows) topBlue += b;
+      if (y >= height - topRows) bottomBlue += b;
+    }
+  }
+  return {
+    pixels,
+    nonBlackRatio: nonBlack / pixels,
+    copperRatio: copper / pixels,
+    whiteRatio: white / pixels,
+    iceRatio: ice / pixels,
+    redRatio: red / pixels,
+    lightRatio: light / pixels,
+    distinctColors: distinct.size,
+    meanRed: sumRed / pixels,
+    meanGreen: sumGreen / pixels,
+    meanBlue: sumBlue / pixels,
+    topBlue: topBlue / (topRows * width),
+    bottomBlue: bottomBlue / (topRows * width),
+  };
+}
+
+function checkSplashImage(image, info, label) {
+  if (image.width !== info.width || image.height !== info.height) {
+    throw new Error(
+      `${label}: splash screenshot is ${image.width}x${image.height}, expected ${info.width}x${info.height}`,
+    );
+  }
+  const stats = analyzeImage(image);
+  if (stats.nonBlackRatio < 0.9) {
+    throw new Error(`${label}: splash screenshot is mostly black (${(stats.nonBlackRatio * 100).toFixed(1)}% non-black)`);
+  }
+  if (stats.distinctColors < 64) {
+    throw new Error(`${label}: splash screenshot has only ${stats.distinctColors} distinct colors`);
+  }
+  if (stats.copperRatio < 0.003) {
+    throw new Error(`${label}: splash screenshot has too few copper logo pixels (${(stats.copperRatio * 100).toFixed(2)}%)`);
+  }
+  if (stats.whiteRatio < 0.0015) {
+    throw new Error(`${label}: splash screenshot has too few white wordmark pixels (${(stats.whiteRatio * 100).toFixed(2)}%)`);
+  }
+  if (stats.iceRatio < 0.0008) {
+    throw new Error(`${label}: splash screenshot has too few ice accent pixels (${(stats.iceRatio * 100).toFixed(2)}%)`);
+  }
+  if (!(stats.bottomBlue > stats.topBlue + 5)) {
+    throw new Error(
+      `${label}: splash screenshot has no dark-to-light vertical gradient (top blue ${stats.topBlue.toFixed(1)}, bottom blue ${stats.bottomBlue.toFixed(1)})`,
+    );
+  }
+  if (!(stats.meanBlue > stats.meanRed)) {
+    throw new Error(`${label}: splash screenshot is not blue-dominated (mean red ${stats.meanRed.toFixed(1)}, blue ${stats.meanBlue.toFixed(1)})`);
+  }
+  return stats;
+}
+
+function checkPanicImage(image, info, label) {
+  if (image.width !== info.width || image.height !== info.height) {
+    throw new Error(
+      `${label}: panic screenshot is ${image.width}x${image.height}, expected ${info.width}x${info.height}`,
+    );
+  }
+  const stats = analyzeImage(image);
+  if (stats.nonBlackRatio < 0.9) {
+    throw new Error(`${label}: panic screenshot is mostly black (${(stats.nonBlackRatio * 100).toFixed(1)}% non-black)`);
+  }
+  if (stats.distinctColors < 8) {
+    throw new Error(`${label}: panic screenshot has only ${stats.distinctColors} distinct colors`);
+  }
+  if (stats.redRatio < 0.005) {
+    throw new Error(`${label}: panic screenshot has too few red banner pixels (${(stats.redRatio * 100).toFixed(2)}%)`);
+  }
+  if (stats.lightRatio < 0.001) {
+    throw new Error(`${label}: panic screenshot has too few light text pixels (${(stats.lightRatio * 100).toFixed(2)}%)`);
+  }
+  if (!(stats.meanRed > stats.meanBlue + 5)) {
+    throw new Error(`${label}: panic screenshot is not red-dominated (mean red ${stats.meanRed.toFixed(1)}, blue ${stats.meanBlue.toFixed(1)})`);
+  }
+  return stats;
+}
+
+function makeSyntheticImage(width, height, paint) {
+  const rgb = Buffer.alloc(width * height * 3);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = (y * width + x) * 3;
+      const [r, g, b] = paint(x, y);
+      rgb[offset] = r;
+      rgb[offset + 1] = g;
+      rgb[offset + 2] = b;
+    }
+  }
+  return { width, height, rgb };
+}
+
+function paintBlock(image, x0, y0, w, h, r, g, b) {
+  for (let y = y0; y < y0 + h; y++) {
+    for (let x = x0; x < x0 + w; x++) {
+      const offset = (y * image.width + x) * 3;
+      image.rgb[offset] = r;
+      image.rgb[offset + 1] = g;
+      image.rgb[offset + 2] = b;
+    }
+  }
+  return image;
+}
+
+function syntheticSplash({ copper = true, white = true, ice = true, invert = false } = {}) {
+  const width = 320;
+  const height = 200;
+  const image = makeSyntheticImage(width, height, (x, y) => {
+    const t = Math.round((y * 255) / (height - 1));
+    if (invert) return [6 + Math.round(10 * (1 - t / 255)), 16 + Math.round(22 * (1 - t / 255)), 29 + Math.round(90 * (1 - t / 255))];
+    return [6 + Math.round(10 * t / 255), 16 + Math.round(22 * t / 255), 29 + Math.round(90 * t / 255)];
+  });
+  if (copper) paintBlock(image, 130, 50, 60, 60, 236, 154, 116);
+  if (white) paintBlock(image, 100, 130, 120, 12, 244, 247, 251);
+  if (ice) paintBlock(image, 120, 160, 80, 6, 125, 211, 252);
+  return image;
+}
+
+function syntheticPanic({ banner = true, text = true } = {}) {
+  const width = 320;
+  const height = 200;
+  const image = makeSyntheticImage(width, height, (x, y) => {
+    const t = Math.round((y * 255) / (height - 1));
+    return [28 + Math.round(-11 * t / 255), 11 + Math.round(-5 * t / 255), 16 + Math.round(-7 * t / 255)];
+  });
+  if (banner) paintBlock(image, 0, 0, width, Math.floor(height * 0.06), 229, 72, 77);
+  if (text) paintBlock(image, 60, 60, 200, 30, 253, 232, 232);
+  return image;
+}
+
 function selfTest() {
   verifyMarkers(SAMPLE_LOG, 'self-test');
+  const displaySample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_DISPLAY '));
+  const consoleSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_CONSOLE_TEST '));
+  const splashSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SPLASH '));
   const badCases = [
     ['missing halt', SAMPLE_LOG.replace('RUSTYOS_KERNEL_HALT', '')],
     ['missing marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_BOOTLOADER', 'RUSTYOS_KERNEL_OTHER')],
@@ -550,6 +1043,60 @@ function selfTest() {
     ['bad registers rax', SAMPLE_LOG.replace('RUSTYOS_KERNEL_REGISTERS rax=0x1000', 'RUSTYOS_KERNEL_REGISTERS rax=0x0')],
     ['bad registers rsp', SAMPLE_LOG.replace('rsp=0xffff80000fffe000 r8=', 'rsp=0xffff80000fffe008 r8=')],
     ['missing fault test', SAMPLE_LOG.replace('RUSTYOS_KERNEL_FAULT_TEST', 'RUSTYOS_KERNEL_OTHER')],
+    ['missing display marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_DISPLAY', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad display width', SAMPLE_LOG.replace('DISPLAY ok=true width=1280', 'DISPLAY ok=true width=1024')],
+    ['bad display bytes', SAMPLE_LOG.replace('bytes=4096000 address', 'bytes=4096001 address')],
+    ['bad display pages', SAMPLE_LOG.replace('pages=1000 mapped=true', 'pages=999 mapped=true')],
+    ['bad display readback', SAMPLE_LOG.replace('readback=true red_size=8', 'readback=false red_size=8')],
+    [
+      'bad display mapping',
+      SAMPLE_LOG.replace('mapped=true writable=true nx=true', 'mapped=false writable=true nx=true'),
+    ],
+        [
+      'bad display overlapping channels',
+      SAMPLE_LOG.replace('blue_shift=0 memory_model=1', 'blue_shift=16 memory_model=1'),
+    ],
+    [
+      'bad display channel shift',
+      SAMPLE_LOG.replace('readback=true red_size=8 red_shift=16', 'readback=true red_size=8 red_shift=28'),
+    ],
+    [
+      'display after console test',
+      SAMPLE_LOG.replace(`${displaySample}\n`, '').replace(
+        'RUSTYOS_KERNEL_GDT_TSS',
+        `${displaySample}\nRUSTYOS_KERNEL_GDT_TSS`,
+      ),
+    ],
+    ['missing console test', SAMPLE_LOG.replace('RUSTYOS_KERNEL_CONSOLE_TEST', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad console cols', SAMPLE_LOG.replace('cols=105 rows=49', 'cols=51 rows=49')],
+    ['bad console glyph count', SAMPLE_LOG.replace('glyphs=95', 'glyphs=94')],
+    ['bad console wrap flag', SAMPLE_LOG.replace('wrapped=true scrolled=true', 'wrapped=false scrolled=true')],
+    [
+      'bad console cleared flag',
+      SAMPLE_LOG.replace('cleared=true glyphs_drawn=true', 'cleared=false glyphs_drawn=true'),
+    ],
+    [
+      'console after gdt tss',
+      SAMPLE_LOG.replace(`${consoleSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_IDT',
+        `${consoleSample}\nRUSTYOS_KERNEL_IDT`,
+      ),
+    ],
+    ['missing splash marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SPLASH', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad splash progress', SAMPLE_LOG.replace('progress=100 width=1280', 'progress=99 width=1280')],
+    ['bad splash logo flag', SAMPLE_LOG.replace('logo=true wordmark=true', 'logo=false wordmark=true')],
+    ['bad splash width', SAMPLE_LOG.replace('progress=100 width=1280 height=800', 'progress=100 width=1024 height=800')],
+    [
+      'bad splash stage text',
+      SAMPLE_LOG.replace('stage="Boot checks passed"', 'stage="Boot checks failed"'),
+    ],
+    [
+      'splash after boot marker',
+      SAMPLE_LOG.replace(`${splashSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_HALT',
+        `${splashSample}\nRUSTYOS_KERNEL_HALT`,
+      ),
+    ],
   ];
   for (const [name, log] of badCases) {
     let rejected = false;
@@ -561,6 +1108,9 @@ function selfTest() {
     if (!rejected) throw new Error(`self-test case '${name}' was accepted`);
   }
   verifyFatalMarkers(FATAL_SAMPLE_LOG, 'self-test fatal');
+  const crashSample = FATAL_SAMPLE_LOG.split('\n').find((line) =>
+    line.startsWith('RUSTYOS_KERNEL_CRASH_SCREEN '),
+  );
   const fatalBadCases = [
     ['fatal missing panic', FATAL_SAMPLE_LOG.replace('RUSTYOS_KERNEL_PANIC', 'RUSTYOS_KERNEL_OTHER')],
     ['fatal extra halt', `${FATAL_SAMPLE_LOG}RUSTYOS_KERNEL_HALT\n`],
@@ -572,6 +1122,38 @@ function selfTest() {
     ['fatal bad registers rsp', FATAL_SAMPLE_LOG.replace('rsp=0x0 r8=', 'rsp=0x10 r8=')],
     ['fatal bad panic rip', FATAL_SAMPLE_LOG.replace('RUSTYOS_KERNEL_PANIC unhandled exception vector=8 name=double-fault error=0x0 rip=0xffffffff800025c0', 'RUSTYOS_KERNEL_PANIC unhandled exception vector=8 name=double-fault error=0x0 rip=0xffffffff800025c2')],
     ['fatal wrong order', FATAL_SAMPLE_LOG.replace('RUSTYOS_KERNEL_PANIC unhandled exception vector=8 name=double-fault error=0x0 rip=0xffffffff800025c0 cr2=0x0\n', '').replace('RUSTYOS_KERNEL_FATAL_TEST armed=true mode=double-fault\n', 'RUSTYOS_KERNEL_FATAL_TEST armed=true mode=double-fault\nRUSTYOS_KERNEL_PANIC unhandled exception vector=8 name=double-fault error=0x0 rip=0xffffffff800025c0 cr2=0x0\n')],
+    ['fatal missing display marker', FATAL_SAMPLE_LOG.replace('RUSTYOS_KERNEL_DISPLAY', 'RUSTYOS_KERNEL_OTHER')],
+    ['fatal missing crash screen', FATAL_SAMPLE_LOG.replace('RUSTYOS_KERNEL_CRASH_SCREEN', 'RUSTYOS_KERNEL_OTHER')],
+    [
+      'fatal crash screen title false',
+      FATAL_SAMPLE_LOG.replace('title=true details=true registers=true', 'title=false details=true registers=true'),
+    ],
+    [
+      'fatal crash screen registers false',
+      FATAL_SAMPLE_LOG.replace('title=true details=true registers=true', 'title=true details=true registers=false'),
+    ],
+    [
+      'fatal crash screen wrong source',
+      FATAL_SAMPLE_LOG.replace('CRASH_SCREEN ok=true source=exception', 'CRASH_SCREEN ok=true source=panic'),
+    ],
+    [
+      'fatal crash screen wrong vector',
+      FATAL_SAMPLE_LOG.replace(
+        'CRASH_SCREEN ok=true source=exception vector=8',
+        'CRASH_SCREEN ok=true source=exception vector=14',
+      ),
+    ],
+    [
+      'fatal crash screen wrong width',
+      FATAL_SAMPLE_LOG.replace(
+        'CRASH_SCREEN ok=true source=exception vector=8 name=double-fault width=1280',
+        'CRASH_SCREEN ok=true source=exception vector=8 name=double-fault width=1024',
+      ),
+    ],
+    [
+      'fatal crash screen after panic',
+      `${FATAL_SAMPLE_LOG.replace(`${crashSample}\n`, '')}${crashSample}\n`,
+    ],
   ];
   for (const [name, log] of fatalBadCases) {
     let rejected = false;
@@ -582,7 +1164,130 @@ function selfTest() {
     }
     if (!rejected) throw new Error(`self-test case '${name}' was accepted`);
   }
+  verifyRustPanicMarkers(RUST_PANIC_SAMPLE_LOG, 'self-test rust panic');
+  const rustCrashSample = RUST_PANIC_SAMPLE_LOG.split('\n').find((line) =>
+    line.startsWith('RUSTYOS_KERNEL_CRASH_SCREEN '),
+  );
+  const rustPanicBadCases = [
+    [
+      'rust panic missing test marker',
+      RUST_PANIC_SAMPLE_LOG.replace('RUSTYOS_KERNEL_PANIC_TEST', 'RUSTYOS_KERNEL_OTHER'),
+    ],
+    [
+      'rust panic missing panic message',
+      RUST_PANIC_SAMPLE_LOG.replace('RUSTYOS_KERNEL_PANIC deliberate', 'RUSTYOS_KERNEL_OTHER deliberate'),
+    ],
+    [
+      'rust panic wrong message',
+      RUST_PANIC_SAMPLE_LOG.replace(
+        'deliberate test panic for the kernel panic screen',
+        'something else',
+      ),
+    ],
+    [
+      'rust panic missing crash screen',
+      RUST_PANIC_SAMPLE_LOG.replace('RUSTYOS_KERNEL_CRASH_SCREEN', 'RUSTYOS_KERNEL_OTHER'),
+    ],
+    [
+      'rust panic crash source exception',
+      RUST_PANIC_SAMPLE_LOG.replace('CRASH_SCREEN ok=true source=panic', 'CRASH_SCREEN ok=true source=exception'),
+    ],
+    [
+      'rust panic crash title false',
+      RUST_PANIC_SAMPLE_LOG.replace(
+        'title=true details=true registers=false',
+        'title=false details=true registers=false',
+      ),
+    ],
+    [
+      'rust panic crash registers true',
+      RUST_PANIC_SAMPLE_LOG.replace(
+        'title=true details=true registers=false',
+        'title=true details=true registers=true',
+      ),
+    ],
+    [
+      'rust panic crash wrong width',
+      RUST_PANIC_SAMPLE_LOG.replace(
+        'CRASH_SCREEN ok=true source=panic width=1280',
+        'CRASH_SCREEN ok=true source=panic width=1024',
+      ),
+    ],
+    [
+      'rust panic missing splash',
+      RUST_PANIC_SAMPLE_LOG.replace('RUSTYOS_KERNEL_SPLASH', 'RUSTYOS_KERNEL_OTHER'),
+    ],
+    ['rust panic extra halt', `${RUST_PANIC_SAMPLE_LOG}RUSTYOS_KERNEL_HALT\n`],
+    [
+      'rust panic normal boot marker',
+      RUST_PANIC_SAMPLE_LOG.replace('RUSTYOS_KERNEL_PANIC_TEST', 'RUSTYOS_KERNEL_BOOT ok=true\nRUSTYOS_KERNEL_PANIC_TEST'),
+    ],
+    [
+      'rust panic with fatal exception',
+      RUST_PANIC_SAMPLE_LOG.replace(
+        'RUSTYOS_KERNEL_PANIC_TEST',
+        'RUSTYOS_KERNEL_EXCEPTION vector=8 name=double-fault recovered=false\nRUSTYOS_KERNEL_PANIC_TEST',
+      ),
+    ],
+    [
+      'rust panic crash screen after panic',
+      `${RUST_PANIC_SAMPLE_LOG.replace(`${rustCrashSample}\n`, '')}${rustCrashSample}\n`,
+    ],
+  ];
+  for (const [name, log] of rustPanicBadCases) {
+    let rejected = false;
+    try {
+      verifyRustPanicMarkers(log, name);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new Error(`self-test case '${name}' was accepted`);
+  }
+  let crossRejected = false;
+  try {
+    verifyRustPanicMarkers(FATAL_SAMPLE_LOG, 'x');
+  } catch {
+    crossRejected = true;
+  }
+  if (!crossRejected) throw new Error('self-test: double-fault log was accepted as a Rust panic');
+  crossRejected = false;
+  try {
+    verifyFatalMarkers(RUST_PANIC_SAMPLE_LOG, 'x');
+  } catch {
+    crossRejected = true;
+  }
+  if (!crossRejected) throw new Error('self-test: Rust panic log was accepted as a double fault');
   console.log('PASS: kernel marker self-test');
+
+  const imageInfo = { width: 320, height: 200 };
+  checkSplashImage(syntheticSplash(), imageInfo, 'self-test splash');
+  checkPanicImage(syntheticPanic(), imageInfo, 'self-test panic');
+  const badScreenshots = [
+    ['splash wrong size', () => checkSplashImage(syntheticSplash(), { width: 640, height: 400 }, 'x')],
+    ['splash black', () => checkSplashImage(makeSyntheticImage(320, 200, () => [0, 0, 0]), imageInfo, 'x')],
+    ['splash uniform', () => checkSplashImage(makeSyntheticImage(320, 200, () => [16, 38, 60]), imageInfo, 'x')],
+    ['splash missing copper', () => checkSplashImage(syntheticSplash({ copper: false }), imageInfo, 'x')],
+    ['splash missing white', () => checkSplashImage(syntheticSplash({ white: false }), imageInfo, 'x')],
+    ['splash missing ice', () => checkSplashImage(syntheticSplash({ ice: false }), imageInfo, 'x')],
+    ['splash inverted gradient', () => checkSplashImage(syntheticSplash({ invert: true }), imageInfo, 'x')],
+    ['splash given panic image', () => checkSplashImage(syntheticPanic(), imageInfo, 'x')],
+    ['panic wrong size', () => checkPanicImage(syntheticPanic(), { width: 640, height: 400 }, 'x')],
+    ['panic black', () => checkPanicImage(makeSyntheticImage(320, 200, () => [0, 0, 0]), imageInfo, 'x')],
+    ['panic uniform blue', () => checkPanicImage(makeSyntheticImage(320, 200, () => [10, 20, 60]), imageInfo, 'x')],
+    ['panic missing banner', () => checkPanicImage(syntheticPanic({ banner: false }), imageInfo, 'x')],
+    ['panic missing text', () => checkPanicImage(syntheticPanic({ text: false }), imageInfo, 'x')],
+    ['panic given splash image', () => checkPanicImage(syntheticSplash(), imageInfo, 'x')],
+  ];
+  for (const [name, runCase] of badScreenshots) {
+    let rejected = false;
+    try {
+      runCase();
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new Error(`self-test screenshot case '${name}' was accepted`);
+  }
+  console.log('PASS: kernel screenshot self-test');
 }
 
 async function bootMode({
@@ -593,13 +1298,16 @@ async function bootMode({
   ovmfCode,
   ovmfVars,
   expectPanic = false,
+  panicKind = 'exception',
   serialKey = firmware,
 }) {
   const serialFile = path.join(tempDir, `serial-${serialKey}.log`);
+  const monitorPort = await getFreePort();
   const args = [
     '-machine', 'q35', ...tcgCpuArgs(qemuAccel), '-m', '256', '-smp', '1', '-nic', 'none',
     '-display', 'none', '-no-reboot',
     '-serial', `file:${serialFile.replace(/\\/g, '/')}`,
+    '-monitor', `tcp:127.0.0.1:${monitorPort},server=on,wait=off`,
     '-cdrom', iso,
   ];
   if (firmware === 'uefi') {
@@ -620,6 +1328,7 @@ async function bootMode({
   let spawnError = null;
   let qemuStderr = '';
   let serialText = '';
+  let monitorSocket = null;
   const readSerial = () => {
     try {
       if (fs.existsSync(serialFile)) serialText = fs.readFileSync(serialFile, 'latin1');
@@ -645,7 +1354,7 @@ async function bootMode({
         haltedAt = Date.now();
         break;
       }
-      if (log.includes('RUSTYOS_KERNEL_PANIC')) {
+      if (log.includes('RUSTYOS_KERNEL_PANIC ')) {
         panickedAt = Date.now();
         break;
       }
@@ -654,26 +1363,63 @@ async function bootMode({
       await sleep(50);
     }
     const log = readSerial();
+    let info = null;
+    let fatalInfo = null;
     if (expectPanic) {
       if (!panickedAt) fail(`${label}: timeout waiting for RUSTYOS_KERNEL_PANIC\n${log.slice(-1600)}`);
-      verifyFatalMarkers(log, label);
+      fatalInfo = panicKind === 'rust'
+        ? verifyRustPanicMarkers(log, label)
+        : verifyFatalMarkers(log, label);
     } else {
       if (panickedAt) fail(`${label}: custom kernel panic detected\n${log.slice(-1600)}`);
-      const info = verifyMarkers(log, label);
+      info = verifyMarkers(log, label);
       if (!haltedAt) fail(`${label}: boot did not complete in time`);
       console.log(
-        `${label} booted in ${haltedAt - start} ms: Limine, ${info.width}x${info.height} ${info.bpp}bpp framebuffer, ${info.entries} memory map entries, ${Math.round(info.usableBytes / (1024 * 1024))} MiB usable, ${info.totalFrames} frames, ${info.regions} HHDM regions (${info.mapped2m}x2MiB + ${info.mapped4k}x4KiB), CR3 switch and paging test passed, ${info.timerTicks} timer ticks, GDT/TSS/IST1 and IDT loaded, ${info.bpp > 0 ? 'page-fault diagnostics and registers recovered' : 'fault recovery'}`,
+        `${label} booted in ${haltedAt - start} ms: Limine, ${info.width}x${info.height} ${info.bpp}bpp framebuffer, ${info.entries} memory map entries, ${Math.round(info.usableBytes / (1024 * 1024))} MiB usable, ${info.totalFrames} frames, ${info.regions} HHDM regions (${info.mapped2m}x2MiB + ${info.mapped4k}x4KiB), CR3 switch and paging test passed, ${info.displayPages} display pages, ${info.consoleCols}x${info.consoleRows} console cells, ${info.timerTicks} timer ticks, GDT/TSS/IST1 and IDT loaded, page-fault diagnostics recovered, splash drawn (${info.splashStages} stages)`,
       );
     }
 
+    const expected = expectPanic
+      ? { width: fatalInfo.width, height: fatalInfo.height }
+      : { width: info.width, height: info.height };
+    await sleep(200);
+    monitorSocket = await connectTcp(monitorPort);
+    monitorSocket.on('data', () => {});
+    const ppmFile = path.join(tempDir, `screen-${serialKey}.ppm`);
+    monitorSocket.write(`screendump "${ppmFile.replace(/\\/g, '/')}"\n`);
+    const shotDeadline = Date.now() + 10000;
+    while (
+      Date.now() < shotDeadline
+      && !(fs.existsSync(ppmFile) && fs.statSync(ppmFile).size > 1000)
+    ) {
+      await sleep(50);
+    }
+    if (!fs.existsSync(ppmFile) || fs.statSync(ppmFile).size <= 1000) {
+      fail(`${label}: monitor screendump did not produce an image`);
+    }
+    await sleep(40);
+    const image = parsePpm(fs.readFileSync(ppmFile));
+    const stats = expectPanic
+      ? checkPanicImage(image, expected, label)
+      : checkSplashImage(image, expected, label);
+    const kind = expectPanic ? 'panic' : 'splash';
+    const pngFile = path.join(artifactsDir, `kernel-${serialKey}-${kind}.png`);
+    fs.writeFileSync(pngFile, image.png);
+    console.log(
+      `${label} ${kind} screenshot: ${path.relative(repo, pngFile)} (${image.width}x${image.height}, ${(stats.nonBlackRatio * 100).toFixed(1)}% non-black, ${stats.distinctColors} colors, mean rgb ${stats.meanRed.toFixed(1)}/${stats.meanGreen.toFixed(1)}/${stats.meanBlue.toFixed(1)}${expectPanic ? `, red ${(stats.redRatio * 100).toFixed(2)}%, light ${(stats.lightRatio * 100).toFixed(2)}%` : `, copper ${(stats.copperRatio * 100).toFixed(2)}%, white ${(stats.whiteRatio * 100).toFixed(2)}%, ice ${(stats.iceRatio * 100).toFixed(2)}%`})`,
+    );
+
+    try { monitorSocket.destroy(); } catch {}
     try { child.kill(); } catch {}
     const killDeadline = Date.now() + 5000;
     while (!exited && Date.now() < killDeadline) await sleep(50);
 
     if (expectPanic) {
-      console.log(
-        `${label} hit a fatal double fault after ${panickedAt - start} ms: IST1 stack, diagnostics, register dump, and panic marker verified`,
-      );
+      const kindText = panicKind === 'rust' ? 'Rust panic' : 'double fault';
+      const checkedText = panicKind === 'rust'
+        ? 'boot checks, splash, Rust panic screen, crash screen, and panic marker verified'
+        : 'IST1 stack, diagnostics, register dump, crash screen, and panic marker verified';
+      console.log(`${label} hit a fatal ${kindText} after ${panickedAt - start} ms: ${checkedText}`);
     }
     return log;
   } catch (error) {
@@ -683,6 +1429,7 @@ async function bootMode({
     if (log) console.error(`--- ${serialKey} serial tail ---\n${log.slice(-1600)}`);
     throw error;
   } finally {
+    try { if (monitorSocket) monitorSocket.destroy(); } catch {}
     try { if (child && !exited) child.kill(); } catch {}
     if (child) {
       const killDeadline = Date.now() + 5000;
@@ -756,6 +1503,22 @@ async function main() {
   ].find((candidate) => fs.existsSync(candidate));
   if (!fatalKernelBin) fail(`fatal kernel binary was not produced in ${fatalKernelOutDir}`);
 
+  const rustPanicTargetDir = path.join(targetDir, 'kernel-rust-panic-test');
+  const rustPanicBuildEnv = {
+    ...process.env,
+    CARGO_TARGET_DIR: rustPanicTargetDir,
+    RUSTYOS_KERNEL_FAULT_TEST: 'panic',
+  };
+  run('Rust panic kernel build', 'cargo', kernelBuildArgs, { env: rustPanicBuildEnv });
+  const rustPanicKernelOutDir = path.join(rustPanicTargetDir, 'x86_64-unknown-none', 'release');
+  const rustPanicKernelBin = [
+    path.join(rustPanicKernelOutDir, 'rustyos-kernel'),
+    path.join(rustPanicKernelOutDir, 'rustyos-kernel.exe'),
+  ].find((candidate) => fs.existsSync(candidate));
+  if (!rustPanicKernelBin) {
+    fail(`Rust panic kernel binary was not produced in ${rustPanicKernelOutDir}`);
+  }
+
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rustyos-kernel-'));
   try {
     const iso = path.join(tempDir, 'rustyos-kernel.iso');
@@ -766,6 +1529,13 @@ async function main() {
       fatalKernelBin,
       fatalIso,
       path.join(tempDir, 'work-fatal'),
+    );
+    const rustPanicIso = path.join(tempDir, 'rustyos-kernel-rust-panic.iso');
+    const rustPanicIsoResult = buildKernelIso(
+      'Rust panic kernel ISO build',
+      rustPanicKernelBin,
+      rustPanicIso,
+      path.join(tempDir, 'work-rust-panic'),
     );
 
     const { code: ovmfCode, vars: ovmfVars } = findOvmf();
@@ -792,12 +1562,21 @@ async function main() {
       expectPanic: true,
       serialKey: 'fatal',
     });
+    const rustPanicLog = await bootMode({
+      label: 'legacy BIOS Rust panic screen',
+      firmware: 'bios',
+      iso: rustPanicIso,
+      tempDir,
+      expectPanic: true,
+      panicKind: 'rust',
+      serialKey: 'rust',
+    });
     fs.writeFileSync(
       path.join(artifactsDir, 'qemu-kernel-boot.log'),
-      `=== legacy BIOS ===\n${biosLog}\n=== UEFI ===\n${uefiLog}\n=== legacy BIOS fatal double-fault ===\n${fatalLog}\n`,
+      `=== legacy BIOS ===\n${biosLog}\n=== UEFI ===\n${uefiLog}\n=== legacy BIOS fatal double-fault ===\n${fatalLog}\n=== legacy BIOS Rust panic screen ===\n${rustPanicLog}\n`,
     );
-    console.log(`kernel ISO: ${isoResult.iso_bytes} bytes, kernel ${isoResult.kernel_bytes} bytes; fatal kernel ${fatalIsoResult.kernel_bytes} bytes`);
-    console.log('PASS: QEMU custom kernel boot test (BIOS, UEFI, fatal double-fault)');
+    console.log(`kernel ISO: ${isoResult.iso_bytes} bytes, kernel ${isoResult.kernel_bytes} bytes; fatal kernel ${fatalIsoResult.kernel_bytes} bytes; Rust panic kernel ${rustPanicIsoResult.kernel_bytes} bytes`);
+    console.log('PASS: QEMU custom kernel boot test (BIOS, UEFI, fatal double-fault, Rust panic screen; splash and panic screenshots)');
   } finally {
     for (let attempt = 0; attempt < 10; attempt++) {
       try {

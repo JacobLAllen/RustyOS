@@ -18,12 +18,17 @@ macro_rules! kprintln {
     }};
 }
 
+mod console;
+mod font;
+mod graphics;
 mod interrupts;
 mod limine;
 mod memory;
 mod paging;
+mod panic_screen;
 mod port;
 mod serial;
+mod splash;
 mod timer;
 
 use core::fmt::Write as _;
@@ -329,35 +334,39 @@ fn paging_test(
     })
 }
 
-fn check_paging(map: &limine::MemoryMapTable, hhdm: u64, allocator: &mut PhysAllocator) -> bool {
+fn check_paging(
+    map: &limine::MemoryMapTable,
+    hhdm: u64,
+    allocator: &mut PhysAllocator,
+) -> Option<PageTables> {
     let executable = match limine::executable_address() {
         Ok(executable) => executable,
         Err(reason) => {
             kprintln!("RUSTYOS_KERNEL_PAGING_MAP ok=false reason={reason}");
-            return false;
+            return None;
         }
     };
     let mut tables = match PageTables::new(allocator) {
         Ok(tables) => tables,
         Err(reason) => {
             kprintln!("RUSTYOS_KERNEL_PAGING_MAP ok=false reason={reason}");
-            return false;
+            return None;
         }
     };
     let regions = match tables.map_hhdm_regions(allocator, map) {
         Ok(regions) => regions,
         Err(reason) => {
             kprintln!("RUSTYOS_KERNEL_PAGING_MAP ok=false reason={reason}");
-            return false;
+            return None;
         }
     };
     if let Err(reason) = tables.map_kernel_image(allocator, &executable) {
         kprintln!("RUSTYOS_KERNEL_PAGING_MAP ok=false reason={reason}");
-        return false;
+        return None;
     }
     if let Err(reason) = tables.verify_kernel_image(&executable) {
         kprintln!("RUSTYOS_KERNEL_PAGING_MAP ok=false reason={reason}");
-        return false;
+        return None;
     }
     let hhdm_probe_ok = find_hhdm_2m_probe(map, hhdm).is_some_and(|(virtual_address, phys)| {
         tables.leaf_info(virtual_address).is_some_and(|info| {
@@ -366,7 +375,7 @@ fn check_paging(map: &limine::MemoryMapTable, hhdm: u64, allocator: &mut PhysAll
     });
     if !hhdm_probe_ok {
         kprintln!("RUSTYOS_KERNEL_PAGING_MAP ok=false reason=bad-hhdm-2m");
-        return false;
+        return None;
     }
     let map_ok = regions > 0 && tables.mapped_2m() > 0 && tables.mapped_4k() > 0;
     kprintln!(
@@ -378,7 +387,7 @@ fn check_paging(map: &limine::MemoryMapTable, hhdm: u64, allocator: &mut PhysAll
         hhdm_probe_ok
     );
     if !map_ok {
-        return false;
+        return None;
     }
     let pml4 = tables.pml4();
     tables.activate();
@@ -391,7 +400,7 @@ fn check_paging(map: &limine::MemoryMapTable, hhdm: u64, allocator: &mut PhysAll
         pml4
     );
     if !switch_ok {
-        return false;
+        return None;
     }
     match paging_test(&mut tables, allocator) {
         Ok(result) => {
@@ -407,13 +416,85 @@ fn check_paging(map: &limine::MemoryMapTable, hhdm: u64, allocator: &mut PhysAll
                 result.reused,
                 result.free_frames
             );
-            ok
+            if ok {
+                Some(tables)
+            } else {
+                None
+            }
         }
         Err(reason) => {
             kprintln!("RUSTYOS_KERNEL_PAGING_TEST ok=false reason={reason}");
+            None
+        }
+    }
+}
+
+fn check_display(tables: &PageTables) -> bool {
+    let info = match limine::framebuffer_info() {
+        Ok(info) => info,
+        Err(reason) => {
+            kprintln!("RUSTYOS_KERNEL_DISPLAY ok=false reason={reason}");
+            return false;
+        }
+    };
+    match graphics::init(&info, tables) {
+        Ok(display) => {
+            let ok = display.width >= 640
+                && display.height >= 480
+                && display.pages > 0
+                && display.readback;
+            kprintln!(
+                "RUSTYOS_KERNEL_DISPLAY ok={} width={} height={} bpp={} pitch={} bytes={} address=0x{:x} pages={} mapped=true writable=true nx=true readback={} red_size={} red_shift={} green_size={} green_shift={} blue_size={} blue_shift={} memory_model={}",
+                ok,
+                display.width,
+                display.height,
+                display.bpp,
+                display.pitch,
+                display.bytes,
+                display.address,
+                display.pages,
+                display.readback,
+                display.red_size,
+                display.red_shift,
+                display.green_size,
+                display.green_shift,
+                display.blue_size,
+                display.blue_shift,
+                display.memory_model
+            );
+            ok
+        }
+        Err(reason) => {
+            kprintln!(
+                "RUSTYOS_KERNEL_DISPLAY ok=false reason={reason} address=0x{:x}",
+                info.address as u64
+            );
             false
         }
     }
+}
+
+fn check_console() -> bool {
+    let result = console::run_console_test();
+    let ok = result.ok();
+    kprintln!(
+        "RUSTYOS_KERNEL_CONSOLE_TEST ok={} cols={} rows={} cell_w={} cell_h={} glyphs={} chars={} wraps={} scrolls={} wrapped={} scrolled={} colored={} cleared={} glyphs_drawn={}",
+        ok,
+        result.cols,
+        result.rows,
+        console::CELL_WIDTH,
+        console::CELL_HEIGHT,
+        result.glyphs,
+        result.chars,
+        result.wraps,
+        result.scrolls,
+        result.wrapped,
+        result.scrolled,
+        result.colored,
+        result.cleared,
+        result.glyphs_drawn
+    );
+    ok
 }
 
 fn check_gdt_tss() -> bool {
@@ -613,7 +694,10 @@ fn kernel_main() -> ! {
 
     let mut pmm_ok = false;
     let mut paging_ok = false;
+    let mut display_ok = false;
+    let mut console_ok = false;
     let mut phase3_ok = false;
+    let mut splash_stages = 0u32;
     if let (Some(map), Some(hhdm)) = (memmap, hhdm) {
         match PhysAllocator::init(hhdm, &map) {
             Ok(mut allocator) => {
@@ -628,10 +712,27 @@ fn kernel_main() -> ! {
                 );
                 pmm_ok = init_ok && run_pmm_tests(&mut allocator);
                 if pmm_ok {
-                    paging_ok = check_paging(&map, hhdm, &mut allocator);
-                }
-                if paging_ok {
-                    phase3_ok = check_interrupts();
+                    if let Some(tables) = check_paging(&map, hhdm, &mut allocator) {
+                        paging_ok = true;
+                        display_ok = check_display(&tables);
+                        if display_ok {
+                            console_ok = check_console();
+                            if splash::draw(35, "Memory and display ready").drawn {
+                                splash_stages += 1;
+                            }
+                        }
+                        phase3_ok = check_interrupts();
+                        if display_ok {
+                            let stage = if phase3_ok {
+                                "Interrupts and timer ready"
+                            } else {
+                                "Interrupt check failed"
+                            };
+                            if splash::draw(70, stage).drawn {
+                                splash_stages += 1;
+                            }
+                        }
+                    }
                 }
             }
             Err(reason) => {
@@ -642,10 +743,45 @@ fn kernel_main() -> ! {
 
     let phase1_ok =
         base_ok && bootloader_ok && framebuffer_ok && memmap.is_some() && hhdm.is_some();
-    let ok = phase1_ok && pmm_ok && paging_ok && phase3_ok;
+    let mut splash_ok = false;
+    if display_ok {
+        let checks_ok = phase1_ok && pmm_ok && paging_ok && console_ok && phase3_ok;
+        let stage = if checks_ok {
+            "Boot checks passed"
+        } else {
+            "Boot checks failed"
+        };
+        let info = splash::draw(100, stage);
+        if info.drawn {
+            splash_stages += 1;
+        }
+        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 3 && checks_ok;
+        kprintln!(
+            "RUSTYOS_KERNEL_SPLASH ok={} stages={} progress={} width={} height={} logo={} wordmark={} bar={} footer={} stage=\"{}\"",
+            splash_ok,
+            splash_stages,
+            info.progress,
+            info.width,
+            info.height,
+            info.logo,
+            info.wordmark,
+            info.bar,
+            info.footer,
+            info.stage
+        );
+    } else {
+        kprintln!(
+            "RUSTYOS_KERNEL_SPLASH ok=false stages=0 progress=0 width=0 height=0 logo=false wordmark=false bar=false footer=false stage=\"No display\""
+        );
+    }
+    let ok = phase1_ok && pmm_ok && paging_ok && display_ok && console_ok && phase3_ok && splash_ok;
     #[cfg(rustyos_fatal_fault_test)]
     if ok {
         run_fatal_fault_test();
+    }
+    #[cfg(rustyos_panic_screen_test)]
+    if ok {
+        run_panic_screen_test();
     }
     kprintln!("RUSTYOS_KERNEL_BOOT ok={}", ok);
     halt();
@@ -666,6 +802,15 @@ fn run_fatal_fault_test() -> ! {
     }
 }
 
+/// Panic-screen test build mode: trigger a Rust panic after boot checks pass
+/// so the panic handler draws the panic screen, reports the crash screen
+/// marker, logs the panic marker, and halts.
+#[cfg(rustyos_panic_screen_test)]
+fn run_panic_screen_test() -> ! {
+    kprintln!("RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic");
+    panic!("deliberate test panic for the kernel panic screen");
+}
+
 /// Limine enters this symbol with a valid bootloader stack and `rsp` aligned
 /// for a normal System V call.
 ///
@@ -679,6 +824,16 @@ pub extern "C" fn _start() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    let screen = panic_screen::show_panic(format_args!("{}", info.message()));
+    kprintln!(
+        "RUSTYOS_KERNEL_CRASH_SCREEN ok={} source=panic width={} height={} title={} details={} registers={}",
+        screen.ok,
+        screen.width,
+        screen.height,
+        screen.title,
+        screen.details,
+        screen.registers
+    );
     kprintln!("RUSTYOS_KERNEL_PANIC {}", info.message());
     loop {
         // SAFETY: Stop the CPU after an unrecoverable kernel panic.

@@ -803,6 +803,31 @@ fn handle_exception(frame: *mut TrapFrame) {
         return;
     }
 
+    let details = crate::panic_screen::ExceptionDetails {
+        vector,
+        name,
+        error: error_code,
+        rip,
+        cs,
+        rflags,
+        cr2,
+        rsp,
+        registers: [
+            rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15,
+        ],
+    };
+    let screen = crate::panic_screen::show_exception(&details);
+    kprintln!(
+        "RUSTYOS_KERNEL_CRASH_SCREEN ok={} source=exception vector={} name={} width={} height={} title={} details={} registers={}",
+        screen.ok,
+        vector,
+        name,
+        screen.width,
+        screen.height,
+        screen.title,
+        screen.details,
+        screen.registers
+    );
     kprintln!(
         "RUSTYOS_KERNEL_PANIC unhandled exception vector={} name={} error=0x{:x} rip=0x{:x} cr2=0x{:x}",
         vector,
