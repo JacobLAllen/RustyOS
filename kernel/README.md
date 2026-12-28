@@ -1,4 +1,4 @@
-# RustyOS custom kernel (phase 5)
+# RustyOS custom kernel (phase 6)
 
 This folder is an experimental, freestanding Rust kernel. It is a separate
 Cargo workspace and does not replace the Linux-based RustyOS desktop image.
@@ -80,9 +80,9 @@ screens:
   gradient with warm and cool glows, a copper rounded-square logo mark with a
   white "R" and ice dot, the "RustyOS" wordmark, a caption, a staged progress
   bar, and a footer. It is drawn at progress 35 after memory and display, at
-  55 after the heap and lock checks, at 80 after interrupts and timer, and at
-  100 with "Boot checks passed" before the final boot marker. The 100% splash
-  is the screen left on halt.
+  55 after the heap and lock checks, at 80 after interrupts and timer, at 90
+  after thread and scheduler checks, and at 100 with "Boot checks passed"
+  before the final boot marker. The 100% splash is the screen left on halt.
 - Unrecoverable CPU exceptions and Rust panics draw a panic screen before the
   serial panic marker and halt: a dark maroon gradient, a red top band, the
   "KERNEL PANIC" title, and console text with the fault details and a
@@ -149,8 +149,66 @@ Phase 5 adds the kernel heap and lock primitives:
   (`RUSTYOS_KERNEL_SYNC_IRQ`: flags and tick counts before, during, and after
   the locked section). The QEMU check validates all of them and their order.
 
-It has no scheduler, drivers, user mode, file system, or compatibility layers
-yet. Those come in later phases.
+Phase 6 adds kernel threads and a preemptive round-robin scheduler:
+
+- Each created kernel thread gets a zeroed 16 KiB kernel stack from the
+  kernel heap, aligned to 4096 bytes, with four 64-bit guard words at the
+  base. The guard words are checked on context switches and during scheduler
+  validation; a self-test corrupts and restores one guard word to show that
+  corruption is detected. Thread stacks are checked for alignment and bounds,
+  and joining a thread frees its stack.
+- The thread table has 16 slots. Slot 0 is the boot context (the main
+  thread), slot 1 is the idle thread, and 14 slots are free for kernel
+  threads. Thread IDs combine the slot index with a generation counter, so a
+  stale ID is rejected after a slot is reused. The idle thread runs `sti; hlt`
+  in a loop and yields after each wake; the scheduler picks it only when no
+  other thread is ready.
+- A thread saves its context as an interrupt stack frame on its own stack.
+  The interrupt dispatcher returns the frame pointer that the assembly
+  epilogue restores, so a context switch returns directly into the next
+  thread through `iretq`. New threads start at a trampoline with interrupts
+  enabled, one argument in RDI, and return an exit code that is stored in
+  their control block. The IDT gains a ring-0 software interrupt gate at
+  vector 48 (49 handlers total) for yield, sleep, join, and exit.
+- The 100 Hz timer interrupt drives round-robin preemption when preemption
+  is enabled: the running thread becomes ready, the next ready thread runs,
+  and sleeping threads become ready when their wake tick is reached. Yield,
+  sleep, and join requests are applied inside the vector 48 handler, so a
+  timer tick between a request and the software interrupt cannot lose a
+  wake-up or deadlock. Preemption can be disabled for deterministic tests.
+- `sleep` blocks the current thread until at least the requested number of
+  timer ticks has passed. `join` blocks the caller until the target exits,
+  checks the target generation, returns its exit code, and releases the slot
+  and stack. Invalid joins (main thread, idle thread, self, stale ID, double
+  join, out-of-range slot) return distinct errors. `sleep(0)` is rejected.
+- The scheduler self-test checks `RUSTYOS_KERNEL_SCHED`: three workers with
+  arguments A, B, and C each yield twice and return distinct exit codes; the
+  shared log is exactly `ABCABCABC`;   join blocks and then returns each code;
+  a sleeper sleeps 4 ticks and wakes with a delta of 4 ticks while the idle
+  thread runs; the full table rejects the 15th worker with
+  `thread-table-full`; 14 sleeping workers all return their codes; slots and
+  stacks are reused with a new generation; stale, double, and self joins are
+  rejected (a worker joins its own ID and gets `join-self`), and `sleep(0)`
+  returns `zero-sleep`; stack alignment, guard words, the guard-corruption
+  probe, block/frame invariants, and a two-thread live set (main and idle) are
+  checked; and heap live bytes return to the idle-stack baseline (16384
+  bytes). Preemption is disabled for this test, so its `preempts` delta must
+  be 0.
+- The preemption self-test checks `RUSTYOS_KERNEL_SCHED_PREEMPT`: with
+  preemption enabled, two CPU-bound workers spin until each has seen 4 timer
+  ticks without calling yield or sleep. The timer must switch between them
+  (5 preemptions were observed on the verification host), both must run and
+  return exit code 24589 (`0x600d`), yields must stay 0, and the idle thread
+  must not run while a worker is ready.
+- Serial markers report scheduler initialization
+  (`RUSTYOS_KERNEL_SCHED_INIT`: thread limit, stack size and alignment, yield
+  vector, main and idle slots, idle stack address, preemption default), the
+  thread and scheduling results (`RUSTYOS_KERNEL_SCHED`), and timer
+  preemption results (`RUSTYOS_KERNEL_SCHED_PREEMPT`). The QEMU check
+  validates all of them and their order.
+
+It has no drivers, user mode, file system, or compatibility layers yet. Those
+come in later phases.
 
 ## Build
 
@@ -203,21 +261,28 @@ requires PMM initialization, frame allocator tests, HHDM and kernel page
 mappings (2 MiB and 4 KiB), a matching CR3 switch, the paging
 map/read/write/unmap test, the display page mapping and pixel readback, a
 console self-test with wrapping, scrolling, color, clearing, and drawn
-pixels, a loaded GDT/TSS with IST1, a loaded IDT with 48 handlers, the PIC
+pixels, a loaded GDT/TSS with IST1, a loaded IDT with 49 handlers, the PIC
 remap, 100 Hz PIT setup, at least 10 timer ticks with interrupts enabled,
 real page-fault diagnostics and register dump, recovered fault handling, the
 heap stress marker with 13 alignments, reuse, coalescing, allocator types,
 zeroed memory, `realloc`, rejected double and non-heap frees, integrity, zero
 leaks, and real exhaustion at the 1024-page cap followed by recovery, the lock
-and ring marker, the interrupt-masked lock tick test, the splash
-marker with four stages and "Boot checks passed", the fatal
-double-fault crash screen and panic path, the Rust panic screen path, and
-all three screenshots. Run
+and ring marker, the interrupt-masked lock tick test, the scheduler init
+marker (16 slots, 16 KiB stacks, 4096-byte alignment, yield vector 48, a
+high-half idle stack), the thread marker (21 created, exited, and joined
+threads, exact round-robin order, arguments and exit codes, blocking join,
+sleep/wake delta, idle execution, full table capacity 14, slot reuse, stack
+alignment, guards, the guard-corruption probe, zero leaked heap bytes, and
+two live threads), the timer
+preemption marker (two workers, 4 ticks each, at least 4 preemptions, zero
+yields, quiet idle thread), the splash marker with five stages and "Boot
+checks passed", the fatal double-fault crash screen and panic path, the Rust
+panic screen path, and all three screenshots. Run
 `node tests/qemu-kernel-boot.mjs --self-test` to check that the marker check
 rejects missing markers, failed checks, bad display, console, heap, lock,
-splash, or crash screen results, bad PMM, paging, GDT/TSS, interrupt,
-register, timer, and fault diagnostics results, and that the screenshot
-checks reject wrong
+scheduler, preemption, splash, or crash screen results, bad PMM, paging,
+GDT/TSS, interrupt, register, timer, and fault diagnostics results, and that
+the screenshot checks reject wrong
 sizes, blank or uniform images, missing colors, inverted gradients, and
 splash and panic images swapped for each other. Console geometry is accepted
 from 640x480 (52x29 cells) upward; a 1280x800 framebuffer gives 105x49 cells.

@@ -5,9 +5,10 @@
 //! revision tag, reads the bootloader, framebuffer, memory map, and HHDM
 //! responses, builds a physical frame allocator and fresh page tables, sets up
 //! interrupts, CPU fault diagnostics, and a periodic timer, initializes the
-//! page-backed kernel heap and lock primitives, tests them, prints startup
-//! markers to serial, and halts. It does not replace the working Linux-based
-//! RustyOS image.
+//! page-backed kernel heap and lock primitives, starts kernel threads with a
+//! preemptive round-robin scheduler, tests them, prints startup markers to
+//! serial, and halts. It does not replace the working Linux-based RustyOS
+//! image.
 
 #![no_std]
 #![no_main]
@@ -31,6 +32,7 @@ mod memory;
 mod paging;
 mod panic_screen;
 mod port;
+mod scheduler;
 mod serial;
 mod splash;
 mod sync;
@@ -579,6 +581,109 @@ fn check_sync_irq() -> bool {
     ok
 }
 
+fn check_scheduler_init() -> bool {
+    match scheduler::init() {
+        Ok(info) => {
+            let ok = info.max_threads == scheduler::MAX_THREADS
+                && info.stack_bytes == scheduler::STACK_SIZE
+                && info.stack_align == scheduler::STACK_ALIGN
+                && info.yield_vector == scheduler::YIELD_VECTOR
+                && info.main_slot == 0
+                && info.idle_slot == 1
+                && info.idle_stack >= 0xffff_8000_0000_0000
+                && info
+                    .idle_stack
+                    .is_multiple_of(scheduler::STACK_ALIGN as u64)
+                && info.preempt_enabled;
+            kprintln!(
+                "RUSTYOS_KERNEL_SCHED_INIT ok={} max_threads={} stack_bytes={} stack_align={} yield_vector={} main_slot={} idle_slot={} idle_stack=0x{:x} preempt={}",
+                ok,
+                info.max_threads,
+                info.stack_bytes,
+                info.stack_align,
+                info.yield_vector,
+                info.main_slot,
+                info.idle_slot,
+                info.idle_stack,
+                info.preempt_enabled
+            );
+            ok
+        }
+        Err(reason) => {
+            kprintln!("RUSTYOS_KERNEL_SCHED_INIT ok=false reason={reason}");
+            false
+        }
+    }
+}
+
+fn check_scheduler() -> bool {
+    let result = scheduler::run_scheduler_tests();
+    let ok = result.ok;
+    kprintln!(
+        "RUSTYOS_KERNEL_SCHED ok={} initialized={} max_threads={} stack_bytes={} created={} exited={} joined={} yields={} blocks={} switches={} sleeps={} wakes={} round_robin={} args={} exit_codes={} join_blocked={} join_errors={} sleep_delta={} sleep_wake={} idle_ran={} capacity={} capacity_full={} slots_reused={} stacks_aligned={} guards={} guard_probe={} guard_checks={} reap={} heap_live_before={} heap_live_after={} alive={} preempts={} invariants={}",
+        ok,
+        result.initialized,
+        result.max_threads,
+        result.stack_bytes,
+        result.created,
+        result.exited,
+        result.joined,
+        result.yields,
+        result.blocks,
+        result.switches,
+        result.sleeps,
+        result.wakes,
+        result.round_robin,
+        result.args,
+        result.exit_codes,
+        result.join_blocked,
+        result.join_errors,
+        result.sleep_delta,
+        result.sleep_wake,
+        result.idle_ran,
+        result.capacity,
+        result.capacity_full,
+        result.slots_reused,
+        result.stacks_aligned,
+        result.guards,
+        result.guard_probe,
+        result.guard_checks,
+        result.reap,
+        result.heap_live_before,
+        result.heap_live_after,
+        result.alive,
+        result.preempts,
+        result.invariants
+    );
+    ok
+}
+
+fn check_scheduler_preempt() -> bool {
+    let result = scheduler::run_preempt_test();
+    let ok = result.ok;
+    kprintln!(
+        "RUSTYOS_KERNEL_SCHED_PREEMPT ok={} workers={} target_ticks={} p_code={} q_code={} p_ticks={} q_ticks={} both_ran={} preempts={} yields={} switches={} ticks_before={} ticks_after={} idle_before={} idle_after={} idle_quiet={} preempt_enabled={}",
+        ok,
+        result.workers,
+        result.target_ticks,
+        result.p_code,
+        result.q_code,
+        result.p_ticks,
+        result.q_ticks,
+        result.both_ran,
+        result.preempts,
+        result.yields,
+        result.switches,
+        result.ticks_before,
+        result.ticks_after,
+        result.idle_before,
+        result.idle_after,
+        result.idle_quiet,
+        result.preempt_enabled
+    );
+    ok
+}
+
 fn check_gdt_tss() -> bool {
     match interrupts::init_gdt_tss() {
         Ok(info) => {
@@ -611,7 +716,7 @@ fn check_idt() -> bool {
     match interrupts::init_idt() {
         Ok(info) => {
             let ok = info.entries == 256
-                && info.handlers == 48
+                && info.handlers == 49
                 && info.limit == 4095
                 && info.base != 0
                 && info.cs == 0x08;
@@ -782,6 +887,9 @@ fn kernel_main() -> ! {
     let mut sync_ok = false;
     let mut phase3_ok = false;
     let mut sync_irq_ok = false;
+    let mut sched_init_ok = false;
+    let mut sched_ok = false;
+    let mut preempt_ok = false;
     let mut splash_stages = 0u32;
     if let (Some(map), Some(hhdm)) = (memmap, hhdm) {
         match PhysAllocator::init(hhdm, &map) {
@@ -833,6 +941,25 @@ fn kernel_main() -> ! {
                         if phase3_ok {
                             sync_irq_ok = check_sync_irq();
                         }
+                        if phase3_ok && sync_irq_ok && heap_ok {
+                            sched_init_ok = check_scheduler_init();
+                            if sched_init_ok {
+                                sched_ok = check_scheduler();
+                                if sched_ok {
+                                    preempt_ok = check_scheduler_preempt();
+                                }
+                            }
+                        }
+                        if display_ok {
+                            let stage = if sched_init_ok && sched_ok && preempt_ok {
+                                "Threads and scheduler ready"
+                            } else {
+                                "Scheduler check failed"
+                            };
+                            if splash::draw(90, stage).drawn {
+                                splash_stages += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -853,7 +980,10 @@ fn kernel_main() -> ! {
             && heap_ok
             && sync_ok
             && phase3_ok
-            && sync_irq_ok;
+            && sync_irq_ok
+            && sched_init_ok
+            && sched_ok
+            && preempt_ok;
         let stage = if checks_ok {
             "Boot checks passed"
         } else {
@@ -863,7 +993,7 @@ fn kernel_main() -> ! {
         if info.drawn {
             splash_stages += 1;
         }
-        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 4 && checks_ok;
+        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 5 && checks_ok;
         kprintln!(
             "RUSTYOS_KERNEL_SPLASH ok={} stages={} progress={} width={} height={} logo={} wordmark={} bar={} footer={} stage=\"{}\"",
             splash_ok,
@@ -891,6 +1021,9 @@ fn kernel_main() -> ! {
         && sync_ok
         && phase3_ok
         && sync_irq_ok
+        && sched_init_ok
+        && sched_ok
+        && preempt_ok
         && splash_ok;
     #[cfg(rustyos_fatal_fault_test)]
     if ok {

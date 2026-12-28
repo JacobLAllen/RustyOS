@@ -1,12 +1,15 @@
 //! IDT setup, interrupt stubs, and CPU exception diagnostics.
 //!
 //! Limine enters the kernel with CS = 0x28 and an undefined IDT. This module
-//! installs a 256-entry IDT with interrupt gates for vectors 0..47: 32 CPU
-//! exceptions and 16 remapped PIC IRQs. Stubs normalize the CPU error-code
-//! frame, save all general-purpose registers, and call the Rust dispatcher.
-//! Fatal exceptions print a diagnostic marker and halt; a controlled page
-//! fault test arms a one-shot recovery address so the boot check can verify
-//! real fault diagnostics and return through `iretq`.
+//! installs a 256-entry IDT with interrupt gates for vectors 0..47 (32 CPU
+//! exceptions and 16 remapped PIC IRQs) plus vector 48, a ring-0 software
+//! interrupt used by the scheduler for yield, sleep, join, and exit. Stubs
+//! normalize the CPU error-code frame, save all general-purpose registers,
+//! and call the Rust dispatcher. The dispatcher returns the stack frame to
+//! resume, so a context switch returns directly into the next thread through
+//! `iretq`. Fatal exceptions print a diagnostic marker and halt; a controlled
+//! page fault test arms a one-shot recovery address so the boot check can
+//! verify real fault diagnostics and return through `iretq`.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,8 +20,8 @@ use crate::timer;
 pub const EXCEPTION_COUNT: usize = 32;
 /// Number of remapped PIC IRQ vectors with stubs.
 pub const IRQ_COUNT: usize = 16;
-/// Total vectors installed in the IDT.
-pub const HANDLER_COUNT: usize = EXCEPTION_COUNT + IRQ_COUNT;
+/// Total vectors installed in the IDT, including the scheduler yield gate.
+pub const HANDLER_COUNT: usize = EXCEPTION_COUNT + IRQ_COUNT + 1;
 const IDT_ENTRIES: usize = 256;
 const IDT_LIMIT: u16 = (IDT_ENTRIES * 16 - 1) as u16;
 
@@ -26,15 +29,19 @@ const DOUBLE_FAULT_VECTOR: u64 = 8;
 const PAGE_FAULT_VECTOR: u64 = 14;
 const FAULT_PROBE_ADDRESS: u64 = 0x1000;
 
-const GDT_CODE_SELECTOR: u16 = 0x08;
+/// Selector for the 64-bit kernel code segment.
+pub const GDT_CODE_SELECTOR: u16 = 0x08;
+/// Selector for the 64-bit kernel data segment.
+pub const GDT_DATA_SELECTOR: u16 = 0x10;
 const GDT_TSS_SELECTOR: u16 = 0x18;
+const INITIAL_THREAD_RFLAGS: u64 = 0x202;
 const GDT_ENTRIES: usize = 5;
 const DOUBLE_FAULT_IST: u8 = 1;
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
 
 const IDT_INTERRUPT_GATE: u8 = 0x8e; // Present, DPL 0, 64-bit interrupt gate.
 
-const _: () = assert!(HANDLER_COUNT == 48);
+const _: () = assert!(HANDLER_COUNT == 49);
 
 global_asm!(
     r#"
@@ -106,6 +113,7 @@ RUSTYOS_ISR_NOERR 44
 RUSTYOS_ISR_NOERR 45
 RUSTYOS_ISR_NOERR 46
 RUSTYOS_ISR_NOERR 47
+RUSTYOS_ISR_NOERR 48
 
 .p2align 4
 .global rustyos_isr_common
@@ -130,7 +138,10 @@ rustyos_isr_common:
     mov rbp, rsp
     and rsp, -16
     call rustyos_isr_dispatch
-    mov rsp, rbp
+    // The dispatcher returns the frame pointer to resume in RAX. It is the
+    // same frame for a plain interrupt, or the next thread's saved frame for
+    // a scheduler context switch.
+    mov rsp, rax
 
     pop r15
     pop r14
@@ -236,6 +247,7 @@ rustyos_isr_stub_table:
     .quad rustyos_isr_stub_45
     .quad rustyos_isr_stub_46
     .quad rustyos_isr_stub_47
+    .quad rustyos_isr_stub_48
 "#,
     probe = const FAULT_PROBE_ADDRESS,
 );
@@ -331,29 +343,48 @@ static mut DOUBLE_FAULT_STACK: DoubleFaultStack = DoubleFaultStack([0; DOUBLE_FA
 
 static mut IDT: [IdtEntry; IDT_ENTRIES] = [IdtEntry::ZERO; IDT_ENTRIES];
 
+/// Interrupt stack frame saved by the ISR stubs. In 64-bit mode the CPU
+/// pushes SS:RSP unconditionally, so the frame always has the same layout.
+/// The ISR assembly and the scheduler both depend on this field order.
 #[repr(C)]
 pub struct TrapFrame {
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    r11: u64,
-    r10: u64,
-    r9: u64,
-    r8: u64,
-    rdi: u64,
-    rsi: u64,
-    rbp: u64,
-    rbx: u64,
-    rdx: u64,
-    rcx: u64,
-    rax: u64,
-    vector: u64,
-    error_code: u64,
-    rip: u64,
-    cs: u64,
-    rflags: u64,
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error_code: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    /// Stack segment pushed by the CPU and popped by `iretq`. It completes
+    /// the hardware frame layout.
+    #[allow(dead_code)]
+    pub ss: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<TrapFrame>() == 22 * 8);
+const _: () = assert!(core::mem::align_of::<TrapFrame>() == 8);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, vector) == 15 * 8);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, error_code) == 16 * 8);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, rip) == 17 * 8);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, cs) == 18 * 8);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, rflags) == 19 * 8);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, rsp) == 20 * 8);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, ss) == 21 * 8);
+const _: () = assert!(GDT_CODE_SELECTOR == 0x08 && GDT_DATA_SELECTOR == 0x10);
 
 extern "C" {
     #[link_name = "rustyos_isr_stub_table"]
@@ -630,6 +661,67 @@ pub fn enable_interrupts() {
     }
 }
 
+/// Fill an interrupt frame that starts a new kernel thread at `entry` with
+/// `argument` in RDI and interrupts enabled.
+///
+/// # Safety
+///
+/// `frame_address` must point to writable memory for one `TrapFrame`, be
+/// aligned for `TrapFrame`, and must not overlap the return-address slot at
+/// `stack_top - 8`. `stack_top` must be 16-byte aligned and both the frame and
+/// the slot must lie inside a valid kernel stack.
+pub unsafe fn write_initial_thread_frame(
+    frame_address: u64,
+    stack_top: u64,
+    entry: u64,
+    argument: u64,
+) -> Result<(), &'static str> {
+    if !stack_top.is_multiple_of(16)
+        || stack_top < 8
+        || !frame_address.is_multiple_of(core::mem::align_of::<TrapFrame>() as u64)
+    {
+        return Err("frame-unaligned");
+    }
+    let Some(frame_end) = frame_address.checked_add(core::mem::size_of::<TrapFrame>() as u64)
+    else {
+        return Err("frame-overlap");
+    };
+    if frame_end > stack_top - 8 {
+        return Err("frame-overlap");
+    }
+    let frame = TrapFrame {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        r11: 0,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rdi: argument,
+        rsi: 0,
+        rbp: 0,
+        rbx: 0,
+        rdx: 0,
+        rcx: 0,
+        rax: 0,
+        vector: u64::from(crate::scheduler::YIELD_VECTOR),
+        error_code: 0,
+        rip: entry,
+        cs: u64::from(GDT_CODE_SELECTOR),
+        rflags: INITIAL_THREAD_RFLAGS,
+        rsp: stack_top - 8,
+        ss: u64::from(GDT_DATA_SELECTOR),
+    };
+    // SAFETY: The caller guarantees both writes are inside a valid kernel
+    // stack and do not overlap.
+    unsafe {
+        core::ptr::write(frame_address as *mut TrapFrame, frame);
+        core::ptr::write((stack_top - 8) as *mut u64, 0);
+    }
+    Ok(())
+}
+
 /// True when the RFLAGS interrupt-enable flag is set.
 pub fn interrupts_enabled() -> bool {
     let flags: u64;
@@ -681,14 +773,15 @@ fn halt_forever() -> ! {
     }
 }
 
-/// Rust-side interrupt dispatcher called from `rustyos_isr_common`.
+/// Rust-side interrupt dispatcher called from `rustyos_isr_common`. Returns
+/// the trap frame that the assembly epilogue must restore.
 ///
 /// # Safety
 ///
 /// `frame` must point to the valid interrupt frame built by the assembly
 /// stubs on the current kernel stack.
 #[no_mangle]
-pub unsafe extern "C" fn rustyos_isr_dispatch(frame: *mut TrapFrame) {
+pub unsafe extern "C" fn rustyos_isr_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
     if frame.is_null() {
         halt_forever();
     }
@@ -696,16 +789,19 @@ pub unsafe extern "C" fn rustyos_isr_dispatch(frame: *mut TrapFrame) {
     let vector = unsafe { (*frame).vector };
     if vector == u64::from(timer::TIMER_VECTOR) {
         timer::handle_timer_irq();
-        return;
+        return crate::scheduler::on_timer(frame);
+    }
+    if vector == u64::from(crate::scheduler::YIELD_VECTOR) {
+        return crate::scheduler::on_yield(frame);
     }
     if vector > u64::from(timer::TIMER_VECTOR) && timer::is_irq_vector(vector) {
         timer::handle_other_irq(vector as u8);
-        return;
+        return frame;
     }
-    handle_exception(frame);
+    handle_exception(frame)
 }
 
-fn handle_exception(frame: *mut TrapFrame) {
+fn handle_exception(frame: *mut TrapFrame) -> *mut TrapFrame {
     // SAFETY: Called only from the interrupt dispatcher with a valid frame.
     let vector = unsafe { (*frame).vector };
     // SAFETY: Same valid frame guarantee as above.
@@ -716,16 +812,11 @@ fn handle_exception(frame: *mut TrapFrame) {
     let cs = unsafe { (*frame).cs };
     // SAFETY: Same valid frame guarantee as above.
     let rflags = unsafe { (*frame).rflags };
-    // The frame starts at RSP after 15 saved GPRs plus vector, error, RIP, CS,
-    // and RFLAGS (20 qwords). For same-ring interrupts without an IST switch,
-    // that address is the interrupted kernel RSP. With an IST switch the CPU
-    // pushes old RSP and SS too, so offset 20 holds the old RSP value.
-    let rsp = if vector == DOUBLE_FAULT_VECTOR {
-        // SAFETY: Vector 8 uses IST1; the CPU pushed the old RSP at frame+160.
-        unsafe { core::ptr::read_volatile((frame as *const u64).add(20)) }
-    } else {
-        (frame as u64).wrapping_add(20 * 8)
-    };
+    // In 64-bit mode the CPU pushes SS:RSP unconditionally, so the frame
+    // always records the interrupted RSP. For an IST double fault it is the
+    // saved pre-fault stack pointer.
+    // SAFETY: Same valid frame guarantee as above.
+    let rsp = unsafe { (*frame).rsp };
     let cr2 = if vector == PAGE_FAULT_VECTOR {
         read_cr2()
     } else {
@@ -800,7 +891,7 @@ fn handle_exception(frame: *mut TrapFrame) {
         unsafe {
             (*frame).rip = recovery;
         }
-        return;
+        return frame;
     }
 
     let details = crate::panic_screen::ExceptionDetails {
@@ -836,7 +927,7 @@ fn handle_exception(frame: *mut TrapFrame) {
         rip,
         cr2
     );
-    halt_forever();
+    halt_forever()
 }
 
 /// Trigger one controlled page fault and verify its diagnostics and recovery.

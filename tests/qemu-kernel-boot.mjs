@@ -228,6 +228,9 @@ function verifyMarkers(log, label) {
     'RUSTYOS_KERNEL_TIMER_TEST ok=true',
     'RUSTYOS_KERNEL_FAULT_TEST ok=true',
     'RUSTYOS_KERNEL_SYNC_IRQ ok=true',
+    'RUSTYOS_KERNEL_SCHED_INIT ok=true',
+    'RUSTYOS_KERNEL_SCHED ok=true',
+    'RUSTYOS_KERNEL_SCHED_PREEMPT ok=true',
     'RUSTYOS_KERNEL_SPLASH ok=true',
     'RUSTYOS_KERNEL_BOOT ok=true',
     'RUSTYOS_KERNEL_HALT',
@@ -491,7 +494,7 @@ function verifyMarkers(log, label) {
   const idtCs = parseInt(idt[5], 16);
   if (
     idtEntries !== 256 ||
-    idtHandlers !== 48 ||
+    idtHandlers !== 49 ||
     idtLimit !== 4095 ||
     idtBase < 0xffffffff80000000n ||
     idtBase % 8n !== 0n ||
@@ -620,6 +623,113 @@ function verifyMarkers(log, label) {
     );
   }
 
+  const schedInit = log.match(
+    /RUSTYOS_KERNEL_SCHED_INIT ok=true max_threads=(\d+) stack_bytes=(\d+) stack_align=(\d+) yield_vector=(\d+) main_slot=(\d+) idle_slot=(\d+) idle_stack=0x([0-9a-f]+) preempt=true/,
+  );
+  if (!schedInit) throw new Error(`${label}: serial log has no valid scheduler init marker`);
+  const schedMaxThreads = Number(schedInit[1]);
+  const schedStackBytes = Number(schedInit[2]);
+  const schedStackAlign = Number(schedInit[3]);
+  const schedYieldVector = Number(schedInit[4]);
+  const schedMainSlot = Number(schedInit[5]);
+  const schedIdleSlot = Number(schedInit[6]);
+  const schedIdleStack = BigInt(`0x${schedInit[7]}`);
+  if (
+    schedMaxThreads !== 16 ||
+    schedStackBytes !== 16384 ||
+    schedStackAlign !== 4096 ||
+    schedYieldVector !== 48 ||
+    schedMainSlot !== 0 ||
+    schedIdleSlot !== 1 ||
+    schedIdleStack < 0xffff800000000000n ||
+    schedIdleStack % BigInt(schedStackAlign) !== 0n
+  ) {
+    throw new Error(
+      `${label}: scheduler init looks invalid: max_threads=${schedMaxThreads} stack_bytes=${schedStackBytes} stack_align=${schedStackAlign} yield_vector=${schedYieldVector} main_slot=${schedMainSlot} idle_slot=${schedIdleSlot} idle_stack=0x${schedIdleStack.toString(16)}`,
+    );
+  }
+
+  const sched = log.match(
+    /RUSTYOS_KERNEL_SCHED ok=true initialized=true max_threads=(\d+) stack_bytes=(\d+) created=(\d+) exited=(\d+) joined=(\d+) yields=(\d+) blocks=(\d+) switches=(\d+) sleeps=(\d+) wakes=(\d+) round_robin=true args=true exit_codes=true join_blocked=true join_errors=true sleep_delta=(\d+) sleep_wake=true idle_ran=true capacity=(\d+) capacity_full=true slots_reused=true stacks_aligned=true guards=true guard_probe=true guard_checks=(\d+) reap=true heap_live_before=(\d+) heap_live_after=(\d+) alive=(\d+) preempts=(\d+) invariants=true/,
+  );
+  if (!sched) throw new Error(`${label}: serial log has no valid scheduler marker`);
+  const schedMaxThreadsCopy = Number(sched[1]);
+  const schedStackBytesCopy = Number(sched[2]);
+  const schedCreated = Number(sched[3]);
+  const schedExited = Number(sched[4]);
+  const schedJoined = Number(sched[5]);
+  const schedYields = Number(sched[6]);
+  const schedBlocks = Number(sched[7]);
+  const schedSwitches = Number(sched[8]);
+  const schedSleeps = Number(sched[9]);
+  const schedWakes = Number(sched[10]);
+  const schedSleepDelta = Number(sched[11]);
+  const schedCapacity = Number(sched[12]);
+  const schedGuardChecks = Number(sched[13]);
+  const schedHeapBefore = Number(sched[14]);
+  const schedHeapAfter = Number(sched[15]);
+  const schedAlive = Number(sched[16]);
+  const schedPreempts = Number(sched[17]);
+  if (
+    schedMaxThreadsCopy !== schedMaxThreads ||
+    schedStackBytesCopy !== schedStackBytes ||
+    schedCreated !== 21 ||
+    schedExited !== 21 ||
+    schedJoined !== 21 ||
+    schedYields < 6 ||
+    schedSwitches <= schedYields ||
+    schedSwitches < schedCreated ||
+    schedSleeps < 1 ||
+    schedWakes < schedSleeps ||
+    schedSleepDelta < 4 ||
+    schedSleepDelta > 25 ||
+    schedCapacity !== schedMaxThreads - 2 ||
+    schedGuardChecks < 1 ||
+    schedHeapBefore <= 0 ||
+    schedHeapBefore !== schedHeapAfter ||
+    schedAlive !== 2 ||
+    schedPreempts !== 0
+  ) {
+    throw new Error(
+      `${label}: scheduler marker looks invalid: created=${schedCreated} exited=${schedExited} joined=${schedJoined} yields=${schedYields} blocks=${schedBlocks} switches=${schedSwitches} sleeps=${schedSleeps} wakes=${schedWakes} sleep_delta=${schedSleepDelta} capacity=${schedCapacity} guard_checks=${schedGuardChecks} heap=${schedHeapBefore}/${schedHeapAfter} alive=${schedAlive} preempts=${schedPreempts}`,
+    );
+  }
+
+  const preempt = log.match(
+    /RUSTYOS_KERNEL_SCHED_PREEMPT ok=true workers=(\d+) target_ticks=(\d+) p_code=(\d+) q_code=(\d+) p_ticks=(\d+) q_ticks=(\d+) both_ran=true preempts=(\d+) yields=(\d+) switches=(\d+) ticks_before=(\d+) ticks_after=(\d+) idle_before=(\d+) idle_after=(\d+) idle_quiet=true preempt_enabled=true/,
+  );
+  if (!preempt) throw new Error(`${label}: serial log has no valid scheduler preemption marker`);
+  const preemptWorkers = Number(preempt[1]);
+  const preemptTargetTicks = Number(preempt[2]);
+  const preemptPCode = Number(preempt[3]);
+  const preemptQCode = Number(preempt[4]);
+  const preemptPTicks = Number(preempt[5]);
+  const preemptQTicks = Number(preempt[6]);
+  const preemptCount = Number(preempt[7]);
+  const preemptYields = Number(preempt[8]);
+  const preemptSwitches = Number(preempt[9]);
+  const preemptTicksBefore = Number(preempt[10]);
+  const preemptTicksAfter = Number(preempt[11]);
+  const preemptIdleBefore = Number(preempt[12]);
+  const preemptIdleAfter = Number(preempt[13]);
+  if (
+    preemptWorkers !== 2 ||
+    preemptTargetTicks !== 4 ||
+    preemptPCode !== 0x600d ||
+    preemptQCode !== 0x600d ||
+    preemptPTicks < preemptTargetTicks ||
+    preemptQTicks < preemptTargetTicks ||
+    preemptCount < 4 ||
+    preemptYields !== 0 ||
+    preemptSwitches < preemptCount ||
+    preemptTicksAfter <= preemptTicksBefore ||
+    preemptIdleBefore !== preemptIdleAfter
+  ) {
+    throw new Error(
+      `${label}: scheduler preemption marker looks invalid: workers=${preemptWorkers} target_ticks=${preemptTargetTicks} p_code=${preemptPCode} q_code=${preemptQCode} p_ticks=${preemptPTicks} q_ticks=${preemptQTicks} preempts=${preemptCount} yields=${preemptYields} switches=${preemptSwitches} ticks=${preemptTicksBefore}->${preemptTicksAfter} idle=${preemptIdleBefore}->${preemptIdleAfter}`,
+    );
+  }
+
   const splash = log.match(
     /RUSTYOS_KERNEL_SPLASH ok=true stages=(\d+) progress=(\d+) width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="([^"]+)"/,
   );
@@ -630,7 +740,7 @@ function verifyMarkers(log, label) {
   const splashHeight = Number(splash[4]);
   const splashStage = splash[5];
   if (
-    splashStages < 4 ||
+    splashStages < 5 ||
     splashProgress !== 100 ||
     splashWidth !== width ||
     splashHeight !== height ||
@@ -648,6 +758,9 @@ function verifyMarkers(log, label) {
   const syncIndex = log.indexOf('RUSTYOS_KERNEL_SYNC ok=true');
   const gdtIndex = log.indexOf('RUSTYOS_KERNEL_GDT_TSS ok=true');
   const syncIrqIndex = log.indexOf('RUSTYOS_KERNEL_SYNC_IRQ ok=true');
+  const schedInitIndex = log.indexOf('RUSTYOS_KERNEL_SCHED_INIT ok=true');
+  const schedIndex = log.indexOf('RUSTYOS_KERNEL_SCHED ok=true');
+  const preemptIndex = log.indexOf('RUSTYOS_KERNEL_SCHED_PREEMPT ok=true');
   const splashIndex = log.indexOf('RUSTYOS_KERNEL_SPLASH ok=true');
   const bootIndex = log.indexOf('RUSTYOS_KERNEL_BOOT ok=true');
   const haltIndex = log.indexOf('RUSTYOS_KERNEL_HALT');
@@ -671,13 +784,16 @@ function verifyMarkers(log, label) {
       exceptionIndex < registersIndex &&
       registersIndex < faultTestIndex &&
       faultTestIndex < syncIrqIndex &&
-      syncIrqIndex < splashIndex &&
+      syncIrqIndex < schedInitIndex &&
+      schedInitIndex < schedIndex &&
+      schedIndex < preemptIndex &&
+      preemptIndex < splashIndex &&
       splashIndex < bootIndex &&
       bootIndex < haltIndex
     )
   ) {
     throw new Error(
-      `${label}: exception, register, fault, IRQ lock, splash, boot, and halt markers are out of order`,
+      `${label}: exception, register, fault, IRQ lock, scheduler, splash, boot, and halt markers are out of order`,
     );
   }
 
@@ -696,6 +812,11 @@ function verifyMarkers(log, label) {
     consoleCols,
     consoleRows,
     splashStages,
+    schedCreated,
+    schedPreempts,
+    preemptCount,
+    preemptPTicks,
+    preemptQTicks,
   };
 }
 
@@ -855,7 +976,7 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_HEAP ok=true base=0xffff808000000000 pages=1024 peak_pages=1024 grows=1024 allocs=300 frees=300 failed=4 alignments=13 aligned=true readback=true reuse=true coalesce=true large=true blocks=true boxed=true vec=true string=true zeroed=true realloc=true oom=true integrity=true leak_free=true exhaust=true invalid_probe=true live_allocs=0 live_bytes=0 invalid_frees=2 free_frames=64147 total_frames=65181',
   'RUSTYOS_KERNEL_SYNC ok=true spin=true spin_masked=true spin_restore=true init_once=true init_calls=1 ring_fifo=true ring_wrap=true ring_full=true ring_drop=true ring_capacity=4',
   'RUSTYOS_KERNEL_GDT_TSS ok=true gdt_limit=39 gdt_base=0xffffffff80006000 tss_base=0xffffffff80007000 ist1_top=0xffffffff80008000 cs=0x8 tr=0x18',
-  'RUSTYOS_KERNEL_IDT ok=true entries=256 handlers=48 limit=4095 base=0xffffffff80002100 cs=0x8',
+  'RUSTYOS_KERNEL_IDT ok=true entries=256 handlers=49 limit=4095 base=0xffffffff80002100 cs=0x8',
   'RUSTYOS_KERNEL_PIC ok=true master_vector=32 slave_vector=40 master_mask=0xfe slave_mask=0xff',
   'RUSTYOS_KERNEL_TIMER_INIT ok=true frequency_hz=100 divisor=11931 vector=32 irq=0',
   'RUSTYOS_KERNEL_TIMER_TEST ok=true ticks=12 target=10 vector=32 interrupts_enabled=true monotonic=true',
@@ -863,7 +984,10 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_REGISTERS rax=0x1000 rbx=0x0 rcx=0x1869f rdx=0x3f8 rsi=0xffffffff80004c00 rdi=0x65 rbp=0xffff80000fffdf00 rsp=0xffff80000fffe000 r8=0x0 r9=0xffffffff r10=0x0 r11=0x60000020 r12=0x1 r13=0x2 r14=0x1 r15=0xffffffff80004000',
   'RUSTYOS_KERNEL_FAULT_TEST ok=true vector=14 name=page-fault cr2=0x1000 error=0x0 recovered=true cs=0x8 rip=0xffffffff80001234 rflags=0x246 rsp=0xffff80000fffe000',
   'RUSTYOS_KERNEL_SYNC_IRQ ok=true masked=true restored=true quiet=true try_lock=true ticks_advanced=true ticks_before=13 ticks_during=13 ticks_after=14',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=4 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_SCHED_INIT ok=true max_threads=16 stack_bytes=16384 stack_align=4096 yield_vector=48 main_slot=0 idle_slot=1 idle_stack=0xffff808000400000 preempt=true',
+  'RUSTYOS_KERNEL_SCHED ok=true initialized=true max_threads=16 stack_bytes=16384 created=21 exited=21 joined=21 yields=8 blocks=21 switches=50 sleeps=15 wakes=15 round_robin=true args=true exit_codes=true join_blocked=true join_errors=true sleep_delta=4 sleep_wake=true idle_ran=true capacity=14 capacity_full=true slots_reused=true stacks_aligned=true guards=true guard_probe=true guard_checks=40 reap=true heap_live_before=16384 heap_live_after=16384 alive=2 preempts=0 invariants=true',
+  'RUSTYOS_KERNEL_SCHED_PREEMPT ok=true workers=2 target_ticks=4 p_code=24589 q_code=24589 p_ticks=5 q_ticks=4 both_ran=true preempts=5 yields=0 switches=8 ticks_before=120 ticks_after=127 idle_before=9 idle_after=9 idle_quiet=true preempt_enabled=true',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=5 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_BOOT ok=true',
   'RUSTYOS_KERNEL_HALT',
   '',
@@ -881,7 +1005,7 @@ const FATAL_SAMPLE_LOG = [
 
 const RUST_PANIC_SAMPLE_LOG = [
   'RUSTYOS_KERNEL_DISPLAY ok=true width=1280 height=800 bpp=32 pitch=5120 bytes=4096000 address=0xffff8000fd000000 pages=1000 mapped=true writable=true nx=true readback=true red_size=8 red_shift=16 green_size=8 green_shift=8 blue_size=8 blue_shift=0 memory_model=1',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=4 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=5 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic',
   'RUSTYOS_KERNEL_CRASH_SCREEN ok=true source=panic width=1280 height=800 title=true details=true registers=false',
   'RUSTYOS_KERNEL_PANIC deliberate test panic for the kernel panic screen',
@@ -1059,6 +1183,9 @@ function selfTest() {
   const heapSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_HEAP '));
   const syncSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SYNC '));
   const syncIrqSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SYNC_IRQ '));
+  const schedInitSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SCHED_INIT '));
+  const schedSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SCHED '));
+  const preemptSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SCHED_PREEMPT '));
   const splashSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SPLASH '));
   const badCases = [
     ['missing halt', SAMPLE_LOG.replace('RUSTYOS_KERNEL_HALT', '')],
@@ -1097,7 +1224,7 @@ function selfTest() {
     ['bad gdt tr', SAMPLE_LOG.replace('tr=0x18', 'tr=0x0')],
     ['missing gdt tss', SAMPLE_LOG.replace('RUSTYOS_KERNEL_GDT_TSS', 'RUSTYOS_KERNEL_OTHER')],
     ['bad idt limit', SAMPLE_LOG.replace('limit=4095', 'limit=0')],
-    ['bad idt handler count', SAMPLE_LOG.replace('handlers=48', 'handlers=47')],
+    ['bad idt handler count', SAMPLE_LOG.replace('handlers=49', 'handlers=48')],
     ['bad idt cs', SAMPLE_LOG.replace('base=0xffffffff80002100 cs=0x8', 'base=0xffffffff80002100 cs=0x28')],
     ['bad pic master vector', SAMPLE_LOG.replace('master_vector=32', 'master_vector=31')],
     ['bad timer init divisor', SAMPLE_LOG.replace('divisor=11931', 'divisor=0')],
@@ -1232,8 +1359,85 @@ function selfTest() {
         `${syncIrqSample}\nRUSTYOS_KERNEL_FAULT_TEST`,
       ),
     ],
+    ['missing sched init', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SCHED_INIT', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad sched max threads', SAMPLE_LOG.replace('SCHED_INIT ok=true max_threads=16', 'SCHED_INIT ok=true max_threads=15')],
+    ['bad sched stack bytes', SAMPLE_LOG.replace('stack_bytes=16384 stack_align=4096', 'stack_bytes=8192 stack_align=4096')],
+    ['bad sched stack align', SAMPLE_LOG.replace('stack_align=4096 yield_vector=48', 'stack_align=2048 yield_vector=48')],
+    ['bad sched yield vector', SAMPLE_LOG.replace('yield_vector=48 main_slot=0', 'yield_vector=47 main_slot=0')],
+    ['bad sched main slot', SAMPLE_LOG.replace('main_slot=0 idle_slot=1', 'main_slot=1 idle_slot=1')],
+    ['bad sched idle slot', SAMPLE_LOG.replace('idle_slot=1 idle_stack', 'idle_slot=2 idle_stack')],
+    ['bad sched idle stack', SAMPLE_LOG.replace('idle_stack=0xffff808000400000', 'idle_stack=0x0000000000400000')],
+    ['bad sched idle stack align', SAMPLE_LOG.replace('idle_stack=0xffff808000400000', 'idle_stack=0xffff808000400123')],
+    ['bad sched default preempt', SAMPLE_LOG.replace('preempt=true', 'preempt=false')],
+    ['missing sched marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SCHED ok', 'RUSTYOS_KERNEL_OTHER ok')],
+    ['bad sched initialized', SAMPLE_LOG.replace('SCHED ok=true initialized=true', 'SCHED ok=true initialized=false')],
+    ['bad sched max threads copy', SAMPLE_LOG.replace('initialized=true max_threads=16 stack_bytes=16384 created', 'initialized=true max_threads=15 stack_bytes=16384 created')],
+    ['bad sched stack bytes copy', SAMPLE_LOG.replace('SCHED ok=true initialized=true max_threads=16 stack_bytes=16384 created', 'SCHED ok=true initialized=true max_threads=16 stack_bytes=8192 created')],
+    ['bad sched created', SAMPLE_LOG.replace('created=21 exited=21', 'created=20 exited=21')],
+    ['bad sched exited', SAMPLE_LOG.replace('exited=21 joined=21', 'exited=20 joined=21')],
+    ['bad sched joined', SAMPLE_LOG.replace('joined=21 yields=8', 'joined=20 yields=8')],
+    ['bad sched yields low', SAMPLE_LOG.replace('yields=8 blocks=21', 'yields=5 blocks=21')],
+    ['bad sched switches low', SAMPLE_LOG.replace('blocks=21 switches=50', 'blocks=21 switches=8')],
+    ['bad sched round robin', SAMPLE_LOG.replace('round_robin=true args=true', 'round_robin=false args=true')],
+    ['bad sched args', SAMPLE_LOG.replace('args=true exit_codes=true', 'args=false exit_codes=true')],
+    ['bad sched exit codes', SAMPLE_LOG.replace('exit_codes=true join_blocked=true', 'exit_codes=false join_blocked=true')],
+    ['bad sched join blocked', SAMPLE_LOG.replace('join_blocked=true join_errors=true', 'join_blocked=false join_errors=true')],
+    ['bad sched join errors', SAMPLE_LOG.replace('join_errors=true sleep_delta=4', 'join_errors=false sleep_delta=4')],
+    ['bad sched sleep delta low', SAMPLE_LOG.replace('sleep_delta=4 sleep_wake', 'sleep_delta=3 sleep_wake')],
+    ['bad sched sleep delta high', SAMPLE_LOG.replace('sleep_delta=4 sleep_wake', 'sleep_delta=26 sleep_wake')],
+    ['bad sched sleep wake', SAMPLE_LOG.replace('sleep_wake=true idle_ran=true', 'sleep_wake=false idle_ran=true')],
+    ['bad sched idle ran', SAMPLE_LOG.replace('idle_ran=true capacity=14', 'idle_ran=false capacity=14')],
+    ['bad sched capacity', SAMPLE_LOG.replace('capacity=14 capacity_full=true', 'capacity=13 capacity_full=true')],
+    ['bad sched capacity full', SAMPLE_LOG.replace('capacity_full=true slots_reused=true', 'capacity_full=false slots_reused=true')],
+    ['bad sched slots reused', SAMPLE_LOG.replace('slots_reused=true stacks_aligned=true', 'slots_reused=false stacks_aligned=true')],
+    ['bad sched stacks aligned', SAMPLE_LOG.replace('stacks_aligned=true guards=true', 'stacks_aligned=false guards=true')],
+    ['bad sched guards', SAMPLE_LOG.replace('guards=true guard_probe=true', 'guards=false guard_probe=true')],
+    ['bad sched guard probe', SAMPLE_LOG.replace('guards=true guard_probe=true', 'guards=true guard_probe=false')],
+    ['bad sched guard checks', SAMPLE_LOG.replace('guard_probe=true guard_checks=40 reap=true', 'guard_probe=true guard_checks=0 reap=true')],
+    ['bad sched reap', SAMPLE_LOG.replace('reap=true heap_live_before', 'reap=false heap_live_before')],
+    ['bad sched heap mismatch', SAMPLE_LOG.replace('heap_live_before=16384 heap_live_after=16384', 'heap_live_before=16384 heap_live_after=32768')],
+    ['bad sched heap zero', SAMPLE_LOG.replace('heap_live_before=16384 heap_live_after=16384', 'heap_live_before=0 heap_live_after=0')],
+    ['bad sched alive', SAMPLE_LOG.replace('alive=2 preempts=0', 'alive=3 preempts=0')],
+    ['bad sched preempts during cooperative', SAMPLE_LOG.replace('alive=2 preempts=0', 'alive=2 preempts=1')],
+    ['bad sched invariants', SAMPLE_LOG.replace('preempts=0 invariants=true', 'preempts=0 invariants=false')],
+    ['bad sched sleep counts', SAMPLE_LOG.replace('sleeps=15 wakes=15', 'sleeps=15 wakes=14')],
+    [
+      'sched init after sched marker',
+      SAMPLE_LOG.replace(`${schedInitSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_SCHED_PREEMPT',
+        `${schedInitSample}\nRUSTYOS_KERNEL_SCHED_PREEMPT`,
+      ),
+    ],
+    [
+      'sched after preempt marker',
+      SAMPLE_LOG.replace(`${schedSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_SPLASH',
+        `${schedSample}\nRUSTYOS_KERNEL_SPLASH`,
+      ),
+    ],
+    ['missing sched preempt marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SCHED_PREEMPT', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad preempt workers', SAMPLE_LOG.replace('PREEMPT ok=true workers=2', 'PREEMPT ok=true workers=1')],
+    ['bad preempt target ticks', SAMPLE_LOG.replace('target_ticks=4', 'target_ticks=3')],
+    ['bad preempt p code', SAMPLE_LOG.replace('p_code=24589 q_code=24589', 'p_code=24588 q_code=24589')],
+    ['bad preempt q code', SAMPLE_LOG.replace('q_code=24589 p_ticks=5', 'q_code=24588 p_ticks=5')],
+    ['bad preempt p ticks', SAMPLE_LOG.replace('p_ticks=5 q_ticks=4', 'p_ticks=3 q_ticks=4')],
+    ['bad preempt q ticks', SAMPLE_LOG.replace('q_ticks=4 both_ran=true', 'q_ticks=3 both_ran=true')],
+    ['bad preempt both ran', SAMPLE_LOG.replace('both_ran=true preempts=5', 'both_ran=false preempts=5')],
+    ['bad preempt count', SAMPLE_LOG.replace('preempts=5 yields=0', 'preempts=3 yields=0')],
+    ['bad preempt yields', SAMPLE_LOG.replace('yields=0 switches=8', 'yields=1 switches=8')],
+    ['bad preempt switches', SAMPLE_LOG.replace('preempts=5 yields=0 switches=8', 'preempts=5 yields=0 switches=2')],
+    ['bad preempt ticks', SAMPLE_LOG.replace('ticks_before=120 ticks_after=127', 'ticks_before=120 ticks_after=120')],
+    ['bad preempt idle', SAMPLE_LOG.replace('idle_before=9 idle_after=9', 'idle_before=9 idle_after=10')],
+    ['bad preempt enabled', SAMPLE_LOG.replace('preempt_enabled=true', 'preempt_enabled=false')],
+    [
+      'preempt after splash marker',
+      SAMPLE_LOG.replace(`${preemptSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_BOOT ok=true',
+        `${preemptSample}\nRUSTYOS_KERNEL_BOOT ok=true`,
+      ),
+    ],
     ['missing splash marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SPLASH', 'RUSTYOS_KERNEL_OTHER')],
-    ['bad splash stages', SAMPLE_LOG.replace('SPLASH ok=true stages=4', 'SPLASH ok=true stages=3')],
+    ['bad splash stages', SAMPLE_LOG.replace('SPLASH ok=true stages=5', 'SPLASH ok=true stages=4')],
     ['bad splash progress', SAMPLE_LOG.replace('progress=100 width=1280', 'progress=99 width=1280')],
     ['bad splash logo flag', SAMPLE_LOG.replace('logo=true wordmark=true', 'logo=false wordmark=true')],
     ['bad splash width', SAMPLE_LOG.replace('progress=100 width=1280 height=800', 'progress=100 width=1024 height=800')],
@@ -1526,7 +1730,7 @@ async function bootMode({
       info = verifyMarkers(log, label);
       if (!haltedAt) fail(`${label}: boot did not complete in time`);
       console.log(
-        `${label} booted in ${haltedAt - start} ms: Limine, ${info.width}x${info.height} ${info.bpp}bpp framebuffer, ${info.entries} memory map entries, ${Math.round(info.usableBytes / (1024 * 1024))} MiB usable, ${info.totalFrames} frames, ${info.regions} HHDM regions (${info.mapped2m}x2MiB + ${info.mapped4k}x4KiB), CR3 switch and paging test passed, ${info.displayPages} display pages, ${info.consoleCols}x${info.consoleRows} console cells, ${info.timerTicks} timer ticks, GDT/TSS/IST1 and IDT loaded, page-fault diagnostics recovered, splash drawn (${info.splashStages} stages)`,
+        `${label} booted in ${haltedAt - start} ms: Limine, ${info.width}x${info.height} ${info.bpp}bpp framebuffer, ${info.entries} memory map entries, ${Math.round(info.usableBytes / (1024 * 1024))} MiB usable, ${info.totalFrames} frames, ${info.regions} HHDM regions (${info.mapped2m}x2MiB + ${info.mapped4k}x4KiB), CR3 switch and paging test passed, ${info.displayPages} display pages, ${info.consoleCols}x${info.consoleRows} console cells, ${info.timerTicks} timer ticks, GDT/TSS/IST1 and IDT loaded, page-fault diagnostics recovered, ${info.schedCreated} threads created, ${info.preemptCount} timer preemptions across 2 workers (${info.preemptPTicks}/${info.preemptQTicks} ticks), splash drawn (${info.splashStages} stages)`,
       );
     }
 
