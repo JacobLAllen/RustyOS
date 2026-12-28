@@ -57,6 +57,7 @@ pub struct LoadedElf {
     pub rx_start: u64,
     pub ro_start: u64,
     pub rw_start: u64,
+    pub image_end: u64,
 }
 
 fn read_u16(image: &[u8], offset: usize) -> Result<u16, &'static str> {
@@ -220,6 +221,9 @@ fn parse(image: &[u8]) -> Result<ParsedElf, &'static str> {
         if mapped_end > paging::USER_STACK_GUARD {
             return Err("segment-overlaps-stack");
         }
+        if mapped_end > paging::USER_IMAGE_LIMIT {
+            return Err("segment-outside-image-area");
+        }
         if count >= MAX_SEGMENTS {
             return Err("too-many-segments");
         }
@@ -303,10 +307,12 @@ fn load_segments(image: &[u8], root: u64, parsed: &ParsedElf) -> Result<LoadedEl
         rx_start: 0,
         ro_start: 0,
         rw_start: 0,
+        image_end: 0,
     };
     for segment in parsed.segments.iter().take(parsed.count) {
         let flags = page_flags(segment.flags);
         let (start, end) = page_range(segment)?;
+        loaded.image_end = loaded.image_end.max(end);
         let file_end = segment.virtual_address + segment.file_size;
         let mut page = start;
         while page < end {

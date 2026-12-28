@@ -1,18 +1,21 @@
-//! Ring-3 user processes, system calls, and user-mode self-tests.
+//! Ring-3 user processes, system calls, user memory, and process tests.
 //!
 //! A user process is a scheduler thread with a private PML4 and a user PID.
 //! Its static ELF image and user stack are mapped in the lower half; the
 //! kernel's upper-half mappings are copied into every user PML4 but stay
 //! supervisor-only. Ring-3 code enters the kernel through interrupt vector
-//! 128 (`int 0x80`) for a small system call set: exit, write, yield, sleep,
-//! and getpid. CPU faults from ring 3 kill only the current process and
-//! return a fault exit code to its joiner.
+//! 128 (`int 0x80`) for exit, write, yield, sleep, getpid, memory calls
+//! (mmap, brk, unmap, mprotect), process creation (spawn, exec), and wait.
+//! CPU faults from ring 3 kill only the current process and return a fault
+//! exit code to its joiner.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::elf;
+use crate::files;
 use crate::heap;
 use crate::interrupts::{self, TrapFrame};
+use crate::memory::PAGE_SIZE;
 use crate::paging;
 use crate::scheduler;
 use crate::sync::SpinLock;
@@ -24,26 +27,47 @@ const SYS_WRITE: u64 = 1;
 const SYS_YIELD: u64 = 2;
 const SYS_SLEEP: u64 = 3;
 const SYS_GETPID: u64 = 4;
+const SYS_MMAP: u64 = 5;
+const SYS_BRK: u64 = 6;
+const SYS_UNMAP: u64 = 7;
+const SYS_MPROTECT: u64 = 8;
+const SYS_SPAWN: u64 = 9;
+const SYS_EXEC: u64 = 10;
+const SYS_WAIT: u64 = 11;
 
 const ERR_FAULT: i64 = -1;
 const ERR_BAD_FD: i64 = -2;
 const ERR_TOO_LONG: i64 = -3;
 const ERR_NO_SYSCALL: i64 = -4;
 const ERR_INVALID: i64 = -5;
+const ERR_NOMEM: i64 = -6;
+const ERR_NOT_FOUND: i64 = -7;
+const ERR_BAD_RANGE: i64 = -8;
+const ERR_PERM: i64 = -9;
 
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const PROT_EXEC: u64 = 4;
+const MAX_USER_PAGES: u64 = 1024;
+pub const MAX_BRK_PAGES: u64 = 1024;
+pub const MAX_MMAP_PAGES: u64 = 1024;
+const MAX_NAME_BYTES: usize = 32;
 const MAX_WRITE_BYTES: usize = 256;
 const OUTPUT_CAPACITY: usize = 256;
 const HELLO_MESSAGE: [u8; 18] = *b"hello from ring 3\n";
 const HELLO_EXIT_CODE: usize = 0x700d;
+const MEM_EXIT_CODE: usize = 0x800d;
+const EXEC_EXIT_CODE: usize = 0x810d;
+const SPAWN_EXIT_CODE: usize = 0x8a5e;
+const EXEC_MESSAGE: [u8; 8] = *b"exec ok\n";
+const SPAWN_MESSAGE: [u8; 14] = *b"spawn wait ok\n";
 const MAX_SLEEP_TICKS: u64 = 250;
 /// Exit code base for a ring-3 process killed by CPU exception `vector`.
 pub const USER_FAULT_CODE_BASE: usize = 0xfa00_0000;
 
-static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
-static FAULT_READ_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fault_read.elf"));
-static FAULT_PRIV_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fault_priv.elf"));
-static FAULT_WRITE_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fault_write.elf"));
-static FAULT_KERNEL_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fault_kernel.elf"));
+fn elf_file(name: &[u8]) -> &'static [u8] {
+    files::lookup(name).unwrap_or(&[])
+}
 
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static OUTPUT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -61,6 +85,33 @@ static RING3_CALLS: AtomicU64 = AtomicU64::new(0);
 static CR3_MATCHES: AtomicU64 = AtomicU64::new(0);
 static CR3_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static PID_MASK: AtomicU64 = AtomicU64::new(0);
+
+static BRK_CALLS: AtomicU64 = AtomicU64::new(0);
+static BRK_OK: AtomicU64 = AtomicU64::new(0);
+static BRK_ERRORS: AtomicU64 = AtomicU64::new(0);
+static MMAP_CALLS: AtomicU64 = AtomicU64::new(0);
+static MMAP_OK: AtomicU64 = AtomicU64::new(0);
+static MMAP_ERRORS: AtomicU64 = AtomicU64::new(0);
+static UNMAP_CALLS: AtomicU64 = AtomicU64::new(0);
+static UNMAP_OK: AtomicU64 = AtomicU64::new(0);
+static UNMAP_ERRORS: AtomicU64 = AtomicU64::new(0);
+static MPROTECT_CALLS: AtomicU64 = AtomicU64::new(0);
+static MPROTECT_OK: AtomicU64 = AtomicU64::new(0);
+static MPROTECT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static WX_REJECTED: AtomicU64 = AtomicU64::new(0);
+static BAD_RANGE_REJECTED: AtomicU64 = AtomicU64::new(0);
+static INVALID_PROT_REJECTED: AtomicU64 = AtomicU64::new(0);
+static SPAWN_CALLS: AtomicU64 = AtomicU64::new(0);
+static SPAWN_OK: AtomicU64 = AtomicU64::new(0);
+static SPAWN_ERRORS: AtomicU64 = AtomicU64::new(0);
+static EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
+static EXEC_OK: AtomicU64 = AtomicU64::new(0);
+static EXEC_ERRORS: AtomicU64 = AtomicU64::new(0);
+static EXEC_FREED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
+static WAIT_REAPED: AtomicU64 = AtomicU64::new(0);
+static WAIT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static WAIT_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
 struct OutputLog {
     bytes: [u8; OUTPUT_CAPACITY],
@@ -166,6 +217,39 @@ fn reset_stats() {
     *FAULT_RECORD.lock() = UserFaultRecord::new();
 }
 
+fn reset_phase8_stats() {
+    for counter in [
+        &BRK_CALLS,
+        &BRK_OK,
+        &BRK_ERRORS,
+        &MMAP_CALLS,
+        &MMAP_OK,
+        &MMAP_ERRORS,
+        &UNMAP_CALLS,
+        &UNMAP_OK,
+        &UNMAP_ERRORS,
+        &MPROTECT_CALLS,
+        &MPROTECT_OK,
+        &MPROTECT_ERRORS,
+        &WX_REJECTED,
+        &BAD_RANGE_REJECTED,
+        &INVALID_PROT_REJECTED,
+        &SPAWN_CALLS,
+        &SPAWN_OK,
+        &SPAWN_ERRORS,
+        &EXEC_CALLS,
+        &EXEC_OK,
+        &EXEC_ERRORS,
+        &EXEC_FREED_FRAMES,
+        &WAIT_CALLS,
+        &WAIT_REAPED,
+        &WAIT_ERRORS,
+        &WAIT_BLOCKS,
+    ] {
+        counter.store(0, Ordering::SeqCst);
+    }
+}
+
 fn copy_output(bytes: &[u8]) {
     let mut log = OUTPUT_LOG.lock();
     let start = log.len;
@@ -175,25 +259,490 @@ fn copy_output(bytes: &[u8]) {
     log.len = start + count;
 }
 
-/// Load a static ELF image, map its user stack, and create a ready ring-3
-/// process. On failure every frame allocated for the process is released.
-pub fn spawn(image: &[u8]) -> Result<crate::scheduler::ThreadId, &'static str> {
+struct PreparedImage {
+    root: u64,
+    entry: u64,
+    user_stack: u64,
+    memory: scheduler::UserMemory,
+}
+
+/// Load one ELF image, map its stack, and compute its fresh memory layout.
+/// On failure every frame allocated for the address space is released.
+fn prepare_image(image: &[u8]) -> Result<PreparedImage, &'static str> {
     let loaded = elf::load_static_elf(image)?;
     let root = loaded.pml4;
     for page_index in 0..paging::USER_STACK_PAGES {
-        let address = paging::USER_STACK_BASE + page_index * 4096;
+        let address = paging::USER_STACK_BASE + page_index * PAGE_SIZE;
         if let Err(reason) = paging::map_user_page(root, address, paging::FLAGS_USER_RW_NX) {
             let _ = paging::destroy_user_tables(root);
             return Err(reason);
         }
     }
+    Ok(PreparedImage {
+        root,
+        entry: loaded.entry,
+        user_stack: paging::USER_STACK_TOP - 16,
+        memory: scheduler::UserMemory {
+            brk_base: loaded.image_end,
+            brk_current: loaded.image_end,
+            mmap_next: paging::USER_MMAP_BASE,
+            mmap_pages: 0,
+        },
+    })
+}
+
+/// Load a static ELF image, map its user stack, and create a ready ring-3
+/// kernel-owned process. On failure every frame allocated for the process is
+/// released.
+pub fn spawn(image: &[u8]) -> Result<crate::scheduler::ThreadId, &'static str> {
+    let prepared = prepare_image(image)?;
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    let user_stack = paging::USER_STACK_TOP - 16;
-    match scheduler::spawn_user(loaded.entry, user_stack, root, pid) {
+    match scheduler::spawn_user(
+        prepared.entry,
+        prepared.user_stack,
+        prepared.root,
+        pid,
+        0,
+        prepared.memory,
+    ) {
         Ok(id) => Ok(id),
         Err(reason) => {
-            let _ = paging::destroy_user_tables(root);
+            let _ = paging::destroy_user_tables(prepared.root);
             Err(reason)
+        }
+    }
+}
+
+fn range_reject(code: i64) -> i64 {
+    BAD_RANGE_REJECTED.fetch_add(1, Ordering::Relaxed);
+    code
+}
+
+fn prot_reject(code: i64) -> i64 {
+    if code == ERR_PERM {
+        WX_REJECTED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        INVALID_PROT_REJECTED.fetch_add(1, Ordering::Relaxed);
+    }
+    code
+}
+
+fn prot_to_flags(prot: u64) -> Result<u64, i64> {
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 || prot & PROT_READ == 0 {
+        return Err(prot_reject(ERR_INVALID));
+    }
+    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+        return Err(prot_reject(ERR_PERM));
+    }
+    if prot & PROT_EXEC != 0 {
+        Ok(paging::FLAGS_USER_RX)
+    } else if prot & PROT_WRITE != 0 {
+        Ok(paging::FLAGS_USER_RW_NX)
+    } else {
+        Ok(paging::FLAGS_USER_RO_NX)
+    }
+}
+
+fn align_up(value: u64, align: u64) -> Option<u64> {
+    value
+        .checked_add(align - 1)
+        .map(|rounded| rounded & !(align - 1))
+}
+
+fn brk_limit(memory: &scheduler::UserMemory) -> Option<u64> {
+    let limit = memory
+        .brk_base
+        .checked_add(MAX_BRK_PAGES.checked_mul(PAGE_SIZE)?)?;
+    Some(limit.min(paging::USER_HEAP_LIMIT))
+}
+
+fn sys_brk(root: u64, new_break: u64) -> i64 {
+    BRK_CALLS.fetch_add(1, Ordering::Relaxed);
+    let Some(memory) = scheduler::current_user_memory() else {
+        BRK_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ERR_INVALID;
+    };
+    let current = memory.brk_current;
+    if new_break == 0 {
+        return current as i64;
+    }
+    let Some(limit) = brk_limit(&memory) else {
+        BRK_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return current as i64;
+    };
+    if new_break < memory.brk_base || new_break > limit {
+        BRK_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return current as i64;
+    }
+    let Some(old_end) = align_up(current, PAGE_SIZE) else {
+        BRK_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return current as i64;
+    };
+    let Some(new_end) = align_up(new_break, PAGE_SIZE) else {
+        BRK_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return current as i64;
+    };
+    if new_end > old_end {
+        let mut page = old_end;
+        while page < new_end {
+            if paging::map_user_page(root, page, paging::FLAGS_USER_RW_NX).is_err() {
+                let _ = paging::unmap_user_range(root, old_end, page - old_end);
+                BRK_ERRORS.fetch_add(1, Ordering::Relaxed);
+                return current as i64;
+            }
+            page += PAGE_SIZE;
+        }
+    } else if new_end < old_end
+        && paging::unmap_user_range(root, new_end, old_end - new_end).is_err()
+    {
+        BRK_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return current as i64;
+    }
+    let mut updated = memory;
+    updated.brk_current = new_break;
+    if scheduler::update_current_memory(updated).is_err() {
+        BRK_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return current as i64;
+    }
+    BRK_OK.fetch_add(1, Ordering::Relaxed);
+    new_break as i64
+}
+
+fn mmap_range_free(root: u64, start: u64, pages: u64) -> bool {
+    let mut page = start;
+    let mut remaining = pages;
+    while remaining > 0 {
+        if paging::user_leaf_info(root, page).is_some() {
+            return false;
+        }
+        page += PAGE_SIZE;
+        remaining -= 1;
+    }
+    true
+}
+
+fn find_mmap_range(root: u64, from: u64, pages: u64) -> Option<u64> {
+    let span = pages.checked_mul(PAGE_SIZE)?;
+    let limit = paging::USER_MMAP_LIMIT;
+    let mut start = from;
+    while start.checked_add(span)? <= limit {
+        if mmap_range_free(root, start, pages) {
+            return Some(start);
+        }
+        start += PAGE_SIZE;
+    }
+    None
+}
+
+fn sys_mmap(root: u64, hint: u64, length: u64, prot: u64) -> i64 {
+    MMAP_CALLS.fetch_add(1, Ordering::Relaxed);
+    let flags = match prot_to_flags(prot) {
+        Ok(flags) => flags,
+        Err(code) => {
+            MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return code;
+        }
+    };
+    let Some(memory) = scheduler::current_user_memory() else {
+        MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ERR_INVALID;
+    };
+    if length == 0 {
+        MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return range_reject(ERR_BAD_RANGE);
+    }
+    let Some(span) = align_up(length, PAGE_SIZE) else {
+        MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return range_reject(ERR_BAD_RANGE);
+    };
+    let pages = span / PAGE_SIZE;
+    if pages == 0 || pages > MAX_USER_PAGES {
+        MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ERR_NOMEM;
+    }
+    if memory.mmap_pages.saturating_add(pages) > MAX_MMAP_PAGES {
+        MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ERR_NOMEM;
+    }
+    let chosen = if hint != 0 {
+        let Some(end) = hint.checked_add(span) else {
+            MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return range_reject(ERR_BAD_RANGE);
+        };
+        if !(paging::USER_MMAP_BASE..paging::USER_MMAP_LIMIT).contains(&hint)
+            || end > paging::USER_MMAP_LIMIT
+            || !hint.is_multiple_of(PAGE_SIZE)
+            || !mmap_range_free(root, hint, pages)
+        {
+            MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return range_reject(ERR_BAD_RANGE);
+        }
+        hint
+    } else {
+        let base = paging::USER_MMAP_BASE;
+        let start = if memory.mmap_next >= base && memory.mmap_next <= paging::USER_MMAP_LIMIT {
+            memory.mmap_next
+        } else {
+            base
+        };
+        let found = find_mmap_range(root, start, pages).or_else(|| {
+            if start > base {
+                find_mmap_range(root, base, pages)
+            } else {
+                None
+            }
+        });
+        let Some(address) = found else {
+            MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return ERR_NOMEM;
+        };
+        address
+    };
+    let mut page = chosen;
+    let mut mapped = 0u64;
+    while mapped < pages {
+        if paging::map_user_page(root, page, flags).is_err() {
+            let _ = paging::unmap_user_range(root, chosen, mapped * PAGE_SIZE);
+            MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return ERR_NOMEM;
+        }
+        page += PAGE_SIZE;
+        mapped += 1;
+    }
+    let mut updated = memory;
+    updated.mmap_pages += pages;
+    let next = chosen + span;
+    updated.mmap_next = if next < paging::USER_MMAP_LIMIT {
+        next
+    } else {
+        paging::USER_MMAP_BASE
+    };
+    if scheduler::update_current_memory(updated).is_err() {
+        let _ = paging::unmap_user_range(root, chosen, span);
+        MMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ERR_INVALID;
+    }
+    MMAP_OK.fetch_add(1, Ordering::Relaxed);
+    chosen as i64
+}
+
+fn sys_unmap(root: u64, start: u64, length: u64) -> i64 {
+    UNMAP_CALLS.fetch_add(1, Ordering::Relaxed);
+    let Some(memory) = scheduler::current_user_memory() else {
+        UNMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ERR_INVALID;
+    };
+    if !start.is_multiple_of(PAGE_SIZE) || length == 0 || !length.is_multiple_of(PAGE_SIZE) {
+        UNMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return range_reject(ERR_BAD_RANGE);
+    }
+    let pages = length / PAGE_SIZE;
+    if pages > MAX_USER_PAGES {
+        UNMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return range_reject(ERR_BAD_RANGE);
+    }
+    let Some(_end) = start.checked_add(length) else {
+        UNMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return range_reject(ERR_BAD_RANGE);
+    };
+    let mut arena_pages = 0u64;
+    let mut page = start;
+    while page < start + length {
+        if (paging::USER_MMAP_BASE..paging::USER_MMAP_LIMIT).contains(&page)
+            && paging::user_leaf_info(root, page).is_some()
+        {
+            arena_pages += 1;
+        }
+        page += PAGE_SIZE;
+    }
+    match paging::unmap_user_range(root, start, length) {
+        Ok(_) => {
+            if arena_pages > 0 {
+                let mut updated = memory;
+                updated.mmap_pages = updated.mmap_pages.saturating_sub(arena_pages);
+                let _ = scheduler::update_current_memory(updated);
+            }
+            UNMAP_OK.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        Err(_) => {
+            UNMAP_ERRORS.fetch_add(1, Ordering::Relaxed);
+            range_reject(ERR_BAD_RANGE)
+        }
+    }
+}
+
+fn sys_mprotect(root: u64, start: u64, length: u64, prot: u64) -> i64 {
+    MPROTECT_CALLS.fetch_add(1, Ordering::Relaxed);
+    let flags = match prot_to_flags(prot) {
+        Ok(flags) => flags,
+        Err(code) => {
+            MPROTECT_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return code;
+        }
+    };
+    if !start.is_multiple_of(PAGE_SIZE)
+        || length == 0
+        || !length.is_multiple_of(PAGE_SIZE)
+        || length / PAGE_SIZE > MAX_USER_PAGES
+    {
+        MPROTECT_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return range_reject(ERR_BAD_RANGE);
+    }
+    match paging::protect_user_range(root, start, length, flags) {
+        Ok(()) => {
+            MPROTECT_OK.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        Err(_) => {
+            MPROTECT_ERRORS.fetch_add(1, Ordering::Relaxed);
+            range_reject(ERR_BAD_RANGE)
+        }
+    }
+}
+
+fn read_program_name(
+    root: u64,
+    pointer: u64,
+    length: u64,
+) -> Result<([u8; MAX_NAME_BYTES], usize), i64> {
+    if length == 0 || length > MAX_NAME_BYTES as u64 {
+        return Err(ERR_INVALID);
+    }
+    let length = length as usize;
+    let mut name = [0u8; MAX_NAME_BYTES];
+    if paging::copy_from_user(root, pointer, &mut name[..length]).is_err() {
+        return Err(ERR_FAULT);
+    }
+    Ok((name, length))
+}
+
+fn sys_spawn(root: u64, parent_pid: u64, pointer: u64, length: u64) -> i64 {
+    SPAWN_CALLS.fetch_add(1, Ordering::Relaxed);
+    let (name, name_len) = match read_program_name(root, pointer, length) {
+        Ok(value) => value,
+        Err(code) => {
+            SPAWN_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return code;
+        }
+    };
+    let Some(image) = files::lookup(&name[..name_len]) else {
+        SPAWN_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ERR_NOT_FOUND;
+    };
+    let prepared = match prepare_image(image) {
+        Ok(prepared) => prepared,
+        Err(_) => {
+            SPAWN_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return ERR_NOMEM;
+        }
+    };
+    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    match scheduler::spawn_user(
+        prepared.entry,
+        prepared.user_stack,
+        prepared.root,
+        pid,
+        parent_pid,
+        prepared.memory,
+    ) {
+        Ok(_) => {
+            SPAWN_OK.fetch_add(1, Ordering::Relaxed);
+            pid as i64
+        }
+        Err(reason) => {
+            let _ = paging::destroy_user_tables(prepared.root);
+            SPAWN_ERRORS.fetch_add(1, Ordering::Relaxed);
+            if reason == "thread-table-full" {
+                ERR_NOMEM
+            } else {
+                ERR_INVALID
+            }
+        }
+    }
+}
+
+fn sys_exec(frame: *mut TrapFrame, root: u64, pointer: u64, length: u64) -> *mut TrapFrame {
+    EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+    let fail = |code: i64, frame: *mut TrapFrame| -> *mut TrapFrame {
+        EXEC_ERRORS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: The interrupt dispatcher passes a valid TrapFrame pointer.
+        unsafe {
+            (*frame).rax = code as u64;
+        }
+        frame
+    };
+    let (name, name_len) = match read_program_name(root, pointer, length) {
+        Ok(value) => value,
+        Err(code) => return fail(code, frame),
+    };
+    let Some(image) = files::lookup(&name[..name_len]) else {
+        return fail(ERR_NOT_FOUND, frame);
+    };
+    let prepared = match prepare_image(image) {
+        Ok(prepared) => prepared,
+        Err(_) => return fail(ERR_NOMEM, frame),
+    };
+    match scheduler::replace_current_user(prepared.root, prepared.memory) {
+        Ok(old_root) => {
+            // SAFETY: The new root is active, the entry and stack are mapped in
+            // it, and `frame` is the current system call TrapFrame.
+            unsafe {
+                interrupts::reset_user_frame(frame, prepared.entry, prepared.user_stack);
+            }
+            match paging::destroy_user_tables(old_root) {
+                Ok(freed) => {
+                    EXEC_FREED_FRAMES.fetch_add(freed, Ordering::Relaxed);
+                    EXEC_OK.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    EXEC_ERRORS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            frame
+        }
+        Err(_) => {
+            let _ = paging::destroy_user_tables(prepared.root);
+            fail(ERR_NOMEM, frame)
+        }
+    }
+}
+
+fn sys_wait(root: u64, parent_pid: u64, pid: u64, status_pointer: u64) -> i64 {
+    WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+    if pid == 0 {
+        WAIT_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ERR_INVALID;
+    }
+    if status_pointer != 0 && paging::validate_user_write(root, status_pointer, 8).is_err() {
+        WAIT_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ERR_FAULT;
+    }
+    let child = match scheduler::find_user_child(parent_pid, pid) {
+        Ok(id) => id,
+        Err(_) => {
+            WAIT_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return ERR_NOT_FOUND;
+        }
+    };
+    if !scheduler::thread_exited(child) {
+        WAIT_BLOCKS.fetch_add(1, Ordering::Relaxed);
+    }
+    match scheduler::join(child) {
+        Ok(code) => {
+            if status_pointer != 0 {
+                let bytes = (code as u64).to_le_bytes();
+                if paging::copy_to_user(root, status_pointer, &bytes).is_err() {
+                    WAIT_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    return ERR_FAULT;
+                }
+            }
+            WAIT_REAPED.fetch_add(1, Ordering::Relaxed);
+            pid as i64
+        }
+        Err(_) => {
+            WAIT_ERRORS.fetch_add(1, Ordering::Relaxed);
+            ERR_NOT_FOUND
         }
     }
 }
@@ -311,6 +860,55 @@ pub fn handle_syscall(frame: *mut TrapFrame) -> *mut TrapFrame {
             // SAFETY: Same valid frame.
             unsafe {
                 (*frame).rax = pid;
+            }
+            frame
+        }
+        SYS_MMAP => {
+            let result = sys_mmap(root, first, second, third);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_BRK => {
+            let result = sys_brk(root, first);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_UNMAP => {
+            let result = sys_unmap(root, first, second);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_MPROTECT => {
+            let result = sys_mprotect(root, first, second, third);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_SPAWN => {
+            let result = sys_spawn(root, pid, first, second);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_EXEC => sys_exec(frame, root, first, second),
+        SYS_WAIT => {
+            let result = sys_wait(root, pid, first, second);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
             }
             frame
         }
@@ -482,7 +1080,8 @@ pub fn run_elf_tests() -> ElfTestResult {
     };
 
     let mut permissions = false;
-    if let Ok(loaded) = elf::load_static_elf(HELLO_ELF) {
+    let hello_elf = elf_file(b"hello");
+    if let Ok(loaded) = elf::load_static_elf(hello_elf) {
         result.entry = loaded.entry;
         result.segments = loaded.segments as u64;
         result.rx_pages = loaded.rx_pages;
@@ -536,7 +1135,7 @@ pub fn run_elf_tests() -> ElfTestResult {
     result.stack_mapping = stack_mapping;
 
     let mut header_ok = false;
-    let mut extra_header = HELLO_ELF.to_vec();
+    let mut extra_header = hello_elf.to_vec();
     let extra_header_offset = 64 + 3 * 56;
     write_u16(&mut extra_header, 56, 4);
     extra_header[extra_header_offset..extra_header_offset + 56].fill(0);
@@ -548,8 +1147,8 @@ pub fn run_elf_tests() -> ElfTestResult {
 
     let mut isolation = false;
     match (
-        elf::load_static_elf(HELLO_ELF),
-        elf::load_static_elf(HELLO_ELF),
+        elf::load_static_elf(hello_elf),
+        elf::load_static_elf(hello_elf),
     ) {
         (Ok(first), Ok(second)) => {
             let first_entry = paging::user_leaf_info(first.pml4, first.entry);
@@ -573,20 +1172,20 @@ pub fn run_elf_tests() -> ElfTestResult {
     }
     result.isolation = isolation;
 
-    let (headers, header_count) = load_headers(HELLO_ELF);
+    let (headers, header_count) = load_headers(hello_elf);
     let mut cases = 0u64;
     let mut rejected = 0u64;
     if header_count >= 3 {
         let first = headers[0];
         let second = headers[1];
-        let text_memsz = read_u64(HELLO_ELF, first + 40);
+        let text_memsz = read_u64(hello_elf, first + 40);
         let mut check = |image: &[u8], expected: &'static str| {
             cases += 1;
             if expect_error(image, expected) {
                 rejected += 1;
             }
         };
-        let base = HELLO_ELF.to_vec();
+        let base = hello_elf.to_vec();
         let mut image = base.clone();
         image[0] = 0;
         check(&image, "bad-magic");
@@ -621,18 +1220,18 @@ pub fn run_elf_tests() -> ElfTestResult {
         write_u16(&mut image, 56, 9);
         for index in 3..9 {
             let start = 64 + index * 56;
-            image[start..start + 56].copy_from_slice(&HELLO_ELF[first..first + 56]);
+            image[start..start + 56].copy_from_slice(&hello_elf[first..first + 56]);
         }
         check(&image, "too-many-segments");
         let mut image = base.clone();
         write_u64(&mut image, first + 40, 300 * 4096);
         check(&image, "image-too-large");
-        check(&HELLO_ELF[..64], "bad-program-table");
+        check(&hello_elf[..64], "bad-program-table");
         let mut image = base.clone();
         write_u32(&mut image, first, 3);
         check(&image, "dynamic");
         let mut image = base.clone();
-        write_u64(&mut image, first + 8, HELLO_ELF.len() as u64);
+        write_u64(&mut image, first + 8, hello_elf.len() as u64);
         check(&image, "segment-file-range");
         let mut image = base.clone();
         write_u32(&mut image, first + 4, 7);
@@ -653,7 +1252,10 @@ pub fn run_elf_tests() -> ElfTestResult {
         write_u64(&mut image, first + 16, paging::USER_STACK_TOP - 4096);
         check(&image, "segment-overlaps-stack");
         let mut image = base.clone();
-        let first_address = read_u64(HELLO_ELF, first + 16);
+        write_u64(&mut image, first + 16, paging::USER_IMAGE_LIMIT);
+        check(&image, "segment-outside-image-area");
+        let mut image = base.clone();
+        let first_address = read_u64(hello_elf, first + 16);
         write_u64(&mut image, second + 16, first_address);
         check(&image, "overlapping-segments");
         let mut image = base.clone();
@@ -806,7 +1408,7 @@ pub fn run_user_tests() -> UserTestResult {
     };
 
     let ticks_before = timer::ticks();
-    let hello_code = match spawn(HELLO_ELF) {
+    let hello_code = match spawn(elf_file(b"hello")) {
         Ok(id) => scheduler::join(id).unwrap_or(0),
         Err(_) => 0,
     };
@@ -814,7 +1416,8 @@ pub fn run_user_tests() -> UserTestResult {
     result.hello_code = hello_code;
     result.sleep_ticks = ticks_after.saturating_sub(ticks_before);
 
-    let (concurrent_a, concurrent_b) = match (spawn(HELLO_ELF), spawn(HELLO_ELF)) {
+    let (concurrent_a, concurrent_b) = match (spawn(elf_file(b"hello")), spawn(elf_file(b"hello")))
+    {
         (Ok(first), Ok(second)) => (
             scheduler::join(first).unwrap_or(0),
             scheduler::join(second).unwrap_or(0),
@@ -857,18 +1460,18 @@ pub fn run_user_tests() -> UserTestResult {
     result.cr3_matches = CR3_MATCHES.load(Ordering::SeqCst);
     result.cr3_mismatches = CR3_MISMATCHES.load(Ordering::SeqCst);
 
-    let (read_code, read) = run_fault(FAULT_READ_ELF);
+    let (read_code, read) = run_fault(elf_file(b"fault_read"));
     result.read_vec = read.vector;
     result.read_error = read.error;
     result.read_cr2 = read.cr2;
-    let (write_code, write) = run_fault(FAULT_WRITE_ELF);
+    let (write_code, write) = run_fault(elf_file(b"fault_write"));
     result.write_vec = write.vector;
     result.write_error = write.error;
     result.write_cr2_ok = write.cr2 >= 0x400000 && write.cr2 < paging::USER_STACK_GUARD;
-    let (priv_code, privileged) = run_fault(FAULT_PRIV_ELF);
+    let (priv_code, privileged) = run_fault(elf_file(b"fault_priv"));
     result.priv_vec = privileged.vector;
     result.priv_error = privileged.error;
-    let (kernel_code, kernel) = run_fault(FAULT_KERNEL_ELF);
+    let (kernel_code, kernel) = run_fault(elf_file(b"fault_kernel"));
     result.kernel_vec = kernel.vector;
     result.kernel_error = kernel.error;
     result.kernel_cr2 = kernel.cr2;
@@ -947,5 +1550,251 @@ pub fn run_user_tests() -> UserTestResult {
         && result.alive == 2
         && result.cr3_restored
         && result.invariants;
+    result
+}
+
+/// Results of the phase 8 memory, file-backed spawn, exec, and wait tests.
+pub struct Phase8Result {
+    pub ok: bool,
+    pub mem_ok: bool,
+    pub proc_ok: bool,
+    pub files: u64,
+    pub files_ok: bool,
+    pub mem_code: usize,
+    pub brk_calls: u64,
+    pub brk_ok: u64,
+    pub brk_errors: u64,
+    pub mmap_calls: u64,
+    pub mmap_ok: u64,
+    pub mmap_errors: u64,
+    pub unmap_calls: u64,
+    pub unmap_ok: u64,
+    pub unmap_errors: u64,
+    pub mprotect_calls: u64,
+    pub mprotect_ok: u64,
+    pub mprotect_errors: u64,
+    pub wx_rejected: u64,
+    pub bad_range_rejected: u64,
+    pub invalid_prot_rejected: u64,
+    pub faults: u64,
+    pub unmap_fault_pid: u64,
+    pub unmap_fault_vec: u64,
+    pub unmap_fault_error: u64,
+    pub unmap_cr2_ok: bool,
+    pub unmap_code_ok: bool,
+    pub mprotect_fault_pid: u64,
+    pub mprotect_fault_vec: u64,
+    pub mprotect_fault_error: u64,
+    pub mprotect_cr2_ok: bool,
+    pub mprotect_code_ok: bool,
+    pub user_fault_cs: bool,
+    pub exec_code: usize,
+    pub spawn_code: usize,
+    pub exec_calls: u64,
+    pub exec_ok: u64,
+    pub exec_errors: u64,
+    pub exec_freed_frames: u64,
+    pub spawn_calls: u64,
+    pub spawn_ok: u64,
+    pub spawn_errors: u64,
+    pub wait_calls: u64,
+    pub wait_reaped: u64,
+    pub wait_errors: u64,
+    pub wait_blocks: u64,
+    pub orphans_reaped: u64,
+    pub output_match: bool,
+    pub output_bytes: u64,
+    pub frames_before: u64,
+    pub frames_after: u64,
+    pub frame_leak: u64,
+    pub heap_before: u64,
+    pub heap_after: u64,
+    pub heap_leak: u64,
+    pub alive: u32,
+    pub cr3_restored: bool,
+    pub invariants: bool,
+}
+
+fn run_program(image: &[u8]) -> usize {
+    match spawn(image) {
+        Ok(id) => scheduler::join(id).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Exercise user brk, mmap, unmap, and mprotect through ring-3 programs;
+/// validate permission changes with two faulting programs; then exercise
+/// named ELF spawn, exec, and blocking wait/reap. Checks that every process
+/// is reaped and that frames and heap return to their starting values.
+pub fn run_phase8_tests() -> Phase8Result {
+    reset_phase8_stats();
+    let frames_before = frame_count();
+    let heap_before = heap::stats().live_bytes;
+    let output_offset = OUTPUT_BYTES.load(Ordering::SeqCst);
+    let log_offset = OUTPUT_LOG.lock().len;
+    let faults_before = fault_record().count;
+    let orphans_before = scheduler::orphan_reaps();
+    let files_ok = files::self_check();
+
+    let (unmap_fault_code, unmap_fault) = run_fault(elf_file(b"fault_unmap"));
+    let (mprotect_fault_code, mprotect_fault) = run_fault(elf_file(b"fault_mprotect"));
+    let mem_code = run_program(elf_file(b"memtest"));
+    let exec_code = run_program(elf_file(b"exec_start"));
+    let spawn_code = run_program(elf_file(b"spawn_parent"));
+    let orphans_reaped = scheduler::orphan_reaps().saturating_sub(orphans_before);
+
+    let output_bytes = OUTPUT_BYTES
+        .load(Ordering::SeqCst)
+        .saturating_sub(output_offset);
+    let output_match = {
+        let log = OUTPUT_LOG.lock();
+        let expected = EXEC_MESSAGE.len() + SPAWN_MESSAGE.len();
+        let end = log_offset + expected;
+        log.len >= end
+            && log_offset + output_bytes as usize == end
+            && log.bytes[log_offset..log_offset + EXEC_MESSAGE.len()] == EXEC_MESSAGE
+            && log.bytes[log_offset + EXEC_MESSAGE.len()..end] == SPAWN_MESSAGE
+    };
+
+    let faults = fault_record().count.saturating_sub(faults_before);
+    let unmap_cr2_ok = unmap_fault.cr2 >= paging::USER_MMAP_BASE
+        && unmap_fault.cr2 < paging::USER_MMAP_LIMIT
+        && unmap_fault.cr2.is_multiple_of(PAGE_SIZE);
+    let mprotect_cr2_ok = mprotect_fault.cr2 >= paging::USER_MMAP_BASE
+        && mprotect_fault.cr2 < paging::USER_MMAP_LIMIT
+        && mprotect_fault.cr2.is_multiple_of(PAGE_SIZE);
+    let unmap_code_ok =
+        unmap_fault_code == (USER_FAULT_CODE_BASE | 14) && unmap_fault.code == unmap_fault_code;
+    let mprotect_code_ok = mprotect_fault_code == (USER_FAULT_CODE_BASE | 14)
+        && mprotect_fault.code == mprotect_fault_code;
+    let user_fault_cs = [unmap_fault, mprotect_fault].iter().all(|record| {
+        record.cs == u64::from(interrupts::USER_CODE_SELECTOR)
+            && record.cs & 3 == 3
+            && record.rip >= 0x400000
+            && record.rip < paging::USER_IMAGE_LIMIT
+    });
+
+    let frames_after = frame_count();
+    let heap_after = heap::stats().live_bytes;
+    let frame_leak = frames_before.abs_diff(frames_after);
+    let heap_leak = heap_before.abs_diff(heap_after);
+    let alive = scheduler::alive_threads();
+    let cr3_restored =
+        paging::PageTables::current_cr3() == paging::kernel_root() && paging::kernel_root() != 0;
+    let invariants = scheduler::check_invariants();
+
+    let mut result = Phase8Result {
+        ok: false,
+        mem_ok: false,
+        proc_ok: false,
+        files: files::FILE_COUNT as u64,
+        files_ok,
+        mem_code,
+        brk_calls: BRK_CALLS.load(Ordering::SeqCst),
+        brk_ok: BRK_OK.load(Ordering::SeqCst),
+        brk_errors: BRK_ERRORS.load(Ordering::SeqCst),
+        mmap_calls: MMAP_CALLS.load(Ordering::SeqCst),
+        mmap_ok: MMAP_OK.load(Ordering::SeqCst),
+        mmap_errors: MMAP_ERRORS.load(Ordering::SeqCst),
+        unmap_calls: UNMAP_CALLS.load(Ordering::SeqCst),
+        unmap_ok: UNMAP_OK.load(Ordering::SeqCst),
+        unmap_errors: UNMAP_ERRORS.load(Ordering::SeqCst),
+        mprotect_calls: MPROTECT_CALLS.load(Ordering::SeqCst),
+        mprotect_ok: MPROTECT_OK.load(Ordering::SeqCst),
+        mprotect_errors: MPROTECT_ERRORS.load(Ordering::SeqCst),
+        wx_rejected: WX_REJECTED.load(Ordering::SeqCst),
+        bad_range_rejected: BAD_RANGE_REJECTED.load(Ordering::SeqCst),
+        invalid_prot_rejected: INVALID_PROT_REJECTED.load(Ordering::SeqCst),
+        faults,
+        unmap_fault_pid: unmap_fault.pid,
+        unmap_fault_vec: unmap_fault.vector,
+        unmap_fault_error: unmap_fault.error,
+        unmap_cr2_ok,
+        unmap_code_ok,
+        mprotect_fault_pid: mprotect_fault.pid,
+        mprotect_fault_vec: mprotect_fault.vector,
+        mprotect_fault_error: mprotect_fault.error,
+        mprotect_cr2_ok,
+        mprotect_code_ok,
+        user_fault_cs,
+        exec_code,
+        spawn_code,
+        exec_calls: EXEC_CALLS.load(Ordering::SeqCst),
+        exec_ok: EXEC_OK.load(Ordering::SeqCst),
+        exec_errors: EXEC_ERRORS.load(Ordering::SeqCst),
+        exec_freed_frames: EXEC_FREED_FRAMES.load(Ordering::SeqCst),
+        spawn_calls: SPAWN_CALLS.load(Ordering::SeqCst),
+        spawn_ok: SPAWN_OK.load(Ordering::SeqCst),
+        spawn_errors: SPAWN_ERRORS.load(Ordering::SeqCst),
+        wait_calls: WAIT_CALLS.load(Ordering::SeqCst),
+        wait_reaped: WAIT_REAPED.load(Ordering::SeqCst),
+        wait_errors: WAIT_ERRORS.load(Ordering::SeqCst),
+        wait_blocks: WAIT_BLOCKS.load(Ordering::SeqCst),
+        orphans_reaped,
+        output_match,
+        output_bytes,
+        frames_before,
+        frames_after,
+        frame_leak,
+        heap_before,
+        heap_after,
+        heap_leak,
+        alive,
+        cr3_restored,
+        invariants,
+    };
+
+    let unmap_fault_ok = result.unmap_fault_vec == 14
+        && result.unmap_fault_error == 4
+        && result.unmap_cr2_ok
+        && result.unmap_code_ok;
+    let mprotect_fault_ok = result.mprotect_fault_vec == 14
+        && result.mprotect_fault_error == 7
+        && result.mprotect_cr2_ok
+        && result.mprotect_code_ok;
+    result.mem_ok = result.mem_code == MEM_EXIT_CODE
+        && result.brk_calls > 0
+        && result.brk_ok >= 4
+        && result.brk_errors >= 2
+        && result.mmap_calls > 0
+        && result.mmap_ok >= 8
+        && result.mmap_errors >= 4
+        && result.unmap_calls > 0
+        && result.unmap_ok >= 6
+        && result.unmap_errors >= 2
+        && result.mprotect_calls > 0
+        && result.mprotect_ok >= 3
+        && result.mprotect_errors >= 4
+        && result.wx_rejected >= 2
+        && result.bad_range_rejected >= 4
+        && result.invalid_prot_rejected >= 2
+        && result.faults == 2
+        && unmap_fault_ok
+        && mprotect_fault_ok
+        && result.user_fault_cs;
+    result.proc_ok = result.files_ok
+        && result.files == files::FILE_COUNT as u64
+        && result.exec_code == EXEC_EXIT_CODE
+        && result.spawn_code == SPAWN_EXIT_CODE
+        && result.exec_calls == 2
+        && result.exec_ok == 1
+        && result.exec_errors == 1
+        && result.exec_freed_frames > 0
+        && result.spawn_calls == 6
+        && result.spawn_ok == 3
+        && result.spawn_errors == 3
+        && result.wait_calls == 6
+        && result.wait_reaped == 2
+        && result.wait_errors == 4
+        && result.wait_blocks >= 1
+        && result.orphans_reaped == 1
+        && result.output_match
+        && result.output_bytes == (EXEC_MESSAGE.len() + SPAWN_MESSAGE.len()) as u64
+        && result.frame_leak == 0
+        && result.heap_leak == 0
+        && result.alive == 2
+        && result.cr3_restored
+        && result.invariants;
+    result.ok = result.mem_ok && result.proc_ok;
     result
 }

@@ -51,12 +51,22 @@ fn build_user_program(manifest: &Path, out_dir: &Path, name: &str) {
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let shared = manifest.join("user").join("sys.rs");
+    println!("cargo:rerun-if-changed={}", shared.display());
     for name in [
         "hello",
         "fault_read",
         "fault_priv",
         "fault_write",
         "fault_kernel",
+        "fault_unmap",
+        "fault_mprotect",
+        "memtest",
+        "exec_start",
+        "exec_target",
+        "spawn_parent",
+        "wait_child",
+        "wait_slow",
     ] {
         build_user_program(&manifest, &out_dir, name);
     }

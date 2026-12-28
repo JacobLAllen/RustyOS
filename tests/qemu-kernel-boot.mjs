@@ -264,7 +264,11 @@ function verifyMarkers(log, label) {
     'RUSTYOS_KERNEL_USER_INIT ok=true',
     'RUSTYOS_KERNEL_USER_ELF ok=true',
     'RUSTYOS_KERNEL_USER ok=true',
+    'RUSTYOS_KERNEL_USER_MEM ok=true',
+    'RUSTYOS_KERNEL_USER_PROC ok=true',
     'hello from ring 3',
+    'exec ok',
+    'spawn wait ok',
     'RUSTYOS_KERNEL_SPLASH ok=true',
     'RUSTYOS_KERNEL_BOOT ok=true',
     'RUSTYOS_KERNEL_HALT',
@@ -845,17 +849,19 @@ function verifyMarkers(log, label) {
 
   const userFaultMatches = [
     ...log.matchAll(
-      /RUSTYOS_KERNEL_USER_FAULT ok=true pid=(\d+) vector=(\d+) name=([a-z-]+) error=0x([0-9a-f]+) rip=0x([0-9a-f]+) cs=0x([0-9a-f]+) rflags=0x([0-9a-f]+) cr2=0x([0-9a-f]+) rsp=0x([0-9a-f]+) code=0x([0-9a-f]+)/g,
+      /RUSTYOS_KERNEL_USER_FAULT ok=true pid=(\d+) vector=(\d+) name=([a-z-]+) error=0x([0-9a-f]+) rip=0x([0-9a-f]+) cs=0x([0-9a-f]+) rflags=0x([0-9a-f]+) cr2=0x([0-9a-f]+) rsp=0x([0-9a-f]+) code=0x([0-9a-f]{8})/g,
     ),
   ];
-  if (userFaultMatches.length !== 4) {
-    throw new Error(`${label}: expected 4 user fault markers, saw ${userFaultMatches.length}`);
+  if (userFaultMatches.length !== 6) {
+    throw new Error(`${label}: expected 6 user fault markers, saw ${userFaultMatches.length}`);
   }
   const expectedUserFaults = [
-    { vector: 14, name: 'page-fault', error: 0x4n, cr2: 0x1000n, userCr2: false, code: 0xfa00000en },
-    { vector: 14, name: 'page-fault', error: 0x7n, cr2: 0n, userCr2: true, code: 0xfa00000en },
-    { vector: 13, name: 'general-protection', error: 0x0n, cr2: 0x0n, userCr2: false, code: 0xfa00000dn },
-    { vector: 14, name: 'page-fault', error: 0x5n, cr2: 0xffffffff80000000n, userCr2: false, code: 0xfa00000en },
+    { vector: 14, name: 'page-fault', error: 0x4n, cr2: 0x1000n, kind: 'fixed', code: 0xfa00000en },
+    { vector: 14, name: 'page-fault', error: 0x7n, cr2: 0n, kind: 'user', code: 0xfa00000en },
+    { vector: 13, name: 'general-protection', error: 0x0n, cr2: 0x0n, kind: 'fixed', code: 0xfa00000dn },
+    { vector: 14, name: 'page-fault', error: 0x5n, cr2: 0xffffffff80000000n, kind: 'fixed', code: 0xfa00000en },
+    { vector: 14, name: 'page-fault', error: 0x4n, cr2: 0n, kind: 'mmap', code: 0xfa00000en },
+    { vector: 14, name: 'page-fault', error: 0x7n, cr2: 0n, kind: 'mmap', code: 0xfa00000en },
   ];
   userFaultMatches.forEach((match, index) => {
     const pid = Number(match[1]);
@@ -869,9 +875,11 @@ function verifyMarkers(log, label) {
     const rsp = BigInt(`0x${match[9]}`);
     const code = BigInt(`0x${match[10]}`);
     const expected = expectedUserFaults[index];
-    const cr2Ok = expected.userCr2
+    const cr2Ok = expected.kind === 'user'
       ? cr2 >= 0x400000n && cr2 < userStackGuard
-      : cr2 === expected.cr2;
+      : expected.kind === 'mmap'
+        ? cr2 >= 0x40000000n && cr2 < 0x50000000n && cr2 % BigInt(pageSize) === 0n
+        : cr2 === expected.cr2;
     if (
       pid !== 4 + index ||
       vector !== expected.vector ||
@@ -980,6 +988,130 @@ function verifyMarkers(log, label) {
     );
   }
 
+  const userMem = log.match(
+    /RUSTYOS_KERNEL_USER_MEM ok=true mem_code=(\d+) brk_calls=(\d+) brk_ok=(\d+) brk_errors=(\d+) mmap_calls=(\d+) mmap_ok=(\d+) mmap_errors=(\d+) unmap_calls=(\d+) unmap_ok=(\d+) unmap_errors=(\d+) mprotect_calls=(\d+) mprotect_ok=(\d+) mprotect_errors=(\d+) wx_rejected=(\d+) bad_range_rejected=(\d+) invalid_prot_rejected=(\d+) faults=(\d+) unmap_fault_pid=(\d+) unmap_fault_vec=(\d+) unmap_fault_error=(\d+) unmap_cr2_ok=true unmap_code_ok=true mprotect_fault_pid=(\d+) mprotect_fault_vec=(\d+) mprotect_fault_error=(\d+) mprotect_cr2_ok=true mprotect_code_ok=true user_fault_cs=true max_brk_pages=(\d+) max_mmap_pages=(\d+) mmap_base=0x([0-9a-f]+) mmap_limit=0x([0-9a-f]+) image_limit=0x([0-9a-f]+)/,
+  );
+  if (!userMem) throw new Error(`${label}: serial log has no valid user memory marker`);
+  const userMemCode = Number(userMem[1]);
+  const userBrkCalls = Number(userMem[2]);
+  const userBrkOk = Number(userMem[3]);
+  const userBrkErrors = Number(userMem[4]);
+  const userMmapCalls = Number(userMem[5]);
+  const userMmapOk = Number(userMem[6]);
+  const userMmapErrors = Number(userMem[7]);
+  const userUnmapCalls = Number(userMem[8]);
+  const userUnmapOk = Number(userMem[9]);
+  const userUnmapErrors = Number(userMem[10]);
+  const userMprotectCalls = Number(userMem[11]);
+  const userMprotectOk = Number(userMem[12]);
+  const userMprotectErrors = Number(userMem[13]);
+  const userWxRejected = Number(userMem[14]);
+  const userBadRangeRejected = Number(userMem[15]);
+  const userInvalidProtRejected = Number(userMem[16]);
+  const userMemFaults = Number(userMem[17]);
+  const userUnmapFaultPid = Number(userMem[18]);
+  const userUnmapFaultVec = Number(userMem[19]);
+  const userUnmapFaultError = BigInt(`0x${userMem[20]}`);
+  const userMprotectFaultPid = Number(userMem[21]);
+  const userMprotectFaultVec = Number(userMem[22]);
+  const userMprotectFaultError = BigInt(`0x${userMem[23]}`);
+  const userMaxBrkPages = Number(userMem[24]);
+  const userMaxMmapPages = Number(userMem[25]);
+  const userMmapBase = BigInt(`0x${userMem[26]}`);
+  const userMmapLimit = BigInt(`0x${userMem[27]}`);
+  const userImageLimit = BigInt(`0x${userMem[28]}`);
+  if (
+    userMemCode !== 0x800d ||
+    userBrkCalls < 1 ||
+    userBrkOk < 4 ||
+    userBrkErrors < 2 ||
+    userMmapCalls < 1 ||
+    userMmapOk < 8 ||
+    userMmapErrors < 4 ||
+    userUnmapCalls < 1 ||
+    userUnmapOk < 6 ||
+    userUnmapErrors < 2 ||
+    userMprotectCalls < 1 ||
+    userMprotectOk < 3 ||
+    userMprotectErrors < 4 ||
+    userWxRejected < 2 ||
+    userBadRangeRejected < 4 ||
+    userInvalidProtRejected < 2 ||
+    userMemFaults !== 2 ||
+    userUnmapFaultPid !== 8 ||
+    userUnmapFaultVec !== 14 ||
+    userUnmapFaultError !== 0x4n ||
+    userMprotectFaultPid !== 9 ||
+    userMprotectFaultVec !== 14 ||
+    userMprotectFaultError !== 0x7n ||
+    userMaxBrkPages !== 1024 ||
+    userMaxMmapPages !== 1024 ||
+    userMmapBase !== 0x40000000n ||
+    userMmapLimit !== 0x50000000n ||
+    userImageLimit !== 0x20000000n
+  ) {
+    throw new Error(
+      `${label}: user memory marker looks invalid: code=${userMemCode} brk=${userBrkCalls}/${userBrkOk}/${userBrkErrors} mmap=${userMmapCalls}/${userMmapOk}/${userMmapErrors} unmap=${userUnmapCalls}/${userUnmapOk}/${userUnmapErrors} mprotect=${userMprotectCalls}/${userMprotectOk}/${userMprotectErrors} wx=${userWxRejected} range=${userBadRangeRejected} prot=${userInvalidProtRejected} faults=${userMemFaults} unmap=${userUnmapFaultPid}/${userUnmapFaultVec}/0x${userUnmapFaultError.toString(16)} mprotect=${userMprotectFaultPid}/${userMprotectFaultVec}/0x${userMprotectFaultError.toString(16)} max=${userMaxBrkPages}/${userMaxMmapPages} base=0x${userMmapBase.toString(16)} limit=0x${userMmapLimit.toString(16)} image=0x${userImageLimit.toString(16)}`,
+    );
+  }
+
+  const userProc = log.match(
+    /RUSTYOS_KERNEL_USER_PROC ok=true files=(\d+) files_ok=true exec_code=(\d+) spawn_code=(\d+) exec_calls=(\d+) exec_ok=(\d+) exec_errors=(\d+) exec_freed_frames=(\d+) spawn_calls=(\d+) spawn_ok=(\d+) spawn_errors=(\d+) wait_calls=(\d+) wait_reaped=(\d+) wait_errors=(\d+) wait_blocks=(\d+) orphans_reaped=(\d+) output_match=true output_bytes=(\d+) frames_before=(\d+) frames_after=(\d+) frame_leak=(\d+) heap_before=(\d+) heap_after=(\d+) heap_leak=(\d+) alive=(\d+) cr3_restored=true invariants=true/,
+  );
+  if (!userProc) throw new Error(`${label}: serial log has no valid user process marker`);
+  const userFiles = Number(userProc[1]);
+  const userExecCode = Number(userProc[2]);
+  const userSpawnCode = Number(userProc[3]);
+  const userExecCalls = Number(userProc[4]);
+  const userExecOk = Number(userProc[5]);
+  const userExecErrors = Number(userProc[6]);
+  const userExecFreedFrames = Number(userProc[7]);
+  const userSpawnCalls = Number(userProc[8]);
+  const userSpawnOk = Number(userProc[9]);
+  const userSpawnErrors = Number(userProc[10]);
+  const userWaitCalls = Number(userProc[11]);
+  const userWaitReaped = Number(userProc[12]);
+  const userWaitErrors = Number(userProc[13]);
+  const userWaitBlocks = Number(userProc[14]);
+  const userOrphansReaped = Number(userProc[15]);
+  const userProcOutputBytes = Number(userProc[16]);
+  const userProcFramesBefore = Number(userProc[17]);
+  const userProcFramesAfter = Number(userProc[18]);
+  const userProcFrameLeak = Number(userProc[19]);
+  const userProcHeapBefore = Number(userProc[20]);
+  const userProcHeapAfter = Number(userProc[21]);
+  const userProcHeapLeak = Number(userProc[22]);
+  const userProcAlive = Number(userProc[23]);
+  if (
+    userFiles !== 13 ||
+    userExecCode !== 0x810d ||
+    userSpawnCode !== 0x8a5e ||
+    userExecCalls !== 2 ||
+    userExecOk !== 1 ||
+    userExecErrors !== 1 ||
+    userExecFreedFrames < 1 ||
+    userSpawnCalls !== 6 ||
+    userSpawnOk !== 3 ||
+    userSpawnErrors !== 3 ||
+    userWaitCalls !== 6 ||
+    userWaitReaped !== 2 ||
+    userWaitErrors !== 4 ||
+    userWaitBlocks < 1 ||
+    userOrphansReaped !== 1 ||
+    userProcOutputBytes !== 22 ||
+    userProcFramesBefore < 1 ||
+    userProcFramesAfter !== userProcFramesBefore ||
+    userProcFrameLeak !== 0 ||
+    userProcHeapBefore < 1 ||
+    userProcHeapAfter !== userProcHeapBefore ||
+    userProcHeapLeak !== 0 ||
+    userProcAlive !== 2
+  ) {
+    throw new Error(
+      `${label}: user process marker looks invalid: files=${userFiles} exec=${userExecCode}/${userExecCalls}/${userExecOk}/${userExecErrors}/freed${userExecFreedFrames} spawn=${userSpawnCode}/${userSpawnCalls}/${userSpawnOk}/${userSpawnErrors} wait=${userWaitCalls}/${userWaitReaped}/${userWaitErrors}/blocks${userWaitBlocks} orphans=${userOrphansReaped} output=${userProcOutputBytes} frames=${userProcFramesBefore}->${userProcFramesAfter}/leak${userProcFrameLeak} heap=${userProcHeapBefore}->${userProcHeapAfter}/leak${userProcHeapLeak} alive=${userProcAlive}`,
+    );
+  }
+
   const splash = log.match(
     /RUSTYOS_KERNEL_SPLASH ok=true stages=(\d+) progress=(\d+) width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="([^"]+)"/,
   );
@@ -990,7 +1122,7 @@ function verifyMarkers(log, label) {
   const splashHeight = Number(splash[4]);
   const splashStage = splash[5];
   if (
-    splashStages < 6 ||
+    splashStages < 7 ||
     splashProgress !== 100 ||
     splashWidth !== width ||
     splashHeight !== height ||
@@ -1015,6 +1147,11 @@ function verifyMarkers(log, label) {
   const userElfIndex = log.indexOf('RUSTYOS_KERNEL_USER_ELF ok=true');
   const userFaultIndex = log.indexOf('RUSTYOS_KERNEL_USER_FAULT ok=true');
   const userIndex = log.indexOf('RUSTYOS_KERNEL_USER ok=true');
+  const phase8FaultIndex = userIndex >= 0
+    ? log.indexOf('RUSTYOS_KERNEL_USER_FAULT ok=true', userIndex + 1)
+    : -1;
+  const userMemIndex = log.indexOf('RUSTYOS_KERNEL_USER_MEM ok=true');
+  const userProcIndex = log.indexOf('RUSTYOS_KERNEL_USER_PROC ok=true');
   const splashIndex = log.indexOf('RUSTYOS_KERNEL_SPLASH ok=true');
   const bootIndex = log.indexOf('RUSTYOS_KERNEL_BOOT ok=true');
   const haltIndex = log.indexOf('RUSTYOS_KERNEL_HALT');
@@ -1045,13 +1182,16 @@ function verifyMarkers(log, label) {
       userInitIndex < userElfIndex &&
       userElfIndex < userFaultIndex &&
       userFaultIndex < userIndex &&
-      userIndex < splashIndex &&
+      userIndex < phase8FaultIndex &&
+      phase8FaultIndex < userMemIndex &&
+      userMemIndex < userProcIndex &&
+      userProcIndex < splashIndex &&
       splashIndex < bootIndex &&
       bootIndex < haltIndex
     )
   ) {
     throw new Error(
-      `${label}: exception, register, fault, IRQ lock, scheduler, user, splash, boot, and halt markers are out of order`,
+      `${label}: exception, register, fault, IRQ lock, scheduler, user, user memory, user process, splash, boot, and halt markers are out of order`,
     );
   }
 
@@ -1180,7 +1320,7 @@ function verifyRustPanicMarkers(log, label) {
     /RUSTYOS_KERNEL_SPLASH ok=true stages=(\d+) progress=100 width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="Boot checks passed"/,
   );
   if (!splash) throw new Error(`${label}: Rust panic log has no valid splash marker`);
-  if (Number(splash[1]) < 6) throw new Error(`${label}: Rust panic splash has too few stages`);
+  if (Number(splash[1]) < 7) throw new Error(`${label}: Rust panic splash has too few stages`);
   const test = log.match(/RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic/);
   if (!test) throw new Error(`${label}: Rust panic log has no panic test marker`);
   const crash = log.match(
@@ -1247,7 +1387,7 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_SCHED ok=true initialized=true max_threads=16 stack_bytes=16384 created=21 exited=21 joined=21 yields=8 blocks=21 switches=50 sleeps=15 wakes=15 round_robin=true args=true exit_codes=true join_blocked=true join_errors=true sleep_delta=4 sleep_wake=true idle_ran=true capacity=14 capacity_full=true slots_reused=true stacks_aligned=true guards=true guard_probe=true guard_checks=40 reap=true heap_live_before=16384 heap_live_after=16384 alive=2 preempts=0 invariants=true',
   'RUSTYOS_KERNEL_SCHED_PREEMPT ok=true workers=2 target_ticks=4 p_code=24589 q_code=24589 p_ticks=5 q_ticks=4 both_ran=true preempts=5 yields=0 switches=8 ticks_before=120 ticks_after=127 idle_before=9 idle_after=9 idle_quiet=true preempt_enabled=true',
   'RUSTYOS_KERNEL_USER_INIT ok=true max_processes=14 user_code=0x2b user_data=0x33 syscall_vector=128 stack_pages=4 stack_top=0x7ffffffff000 stack_guard=0x7fffffffa000',
-  'RUSTYOS_KERNEL_USER_ELF ok=true entry=0x400000 segments=3 rx_pages=1 ro_pages=1 rw_pages=2 bss_bytes=4108 file_bytes=424 permissions=true stack_mapping=true validation_cases=24 validation_rejected=24 header_ok=true isolation=true tables_freed=true frames_before=65090 frames_after=65090',
+  'RUSTYOS_KERNEL_USER_ELF ok=true entry=0x400000 segments=3 rx_pages=1 ro_pages=1 rw_pages=2 bss_bytes=4108 file_bytes=424 permissions=true stack_mapping=true validation_cases=25 validation_rejected=25 header_ok=true isolation=true tables_freed=true frames_before=65090 frames_after=65090',
   'hello from ring 3',
   'hello from ring 3',
   'hello from ring 3',
@@ -1256,7 +1396,13 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_USER_FAULT ok=true pid=6 vector=13 name=general-protection error=0x0 rip=0x400140 cs=0x2b rflags=0x246 cr2=0x0 rsp=0x7fffffffeff0 code=0xfa00000d',
   'RUSTYOS_KERNEL_USER_FAULT ok=true pid=7 vector=14 name=page-fault error=0x5 rip=0x400150 cs=0x2b rflags=0x246 cr2=0xffffffff80000000 rsp=0x7fffffffeff0 code=0xfa00000e',
   'RUSTYOS_KERNEL_USER ok=true hello_code=28685 concurrent_a=28685 concurrent_b=28685 output_match=true output_bytes=54 write_calls=15 write_bytes=54 zero_writes=3 bad_pointer=3 bad_fd=3 bad_length=3 bad_number=3 yields=3 sleeps=3 getpids=3 exits=3 pids=3 ring3_calls=30 cr3_matches=30 cr3_mismatches=0 sleep_ticks=3 faults=4 read_vec=14 read_error=4 read_cr2=0x1000 write_vec=14 write_error=7 write_cr2_ok=true priv_vec=13 priv_error=0 kernel_vec=14 kernel_error=5 kernel_cr2=0xffffffff80000000 user_fault_cs=true fault_names=true fault_codes=true frames_before=65090 frames_after=65090 frame_leak=0 heap_before=16384 heap_after=16384 heap_leak=0 alive=2 cr3_restored=true invariants=true',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=6 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_USER_FAULT ok=true pid=8 vector=14 name=page-fault error=0x4 rip=0x400033 cs=0x2b rflags=0x246 cr2=0x40000000 rsp=0x7fffffffeff0 code=0xfa00000e',
+  'RUSTYOS_KERNEL_USER_FAULT ok=true pid=9 vector=14 name=page-fault error=0x7 rip=0x400042 cs=0x2b rflags=0x246 cr2=0x40000000 rsp=0x7fffffffeff0 code=0xfa00000e',
+  'exec ok',
+  'spawn wait ok',
+  'RUSTYOS_KERNEL_USER_MEM ok=true mem_code=32781 brk_calls=12 brk_ok=5 brk_errors=2 mmap_calls=12 mmap_ok=8 mmap_errors=4 unmap_calls=9 unmap_ok=7 unmap_errors=2 mprotect_calls=7 mprotect_ok=3 mprotect_errors=4 wx_rejected=2 bad_range_rejected=6 invalid_prot_rejected=2 faults=2 unmap_fault_pid=8 unmap_fault_vec=14 unmap_fault_error=4 unmap_cr2_ok=true unmap_code_ok=true mprotect_fault_pid=9 mprotect_fault_vec=14 mprotect_fault_error=7 mprotect_cr2_ok=true mprotect_code_ok=true user_fault_cs=true max_brk_pages=1024 max_mmap_pages=1024 mmap_base=0x40000000 mmap_limit=0x50000000 image_limit=0x20000000',
+  'RUSTYOS_KERNEL_USER_PROC ok=true files=13 files_ok=true exec_code=33037 spawn_code=35422 exec_calls=2 exec_ok=1 exec_errors=1 exec_freed_frames=18 spawn_calls=6 spawn_ok=3 spawn_errors=3 wait_calls=6 wait_reaped=2 wait_errors=4 wait_blocks=1 orphans_reaped=1 output_match=true output_bytes=22 frames_before=65090 frames_after=65090 frame_leak=0 heap_before=16384 heap_after=16384 heap_leak=0 alive=2 cr3_restored=true invariants=true',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=7 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_BOOT ok=true',
   'RUSTYOS_KERNEL_HALT',
   '',
@@ -1274,7 +1420,7 @@ const FATAL_SAMPLE_LOG = [
 
 const RUST_PANIC_SAMPLE_LOG = [
   'RUSTYOS_KERNEL_DISPLAY ok=true width=1280 height=800 bpp=32 pitch=5120 bytes=4096000 address=0xffff8000fd000000 pages=1000 mapped=true writable=true nx=true readback=true red_size=8 red_shift=16 green_size=8 green_shift=8 blue_size=8 blue_shift=0 memory_model=1',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=6 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=7 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic',
   'RUSTYOS_KERNEL_CRASH_SCREEN ok=true source=panic width=1280 height=800 title=true details=true registers=false',
   'RUSTYOS_KERNEL_PANIC deliberate test panic for the kernel panic screen',
@@ -1458,7 +1604,22 @@ function selfTest() {
   const userInitSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER_INIT '));
   const userElfSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER_ELF '));
   const userSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER '));
+  const userMemSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER_MEM '));
+  const userProcSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER_PROC '));
+  const mutateMem = (from, to) => SAMPLE_LOG.replace(userMemSample, userMemSample.replace(from, to));
+  const mutateProc = (from, to) => SAMPLE_LOG.replace(userProcSample, userProcSample.replace(from, to));
   const userFaultLines = SAMPLE_LOG.split('\n').filter((line) => line.startsWith('RUSTYOS_KERNEL_USER_FAULT '));
+  const phase8FaultLines = userFaultLines.filter(
+    (line) => line.includes('pid=8 ') || line.includes('pid=9 '),
+  );
+  const logWithoutPhase8Faults = phase8FaultLines.reduce(
+    (text, line) => text.replace(`${line}\n`, ''),
+    SAMPLE_LOG,
+  );
+  const phase8FaultsBeforeUser = logWithoutPhase8Faults.replace(
+    `${userSample}\n`,
+    `${phase8FaultLines.join('\n')}\n${userSample}\n`,
+  );
   const logWithoutUserFaults = userFaultLines.reduce((text, line) => text.replace(`${line}\n`, ''), SAMPLE_LOG);
   const userFaultsAfterUser = logWithoutUserFaults.replace(
     'RUSTYOS_KERNEL_SPLASH',
@@ -1719,7 +1880,7 @@ function selfTest() {
       ),
     ],
     ['missing splash marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SPLASH', 'RUSTYOS_KERNEL_OTHER')],
-    ['bad splash stages', SAMPLE_LOG.replace('SPLASH ok=true stages=6', 'SPLASH ok=true stages=5')],
+    ['bad splash stages', SAMPLE_LOG.replace('SPLASH ok=true stages=7', 'SPLASH ok=true stages=6')],
     ['bad splash progress', SAMPLE_LOG.replace('progress=100 width=1280', 'progress=99 width=1280')],
     ['bad splash logo flag', SAMPLE_LOG.replace('logo=true wordmark=true', 'logo=false wordmark=true')],
     ['bad splash width', SAMPLE_LOG.replace('progress=100 width=1280 height=800', 'progress=100 width=1024 height=800')],
@@ -1759,8 +1920,8 @@ function selfTest() {
     ['bad user elf file bytes', SAMPLE_LOG.replace('file_bytes=424', 'file_bytes=0')],
     ['bad user elf permissions', SAMPLE_LOG.replace('file_bytes=424 permissions=true', 'file_bytes=424 permissions=false')],
     ['bad user elf stack mapping', SAMPLE_LOG.replace('permissions=true stack_mapping=true', 'permissions=true stack_mapping=false')],
-    ['bad user elf validation cases', SAMPLE_LOG.replace('validation_cases=24 validation_rejected=24', 'validation_cases=23 validation_rejected=23')],
-    ['bad user elf validation rejected', SAMPLE_LOG.replace('validation_cases=24 validation_rejected=24', 'validation_cases=24 validation_rejected=23')],
+    ['bad user elf validation cases', SAMPLE_LOG.replace('validation_cases=25 validation_rejected=25', 'validation_cases=25 validation_rejected=24')],
+    ['bad user elf validation rejected', SAMPLE_LOG.replace('validation_cases=25 validation_rejected=25', 'validation_cases=24 validation_rejected=25')],
     ['bad user elf header accounting', SAMPLE_LOG.replace('header_ok=true isolation=true', 'header_ok=false isolation=true')],
     ['bad user elf tables freed', SAMPLE_LOG.replace('tables_freed=true frames_before=65090 frames_after=65090', 'tables_freed=false frames_before=65090 frames_after=65090')],
     ['bad user elf frames', SAMPLE_LOG.replace('tables_freed=true frames_before=65090 frames_after=65090', 'tables_freed=true frames_before=65090 frames_after=65089')],
@@ -1832,6 +1993,74 @@ function selfTest() {
       SAMPLE_LOG.replace(`${userSample}\n`, '').replace(
         'RUSTYOS_KERNEL_HALT',
         `${userSample}\nRUSTYOS_KERNEL_HALT`,
+      ),
+    ],
+    ['phase 8 faults before user marker', phase8FaultsBeforeUser],
+    ['phase 8 fault bad cr2', SAMPLE_LOG.replace('pid=8 vector=14 name=page-fault error=0x4 rip=0x400033 cs=0x2b rflags=0x246 cr2=0x40000000', 'pid=8 vector=14 name=page-fault error=0x4 rip=0x400033 cs=0x2b rflags=0x246 cr2=0x1000')],
+    ['phase 8 fault bad unaligned cr2', SAMPLE_LOG.replace('pid=9 vector=14 name=page-fault error=0x7 rip=0x400042 cs=0x2b rflags=0x246 cr2=0x40000000', 'pid=9 vector=14 name=page-fault error=0x7 rip=0x400042 cs=0x2b rflags=0x246 cr2=0x40000001')],
+    ['phase 8 fault bad error', SAMPLE_LOG.replace('pid=8 vector=14 name=page-fault error=0x4', 'pid=8 vector=14 name=page-fault error=0x6')],
+    ['missing user mem marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_USER_MEM ok=true', 'RUSTYOS_KERNEL_OTHER ok=true')],
+    ['bad user mem code', mutateMem('mem_code=32781', 'mem_code=32780')],
+    ['bad user mem brk ok', mutateMem('brk_ok=5', 'brk_ok=3')],
+    ['bad user mem brk errors', mutateMem('brk_errors=2', 'brk_errors=1')],
+    ['bad user mem mmap ok', mutateMem('mmap_ok=8', 'mmap_ok=7')],
+    ['bad user mem mmap errors', mutateMem('mmap_errors=4', 'mmap_errors=3')],
+    ['bad user mem unmap ok', mutateMem('unmap_ok=7', 'unmap_ok=5')],
+    ['bad user mem unmap errors', mutateMem('unmap_errors=2', 'unmap_errors=1')],
+    ['bad user mem mprotect ok', mutateMem('mprotect_ok=3', 'mprotect_ok=2')],
+    ['bad user mem mprotect errors', mutateMem('mprotect_errors=4', 'mprotect_errors=3')],
+    ['bad user mem wx rejected', mutateMem('wx_rejected=2', 'wx_rejected=1')],
+    ['bad user mem bad range rejected', mutateMem('bad_range_rejected=6', 'bad_range_rejected=3')],
+    ['bad user mem invalid prot rejected', mutateMem('invalid_prot_rejected=2', 'invalid_prot_rejected=1')],
+    ['bad user mem fault count', mutateMem('faults=2', 'faults=1')],
+    ['bad user mem unmap pid', mutateMem('unmap_fault_pid=8', 'unmap_fault_pid=7')],
+    ['bad user mem unmap vector', mutateMem('unmap_fault_vec=14', 'unmap_fault_vec=13')],
+    ['bad user mem unmap error', mutateMem('unmap_fault_error=4', 'unmap_fault_error=5')],
+    ['bad user mem unmap cr2 flag', mutateMem('unmap_cr2_ok=true', 'unmap_cr2_ok=false')],
+    ['bad user mem mprotect pid', mutateMem('mprotect_fault_pid=9', 'mprotect_fault_pid=8')],
+    ['bad user mem mprotect error', mutateMem('mprotect_fault_error=7', 'mprotect_fault_error=5')],
+    ['bad user mem user fault cs', mutateMem('user_fault_cs=true', 'user_fault_cs=false')],
+    ['bad user mem max brk pages', mutateMem('max_brk_pages=1024', 'max_brk_pages=512')],
+    ['bad user mem max mmap pages', mutateMem('max_mmap_pages=1024', 'max_mmap_pages=512')],
+    ['bad user mem mmap base', mutateMem('mmap_base=0x40000000', 'mmap_base=0x20000000')],
+    ['bad user mem mmap limit', mutateMem('mmap_limit=0x50000000', 'mmap_limit=0x60000000')],
+    ['bad user mem image limit', mutateMem('image_limit=0x20000000', 'image_limit=0x10000000')],
+    ['missing user proc marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_USER_PROC ok=true', 'RUSTYOS_KERNEL_OTHER ok=true')],
+    ['bad user proc files', mutateProc('files=13', 'files=12')],
+    ['bad user proc exec code', mutateProc('exec_code=33037', 'exec_code=33036')],
+    ['bad user proc spawn code', mutateProc('spawn_code=35422', 'spawn_code=35421')],
+    ['bad user proc exec calls', mutateProc('exec_calls=2', 'exec_calls=1')],
+    ['bad user proc exec ok', mutateProc('exec_ok=1', 'exec_ok=0')],
+    ['bad user proc exec errors', mutateProc('exec_errors=1', 'exec_errors=0')],
+    ['bad user proc exec freed frames', mutateProc('exec_freed_frames=18', 'exec_freed_frames=0')],
+    ['bad user proc spawn calls', mutateProc('spawn_calls=6', 'spawn_calls=5')],
+    ['bad user proc spawn ok', mutateProc('spawn_ok=3', 'spawn_ok=2')],
+    ['bad user proc spawn errors', mutateProc('spawn_errors=3', 'spawn_errors=2')],
+    ['bad user proc wait calls', mutateProc('wait_calls=6', 'wait_calls=5')],
+    ['bad user proc wait reaped', mutateProc('wait_reaped=2', 'wait_reaped=1')],
+    ['bad user proc wait errors', mutateProc('wait_errors=4', 'wait_errors=3')],
+    ['bad user proc wait blocks', mutateProc('wait_blocks=1', 'wait_blocks=0')],
+    ['bad user proc orphans reaped', mutateProc('orphans_reaped=1', 'orphans_reaped=0')],
+    ['bad user proc output bytes', mutateProc('output_bytes=22', 'output_bytes=21')],
+    ['bad user proc frames mismatch', mutateProc('frames_before=65090 frames_after=65090', 'frames_before=65090 frames_after=65089')],
+    ['bad user proc frame leak', mutateProc('frame_leak=0', 'frame_leak=1')],
+    ['bad user proc heap mismatch', mutateProc('heap_before=16384 heap_after=16384', 'heap_before=16384 heap_after=32768')],
+    ['bad user proc heap leak', mutateProc('heap_leak=0', 'heap_leak=1')],
+    ['bad user proc alive', mutateProc('alive=2', 'alive=3')],
+    ['bad user proc cr3 restored', mutateProc('cr3_restored=true', 'cr3_restored=false')],
+    ['bad user proc invariants', mutateProc('invariants=true', 'invariants=false')],
+    [
+      'user mem after user proc marker',
+      SAMPLE_LOG.replace(`${userMemSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_SPLASH',
+        `${userMemSample}\nRUSTYOS_KERNEL_SPLASH`,
+      ),
+    ],
+    [
+      'user proc after splash marker',
+      SAMPLE_LOG.replace(`${userProcSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_BOOT ok=true',
+        `${userProcSample}\nRUSTYOS_KERNEL_BOOT ok=true`,
       ),
     ],
   ];

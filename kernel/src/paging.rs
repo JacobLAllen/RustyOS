@@ -42,6 +42,14 @@ pub const USER_STACK_PAGES: u64 = 4;
 pub const USER_STACK_BASE: u64 = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
 /// Unmapped guard page directly below the user stack.
 pub const USER_STACK_GUARD: u64 = USER_STACK_BASE - PAGE_SIZE;
+/// Exclusive upper bound of the lower user image area.
+pub const USER_IMAGE_LIMIT: u64 = 0x2000_0000;
+/// Exclusive upper bound of the user heap growth area.
+pub const USER_HEAP_LIMIT: u64 = 0x3000_0000;
+/// First address of the anonymous user mapping area.
+pub const USER_MMAP_BASE: u64 = 0x4000_0000;
+/// Exclusive upper bound of the anonymous user mapping area.
+pub const USER_MMAP_LIMIT: u64 = 0x5000_0000;
 
 const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 const ADDR_MASK_2M: u64 = ADDR_MASK & !(PAGE_SIZE_2M - 1);
@@ -199,6 +207,19 @@ impl PageTables {
         let next = allocator.alloc()?;
         self.write_table_entry(table, index, next | FLAG_PRESENT | FLAG_WRITABLE)?;
         Ok(next)
+    }
+
+    fn validate_user_flags(flags: u64) -> Result<(), &'static str> {
+        if flags & FLAG_USER == 0 {
+            return Err("not-user-page");
+        }
+        if flags & FLAG_WRITABLE != 0 && flags & FLAG_NX == 0 {
+            return Err("wx-user-page");
+        }
+        if flags & !(FLAG_USER | FLAG_WRITABLE | FLAG_NX) != 0 {
+            return Err("bad-user-flags");
+        }
+        Ok(())
     }
 
     fn check_mapping_arguments(
@@ -776,15 +797,7 @@ pub fn map_user_page(root: u64, virtual_address: u64, flags: u64) -> Result<u64,
     if root == 0 || !root.is_multiple_of(PAGE_SIZE) {
         return Err("bad-root");
     }
-    if flags & FLAG_USER == 0 {
-        return Err("not-user-page");
-    }
-    if flags & FLAG_WRITABLE != 0 && flags & FLAG_NX == 0 {
-        return Err("wx-user-page");
-    }
-    if flags & !(FLAG_USER | FLAG_WRITABLE | FLAG_NX) != 0 {
-        return Err("bad-user-flags");
-    }
+    PageTables::validate_user_flags(flags)?;
     let mut guard = KERNEL_MEMORY.lock();
     let memory = guard.as_mut().ok_or("memory-not-installed")?;
     let hhdm = memory.allocator.hhdm();
@@ -807,6 +820,206 @@ pub fn map_user_page(root: u64, virtual_address: u64, flags: u64) -> Result<u64,
         tables.flush_tlb();
     }
     Ok(frame)
+}
+
+/// Check that every page in a user range is mapped and, when `write` is
+/// true, writable. The range must stay in the lower half.
+fn validate_user_range(
+    root: u64,
+    address: u64,
+    length: u64,
+    write: bool,
+) -> Result<(), &'static str> {
+    if length == 0 {
+        return Ok(());
+    }
+    let end = address.checked_add(length).ok_or("bad-user-range")?;
+    if address >= USER_TOP || end > USER_TOP {
+        return Err("bad-user-range");
+    }
+    let first_page = align_down(address, PAGE_SIZE);
+    let last_page = align_down(end - 1, PAGE_SIZE);
+    let mut page = first_page;
+    loop {
+        let leaf = user_leaf_info(root, page).ok_or("not-mapped")?;
+        if write && !leaf.writable {
+            return Err("not-writable");
+        }
+        if page == last_page {
+            break;
+        }
+        page += PAGE_SIZE;
+    }
+    Ok(())
+}
+
+/// True when all pages of a user range are mapped and writable.
+pub fn validate_user_write(root: u64, address: u64, length: u64) -> Result<(), &'static str> {
+    validate_user_range(root, address, length, true)
+}
+
+/// Free and clear every mapped page in a user virtual range. Unmapped pages
+/// in the range are skipped. Returns the number of leaf frames freed.
+pub fn unmap_user_range(root: u64, start: u64, length: u64) -> Result<u64, &'static str> {
+    if root == 0 || !root.is_multiple_of(PAGE_SIZE) {
+        return Err("bad-root");
+    }
+    if root == kernel_root() && root != 0 {
+        return Err("kernel-root");
+    }
+    if !start.is_multiple_of(PAGE_SIZE) || length == 0 || !length.is_multiple_of(PAGE_SIZE) {
+        return Err("bad-user-range");
+    }
+    let end = start.checked_add(length).ok_or("bad-user-range")?;
+    if start >= USER_TOP || end > USER_TOP {
+        return Err("bad-user-range");
+    }
+    let mut guard = KERNEL_MEMORY.lock();
+    let memory = guard.as_mut().ok_or("memory-not-installed")?;
+    let hhdm = memory.allocator.hhdm();
+    let mut tables = PageTables {
+        hhdm,
+        pml4: root,
+        mapped_2m: 0,
+        mapped_4k: 0,
+    };
+    let mut freed = 0u64;
+    let mut page = start;
+    while page < end {
+        if user_leaf_info(root, page).is_some() {
+            let physical = tables.unmap_4k(page)?.ok_or("not-mapped")?;
+            // SAFETY: The leaf frame belonged to this user address space and
+            // was removed from its page table before it is returned.
+            unsafe {
+                memory.allocator.free(physical)?;
+            }
+            freed += 1;
+        }
+        page += PAGE_SIZE;
+    }
+    if freed > 0 && PageTables::current_cr3() == root {
+        tables.flush_tlb();
+    }
+    Ok(freed)
+}
+
+fn user_leaf_slot(
+    tables: &PageTables,
+    root: u64,
+    virtual_address: u64,
+) -> Result<(u64, usize), &'static str> {
+    if !is_canonical(virtual_address) || virtual_address >= USER_TOP {
+        return Err("not-mapped");
+    }
+    let pml4_entry = tables.read_table_entry(root, pml4_index(virtual_address))?;
+    if pml4_entry & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER)
+        || pml4_entry & FLAG_HUGE != 0
+    {
+        return Err("not-mapped");
+    }
+    let pdpt_entry =
+        tables.read_table_entry(pml4_entry & ADDR_MASK, pdpt_index(virtual_address))?;
+    if pdpt_entry & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER)
+        || pdpt_entry & FLAG_HUGE != 0
+    {
+        return Err("not-mapped");
+    }
+    let pd_entry = tables.read_table_entry(pdpt_entry & ADDR_MASK, pd_index(virtual_address))?;
+    if pd_entry & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER)
+        || pd_entry & FLAG_HUGE != 0
+    {
+        return Err("not-mapped");
+    }
+    let pt = pd_entry & ADDR_MASK;
+    let slot = pt_index(virtual_address);
+    let leaf = tables.read_table_entry(pt, slot)?;
+    if leaf & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER) {
+        return Err("not-mapped");
+    }
+    Ok((pt, slot))
+}
+
+/// Change the permissions of a mapped user range without moving its frames.
+/// Every page must already be user-mapped; writable executable mappings are
+/// rejected and leave the old permissions unchanged.
+pub fn protect_user_range(
+    root: u64,
+    start: u64,
+    length: u64,
+    flags: u64,
+) -> Result<(), &'static str> {
+    if root == 0 || !root.is_multiple_of(PAGE_SIZE) {
+        return Err("bad-root");
+    }
+    if root == kernel_root() && root != 0 {
+        return Err("kernel-root");
+    }
+    PageTables::validate_user_flags(flags)?;
+    if !start.is_multiple_of(PAGE_SIZE) || length == 0 || !length.is_multiple_of(PAGE_SIZE) {
+        return Err("bad-user-range");
+    }
+    let end = start.checked_add(length).ok_or("bad-user-range")?;
+    if start >= USER_TOP || end > USER_TOP {
+        return Err("bad-user-range");
+    }
+    let mut guard = KERNEL_MEMORY.lock();
+    let memory = guard.as_mut().ok_or("memory-not-installed")?;
+    let hhdm = memory.allocator.hhdm();
+    let tables = PageTables {
+        hhdm,
+        pml4: root,
+        mapped_2m: 0,
+        mapped_4k: 0,
+    };
+    let mut page = start;
+    while page < end {
+        user_leaf_slot(&tables, root, page)?;
+        page += PAGE_SIZE;
+    }
+    page = start;
+    while page < end {
+        let (pt, slot) = user_leaf_slot(&tables, root, page)?;
+        let old = tables.read_table_entry(pt, slot)?;
+        let new_leaf =
+            (old & ADDR_MASK) | (flags & (FLAG_WRITABLE | FLAG_NX | FLAG_USER)) | FLAG_PRESENT;
+        tables.write_table_entry(pt, slot, new_leaf)?;
+        page += PAGE_SIZE;
+    }
+    if PageTables::current_cr3() == root {
+        tables.flush_tlb();
+    }
+    Ok(())
+}
+
+/// Copy bytes from a kernel slice into a user address in `root`. Every page
+/// is checked for a present, writable user mapping first; nothing is written
+/// if any page is not writable.
+pub fn copy_to_user(root: u64, destination: u64, source: &[u8]) -> Result<(), &'static str> {
+    validate_user_write(root, destination, source.len() as u64)?;
+    if source.is_empty() {
+        return Ok(());
+    }
+    let hhdm = hhdm_base();
+    if hhdm == 0 {
+        return Err("no-hhdm");
+    }
+    let mut offset = 0usize;
+    while offset < source.len() {
+        let address = destination + offset as u64;
+        let page = address & !(PAGE_SIZE - 1);
+        let leaf = user_leaf_info(root, page).ok_or("not-mapped")?;
+        let page_offset = (address & (PAGE_SIZE - 1)) as usize;
+        let chunk = (source.len() - offset).min((PAGE_SIZE as usize) - page_offset);
+        let bytes = (hhdm + leaf.physical + page_offset as u64) as *mut u8;
+        // SAFETY: `leaf.physical + page_offset` is a mapped writable user
+        // address returned by a successful page-table walk, and `chunk` stays
+        // inside the page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(source.as_ptr().add(offset), bytes, chunk);
+        }
+        offset += chunk;
+    }
+    Ok(())
 }
 
 /// Free every user page, page-table frame, and the PML4 frame of an inactive
@@ -971,9 +1184,10 @@ pub fn copy_from_user(root: u64, source: u64, destination: &mut [u8]) -> Result<
         let leaf = user_leaf_info(root, page).ok_or("not-mapped")?;
         let page_offset = (address & (PAGE_SIZE - 1)) as usize;
         let chunk = (destination.len() - offset).min((PAGE_SIZE as usize) - page_offset);
-        let bytes = (hhdm + leaf.physical) as *const u8;
-        // SAFETY: `leaf.physical` is a mapped physical address returned by a
-        // successful user page-table walk, and `chunk` stays inside the page.
+        let bytes = (hhdm + leaf.physical + page_offset as u64) as *const u8;
+        // SAFETY: `leaf.physical + page_offset` is a mapped physical address
+        // returned by a successful user page-table walk, and `chunk` stays
+        // inside the page.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes, destination.as_mut_ptr().add(offset), chunk);
         }

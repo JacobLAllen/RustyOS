@@ -830,6 +830,47 @@ pub unsafe fn write_initial_user_frame(
     Ok(())
 }
 
+/// Replace an existing interrupt frame with a fresh ring-3 start frame.
+/// Used by `exec` after the caller switches to the new address space.
+///
+/// # Safety
+///
+/// `frame` must point to the valid TrapFrame on the current kernel stack.
+/// `entry` and `user_stack` must be mapped user addresses in the active
+/// process address space.
+pub unsafe fn reset_user_frame(frame: *mut TrapFrame, entry: u64, user_stack: u64) {
+    let new_frame = TrapFrame {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        r11: 0,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rdi: 0,
+        rsi: 0,
+        rbp: 0,
+        rbx: 0,
+        rdx: 0,
+        rcx: 0,
+        rax: 0,
+        vector: 0,
+        error_code: 0,
+        rip: entry,
+        cs: u64::from(USER_CODE_SELECTOR),
+        rflags: INITIAL_THREAD_RFLAGS,
+        rsp: user_stack,
+        ss: u64::from(USER_DATA_SELECTOR),
+    };
+    // SAFETY: The caller guarantees `frame` points to the current writable
+    // TrapFrame. Replacing it returns through the normal interrupt epilogue
+    // directly to ring 3 at the new entry point.
+    unsafe {
+        core::ptr::write(frame, new_frame);
+    }
+}
+
 /// True when the RFLAGS interrupt-enable flag is set.
 pub fn interrupts_enabled() -> bool {
     let flags: u64;

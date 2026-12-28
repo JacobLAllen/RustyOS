@@ -6,9 +6,10 @@
 //! responses, builds a physical frame allocator and fresh page tables, sets up
 //! interrupts, CPU fault diagnostics, and a periodic timer, initializes the
 //! page-backed kernel heap and lock primitives, starts kernel threads with a
-//! preemptive round-robin scheduler, tests them, prints startup markers to
-//! serial, and halts. It does not replace the working Linux-based RustyOS
-//! image.
+//! preemptive round-robin scheduler, runs ring-3 user processes with user
+//! memory calls and file-backed process creation, tests them, prints startup
+//! markers to serial, and halts. It does not replace the working Linux-based
+//! RustyOS image.
 
 #![no_std]
 #![no_main]
@@ -24,6 +25,7 @@ macro_rules! kprintln {
 
 mod console;
 mod elf;
+mod files;
 mod font;
 mod graphics;
 mod heap;
@@ -792,6 +794,83 @@ fn check_user() -> bool {
     ok
 }
 
+fn print_phase8(result: &user::Phase8Result) {
+    kprintln!(
+        "RUSTYOS_KERNEL_USER_MEM ok={} mem_code={} brk_calls={} brk_ok={} brk_errors={} mmap_calls={} mmap_ok={} mmap_errors={} unmap_calls={} unmap_ok={} unmap_errors={} mprotect_calls={} mprotect_ok={} mprotect_errors={} wx_rejected={} bad_range_rejected={} invalid_prot_rejected={} faults={} unmap_fault_pid={} unmap_fault_vec={} unmap_fault_error={} unmap_cr2_ok={} unmap_code_ok={} mprotect_fault_pid={} mprotect_fault_vec={} mprotect_fault_error={} mprotect_cr2_ok={} mprotect_code_ok={} user_fault_cs={} max_brk_pages={} max_mmap_pages={} mmap_base=0x{:x} mmap_limit=0x{:x} image_limit=0x{:x}",
+        result.mem_ok,
+        result.mem_code,
+        result.brk_calls,
+        result.brk_ok,
+        result.brk_errors,
+        result.mmap_calls,
+        result.mmap_ok,
+        result.mmap_errors,
+        result.unmap_calls,
+        result.unmap_ok,
+        result.unmap_errors,
+        result.mprotect_calls,
+        result.mprotect_ok,
+        result.mprotect_errors,
+        result.wx_rejected,
+        result.bad_range_rejected,
+        result.invalid_prot_rejected,
+        result.faults,
+        result.unmap_fault_pid,
+        result.unmap_fault_vec,
+        result.unmap_fault_error,
+        result.unmap_cr2_ok,
+        result.unmap_code_ok,
+        result.mprotect_fault_pid,
+        result.mprotect_fault_vec,
+        result.mprotect_fault_error,
+        result.mprotect_cr2_ok,
+        result.mprotect_code_ok,
+        result.user_fault_cs,
+        user::MAX_BRK_PAGES,
+        user::MAX_MMAP_PAGES,
+        paging::USER_MMAP_BASE,
+        paging::USER_MMAP_LIMIT,
+        paging::USER_IMAGE_LIMIT
+    );
+    kprintln!(
+        "RUSTYOS_KERNEL_USER_PROC ok={} files={} files_ok={} exec_code={} spawn_code={} exec_calls={} exec_ok={} exec_errors={} exec_freed_frames={} spawn_calls={} spawn_ok={} spawn_errors={} wait_calls={} wait_reaped={} wait_errors={} wait_blocks={} orphans_reaped={} output_match={} output_bytes={} frames_before={} frames_after={} frame_leak={} heap_before={} heap_after={} heap_leak={} alive={} cr3_restored={} invariants={}",
+        result.proc_ok,
+        result.files,
+        result.files_ok,
+        result.exec_code,
+        result.spawn_code,
+        result.exec_calls,
+        result.exec_ok,
+        result.exec_errors,
+        result.exec_freed_frames,
+        result.spawn_calls,
+        result.spawn_ok,
+        result.spawn_errors,
+        result.wait_calls,
+        result.wait_reaped,
+        result.wait_errors,
+        result.wait_blocks,
+        result.orphans_reaped,
+        result.output_match,
+        result.output_bytes,
+        result.frames_before,
+        result.frames_after,
+        result.frame_leak,
+        result.heap_before,
+        result.heap_after,
+        result.heap_leak,
+        result.alive,
+        result.cr3_restored,
+        result.invariants
+    );
+}
+
+fn check_phase8() -> (bool, bool) {
+    let result = user::run_phase8_tests();
+    print_phase8(&result);
+    (result.mem_ok, result.proc_ok)
+}
+
 fn check_gdt_tss() -> bool {
     match interrupts::init_gdt_tss() {
         Ok(info) => {
@@ -1009,6 +1088,8 @@ fn kernel_main() -> ! {
     let mut user_init_ok = false;
     let mut user_elf_ok = false;
     let mut user_ok = false;
+    let mut phase8_mem_ok = false;
+    let mut phase8_proc_ok = false;
     let mut splash_stages = 0u32;
     if let (Some(map), Some(hhdm)) = (memmap, hhdm) {
         match PhysAllocator::init(hhdm, &map) {
@@ -1084,9 +1165,19 @@ fn kernel_main() -> ! {
                             if user_init_ok {
                                 user_elf_ok = check_user_elf();
                                 user_ok = check_user();
+                                if user_elf_ok && user_ok {
+                                    let (mem_ok, proc_ok) = check_phase8();
+                                    phase8_mem_ok = mem_ok;
+                                    phase8_proc_ok = proc_ok;
+                                } else {
+                                    kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=user");
+                                    kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=user");
+                                }
                             } else {
                                 kprintln!("RUSTYOS_KERNEL_USER_ELF ok=false reason=user-init");
                                 kprintln!("RUSTYOS_KERNEL_USER ok=false reason=user-init");
+                                kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=user-init");
+                                kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=user-init");
                             }
                         }
                         if display_ok {
@@ -1096,6 +1187,16 @@ fn kernel_main() -> ! {
                                 "User mode check failed"
                             };
                             if splash::draw(95, stage).drawn {
+                                splash_stages += 1;
+                            }
+                        }
+                        if display_ok {
+                            let stage = if phase8_mem_ok && phase8_proc_ok {
+                                "User memory and processes ready"
+                            } else {
+                                "User memory check failed"
+                            };
+                            if splash::draw(97, stage).drawn {
                                 splash_stages += 1;
                             }
                         }
@@ -1125,7 +1226,9 @@ fn kernel_main() -> ! {
             && preempt_ok
             && user_init_ok
             && user_elf_ok
-            && user_ok;
+            && user_ok
+            && phase8_mem_ok
+            && phase8_proc_ok;
         let stage = if checks_ok {
             "Boot checks passed"
         } else {
@@ -1135,7 +1238,7 @@ fn kernel_main() -> ! {
         if info.drawn {
             splash_stages += 1;
         }
-        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 6 && checks_ok;
+        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 7 && checks_ok;
         kprintln!(
             "RUSTYOS_KERNEL_SPLASH ok={} stages={} progress={} width={} height={} logo={} wordmark={} bar={} footer={} stage=\"{}\"",
             splash_ok,
@@ -1169,6 +1272,8 @@ fn kernel_main() -> ! {
         && user_init_ok
         && user_elf_ok
         && user_ok
+        && phase8_mem_ok
+        && phase8_proc_ok
         && splash_ok;
     #[cfg(rustyos_fatal_fault_test)]
     if ok {

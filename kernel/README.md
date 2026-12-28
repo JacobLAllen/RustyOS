@@ -1,4 +1,4 @@
-# RustyOS custom kernel (phase 7)
+# RustyOS custom kernel (phase 8)
 
 This folder is an experimental, freestanding Rust kernel. It is a separate
 Cargo workspace and does not replace the Linux-based RustyOS desktop image.
@@ -81,9 +81,9 @@ screens:
   white "R" and ice dot, the "RustyOS" wordmark, a caption, a staged progress
   bar, and a footer. It is drawn at progress 35 after memory and display, at
   55 after the heap and lock checks, at 80 after interrupts and timer, at 90
-  after thread and scheduler checks, at 95 after user-mode checks, and at 100
-  with "Boot checks passed" before the final boot marker. The 100% splash is
-  the screen left on halt.
+  after thread and scheduler checks, at 95 after user-mode checks, at 97 after
+  user memory and process checks, and at 100 with "Boot checks passed" before
+  the final boot marker. The 100% splash is the screen left on halt.
 - Unrecoverable CPU exceptions and Rust panics draw a panic screen before the
   serial panic marker and halt: a dark maroon gradient, a red top band, the
   "KERNEL PANIC" title, and console text with the fault details and a
@@ -252,16 +252,16 @@ static ELF program loader:
   Each segment is mapped RX, read-only NX, or writable NX according to its
   flags; file bytes are copied through the HHDM, BSS is left zeroed, and any
   error destroys the new address space and all frames it allocated.
-- Five small static user programs are embedded in the kernel: `hello`,
-  `fault_read`, `fault_priv`, `fault_write`, and `fault_kernel`. `build.rs`
-  builds each from `kernel/user/*.rs` with `rustc`, `rust-lld`, and the shared
+- The phase 7 static user programs are `hello`, `fault_read`, `fault_priv`,
+  `fault_write`, and `fault_kernel`. `build.rs` builds each from
+  `kernel/user/*.rs` with `rustc`, `rust-lld`, and the shared
   `kernel/user/user.ld` linker script.
 - CPU faults raised in ring 3 (CS RPL 3) are routed to the user fault handler
   instead of the kernel panic path. The handler prints
   `RUSTYOS_KERNEL_USER_FAULT` with the PID, vector, name, error code, RIP, CS,
   RFLAGS, CR2, RSP, and fault exit code, then ends only that process with exit
   code `0xfa000000 | vector`. Kernel faults still panic as before.
-- User mode self-tests check 24 malformed ELF cases, acceptance of an extra
+- User mode self-tests check 25 malformed ELF cases, acceptance of an extra
   non-load program header, user page permissions, writable-executable user
   mapping rejection, user stack pages and the unmapped guard page, same-address
   isolation between two loaded processes, and complete frame cleanup. They run three copies of `hello` (one alone and two concurrently),
@@ -281,8 +281,53 @@ static ELF program loader:
   `RUSTYOS_KERNEL_USER_ELF` reports loader validation, permissions, isolation,
   and frame cleanup; each `RUSTYOS_KERNEL_USER_FAULT` reports one fault; and
   `RUSTYOS_KERNEL_USER` summarizes the hello and fault test results. The splash
-  has six stages, adding stage 95 ("User mode ready" or "User mode check
-  failed") before the 100% "Boot checks passed" screen.
+  adds stage 95 ("User mode ready" or "User mode check failed") before the
+  100% "Boot checks passed" screen.
+
+Phase 8 adds user memory calls, process creation from ELF files, `exec`, and
+`wait`/reap:
+
+- New system calls: 5 `mmap(addr, len, prot)`, 6 `brk(new_break)`, 7
+  `unmap(addr, len)`, 8 `mprotect(addr, len, prot)`, 9 `spawn(name_ptr, len)`,
+  10 `exec(name_ptr, len)`, and 11 `wait(pid, status_ptr)`. New errors are `-6`
+  no memory, `-7` not found, `-8` bad range, and `-9` permission. Protection
+  bits are read 1, write 2, and execute 4; read is required, and writable
+  executable mappings are rejected by one central check on every call.
+- User address layout: images end below `0x2000_0000`, the heap break starts
+  after the image and stops below `0x3000_0000`, and the mmap arena is
+  `0x4000_0000..0x5000_0000`. A zero mmap hint finds a free range; a nonzero
+  page-aligned hint must fit in the arena. Limits are 1024 pages per break or
+  mmap call and 1024 mapped mmap pages per process.
+- The ELF loader reports each image end and rejects segments outside the image
+  area. `kernel/src/files.rs` embeds 13 named static ELF programs built by
+  `build.rs`; `spawn` and `exec` look up exact names in that table because
+  there is no file system yet.
+- `spawn` creates a child process with a fresh address space and stack and
+  records its parent PID. `wait` validates that the target is a child, checks
+  the status pointer first, blocks through the scheduler join path until the
+  child exits, writes the 64-bit exit code, and reaps the child. When a parent
+  exits or faults, the kernel detaches and reaps all of its descendants,
+  including their page tables and stacks. `exec`
+  replaces the current image with a new ELF, stack, address space, and thread
+  metadata, resets the ring-3 entry frame, switches CR3, and frees the old
+  page tables.
+- Phase 8 self-tests run `memtest` (exit code `0x800d`), cover brk growth and
+  shrink, mmap hints, unmap, mprotect, invalid ranges, bad protections, and
+  writable-executable rejection. Two faulting programs, `fault_unmap` and
+  `fault_mprotect` (PIDs 8 and 9), check a ring-3 read fault and write fault in
+  the mmap arena, both with CR2 `0x4000_0000`. `exec_start` replaces itself
+  with `exec_target` (exit code `0x810d`); `spawn_parent` spawns `wait_slow`
+  (exit code `0x8202`) and `wait_child` (exit code `0x8201`), blocks in wait,
+  reaps both, leaves one unwaited `wait_child` child, and exits `0x8a5e`; the
+  kernel must reap that orphan when the parent exits. The exec and spawn tests
+  print `exec ok` and `spawn wait ok` (22 bytes total). Frame and heap usage
+  return to baseline, two threads remain, and the scheduler invariants hold.
+- New serial markers: `RUSTYOS_KERNEL_USER_MEM` reports memory call counts,
+  rejection counts, the two new faults, caps, and layout constants;
+  `RUSTYOS_KERNEL_USER_PROC` reports file-table and process results, `exec`,
+  `spawn`, `wait`, orphan reaping, output length, cleanup, and invariants. The splash has seven
+  stages, adding stage 97 ("User memory and processes ready" or "User memory
+  and process check failed") before the 100% screen.
 
 It has no device drivers, file system, or compatibility layers yet. Those
 come in later phases.
@@ -352,16 +397,17 @@ sleep/wake delta, idle execution, full table capacity 14, slot reuse, stack
 alignment, guards, the guard-corruption probe, zero leaked heap bytes, and
 two live threads), the timer
 preemption marker (two workers, 4 ticks each, at least 4 preemptions, zero
-yields, quiet idle thread), the user init, ELF validation, user fault, and
-user mode markers (three hello processes, 15 writes, four ring-3 faults,
-restored frames and heap, two live threads), the splash marker with six
-stages and "Boot checks passed", the fatal double-fault crash screen and panic path, the Rust
+yields, quiet idle thread), the user init, ELF validation, user fault, user
+mode, user memory, and user process markers (three hello processes, 15
+writes, six ring-3 faults, memory and process results, restored frames and
+heap, two live threads), the splash marker with seven stages and "Boot checks
+passed", the fatal double-fault crash screen and panic path, the Rust
 panic screen path, and all three screenshots. Run
 `node tests/qemu-kernel-boot.mjs --self-test` to check that the marker check
 rejects missing markers, failed checks, bad display, console, heap, lock,
-scheduler, preemption, user mode, ELF loader, user fault, splash, or crash
-screen results, bad PMM, paging, GDT/TSS, interrupt, register, timer, and
-fault diagnostics results, and that
+scheduler, preemption, user mode, user memory, user process, ELF loader, user
+fault, splash, or crash screen results, bad PMM, paging, GDT/TSS, interrupt,
+register, timer, and fault diagnostics results, and that
 the screenshot checks reject wrong
 sizes, blank or uniform images, missing colors, inverted gradients, and
 splash and panic images swapped for each other. Console geometry is accepted

@@ -60,6 +60,35 @@ const MIN_PREEMPTIONS: u64 = 4;
 /// Kernel thread entry point: takes one argument and returns an exit code.
 pub type ThreadEntry = fn(usize) -> usize;
 
+/// User memory layout stored with a user thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct UserMemory {
+    pub brk_base: u64,
+    pub brk_current: u64,
+    pub mmap_next: u64,
+    pub mmap_pages: u64,
+}
+
+impl UserMemory {
+    pub const EMPTY: Self = Self {
+        brk_base: 0,
+        brk_current: 0,
+        mmap_next: 0,
+        mmap_pages: 0,
+    };
+
+    fn valid(&self) -> bool {
+        self.brk_base != 0
+            && self.brk_base.is_multiple_of(crate::memory::PAGE_SIZE)
+            && self.brk_current >= self.brk_base
+            && self.brk_current <= paging::USER_HEAP_LIMIT
+            && self.mmap_next >= paging::USER_MMAP_BASE
+            && self.mmap_next <= paging::USER_MMAP_LIMIT
+            && self.mmap_pages
+                <= (paging::USER_MMAP_LIMIT - paging::USER_MMAP_BASE) / crate::memory::PAGE_SIZE
+    }
+}
+
 /// Stable thread identifier: slot index plus generation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ThreadId(u32);
@@ -113,6 +142,8 @@ struct Thread {
     pending: PendingOp,
     pml4: u64,
     pid: u64,
+    parent_pid: u64,
+    memory: UserMemory,
 }
 
 impl Thread {
@@ -131,6 +162,8 @@ impl Thread {
             pending: PendingOp::None,
             pml4: 0,
             pid: 0,
+            parent_pid: 0,
+            memory: UserMemory::EMPTY,
         }
     }
 }
@@ -151,6 +184,7 @@ struct Scheduler {
     blocks: u64,
     guard_checks: u64,
     guard_errors: u64,
+    orphans_reaped: u64,
 }
 
 impl Scheduler {
@@ -171,6 +205,7 @@ impl Scheduler {
             blocks: 0,
             guard_checks: 0,
             guard_errors: 0,
+            orphans_reaped: 0,
         }
     }
 }
@@ -416,11 +451,14 @@ fn validate(sched: &Scheduler) -> bool {
         if thread.pml4 != 0
             && (!thread.pml4.is_multiple_of(crate::memory::PAGE_SIZE)
                 || thread.pid == 0
-                || thread.pml4 == paging::kernel_root())
+                || thread.pml4 == paging::kernel_root()
+                || !thread.memory.valid())
         {
             return false;
         }
-        if thread.pml4 == 0 && thread.pid != 0 {
+        if thread.pml4 == 0
+            && (thread.pid != 0 || thread.parent_pid != 0 || thread.memory != UserMemory::EMPTY)
+        {
             return false;
         }
     }
@@ -441,6 +479,11 @@ fn alive_count() -> u32 {
 /// Number of live thread slots, including main, idle, and user processes.
 pub fn alive_threads() -> u32 {
     alive_count()
+}
+
+/// Number of descendant processes reaped because their parent exited.
+pub fn orphan_reaps() -> u64 {
+    SCHED.lock().orphans_reaped
 }
 
 /// True when the scheduler invariants hold for the current state.
@@ -562,6 +605,8 @@ pub fn spawn(entry: ThreadEntry, arg: usize) -> Result<ThreadId, &'static str> {
         pending: PendingOp::None,
         pml4: 0,
         pid: 0,
+        parent_pid: 0,
+        memory: UserMemory::EMPTY,
     };
     sched.spawns += 1;
     Ok(ThreadId::new(slot, generation))
@@ -576,12 +621,20 @@ pub fn spawn_user(
     user_stack: u64,
     pml4: u64,
     pid: u64,
+    parent_pid: u64,
+    memory: UserMemory,
 ) -> Result<ThreadId, &'static str> {
     if !scheduler_initialized() {
         return Err("scheduler-not-initialized");
     }
     if pml4 == 0 || !pml4.is_multiple_of(crate::memory::PAGE_SIZE) || pid == 0 {
         return Err("bad-user-process");
+    }
+    if !memory.valid() {
+        return Err("bad-user-memory");
+    }
+    if parent_pid == pid {
+        return Err("bad-parent-pid");
     }
     if entry == 0 || entry >= paging::USER_TOP || user_stack == 0 || user_stack >= paging::USER_TOP
     {
@@ -631,6 +684,8 @@ pub fn spawn_user(
         pending: PendingOp::None,
         pml4,
         pid,
+        parent_pid,
+        memory,
     };
     sched.spawns += 1;
     Ok(ThreadId::new(slot, generation))
@@ -656,6 +711,83 @@ fn wake_joiners(sched: &mut Scheduler, exited: usize) {
         if thread.state == ThreadState::Blocked && thread.waiting_for == target {
             thread.state = ThreadState::Ready;
             thread.waiting_for = 0;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OrphanResources {
+    stack_base: u64,
+    stack_owned: bool,
+    pml4: u64,
+}
+
+const NO_ORPHAN: OrphanResources = OrphanResources {
+    stack_base: 0,
+    stack_owned: false,
+    pml4: 0,
+};
+
+/// Detach all descendants of the exiting thread `current` while the scheduler
+/// lock is held. The caller must release the returned resources after it drops
+/// the lock. Orphaned children are reaped instead of being left with no
+/// parent that can wait for them.
+fn detach_orphans(
+    sched: &mut Scheduler,
+    current: usize,
+) -> ([OrphanResources; MAX_THREADS], usize) {
+    let mut resources = [NO_ORPHAN; MAX_THREADS];
+    let mut count = 0usize;
+    let parent_pid = sched.threads[current].pid;
+    if parent_pid == 0 {
+        return (resources, count);
+    }
+    let mut parents = [0u64; MAX_THREADS + 1];
+    let mut parent_count = 1usize;
+    parents[0] = parent_pid;
+    let mut cursor = 0usize;
+    while cursor < parent_count {
+        let target = parents[cursor];
+        cursor += 1;
+        for slot in 0..MAX_THREADS {
+            if slot == current {
+                continue;
+            }
+            let thread = sched.threads[slot];
+            if thread.state == ThreadState::Unused
+                || thread.pml4 == 0
+                || thread.parent_pid != target
+            {
+                continue;
+            }
+            if parent_count < MAX_THREADS + 1 {
+                parents[parent_count] = thread.pid;
+                parent_count += 1;
+            }
+            wake_joiners(sched, slot);
+            sched.threads[slot] = Thread::unused();
+            sched.threads[slot].generation = thread.generation;
+            resources[count] = OrphanResources {
+                stack_base: thread.stack_base,
+                stack_owned: thread.stack_owned,
+                pml4: thread.pml4,
+            };
+            count += 1;
+            sched.orphans_reaped += 1;
+        }
+    }
+    (resources, count)
+}
+
+fn release_orphans(resources: [OrphanResources; MAX_THREADS], count: usize) {
+    for item in resources.iter().take(count) {
+        if item.stack_owned {
+            free_stack(item.stack_base);
+        }
+        if item.pml4 != 0 {
+            // SAFETY: The orphaned user thread is not current and its slot is
+            // already unused, so its page tables are not active.
+            let _ = paging::destroy_user_tables(item.pml4);
         }
     }
 }
@@ -728,7 +860,7 @@ pub fn sleep(ticks: u64) -> Result<(), &'static str> {
 
 /// End the current thread with an exit code. Does not return.
 pub fn exit(code: usize) -> ! {
-    {
+    let (resources, orphans) = {
         let mut sched = SCHED.lock();
         let current = sched.current;
         sched.threads[current].state = ThreadState::Exited;
@@ -737,7 +869,9 @@ pub fn exit(code: usize) -> ! {
         sched.threads[current].wake_tick = 0;
         sched.exits += 1;
         wake_joiners(&mut sched, current);
-    }
+        detach_orphans(&mut sched, current)
+    };
+    release_orphans(resources, orphans);
     yield_interrupt();
     loop {
         yield_interrupt();
@@ -907,6 +1041,8 @@ pub fn exit_from_handler(frame: *mut TrapFrame, code: usize) -> *mut TrapFrame {
         return frame;
     }
     let current = sched.current;
+    let mut resources = [NO_ORPHAN; MAX_THREADS];
+    let mut orphans = 0usize;
     if sched.threads[current].state == ThreadState::Running {
         sched.threads[current].state = ThreadState::Exited;
         sched.threads[current].exit_code = code;
@@ -914,9 +1050,11 @@ pub fn exit_from_handler(frame: *mut TrapFrame, code: usize) -> *mut TrapFrame {
         sched.threads[current].wake_tick = 0;
         sched.exits += 1;
         wake_joiners(&mut sched, current);
+        (resources, orphans) = detach_orphans(&mut sched, current);
     }
     let next_frame = switch_from(&mut sched, current, frame, SwitchKind::Block);
     drop(sched);
+    release_orphans(resources, orphans);
     next_frame
 }
 
@@ -956,6 +1094,100 @@ pub fn current_user() -> Option<(u64, u64)> {
     } else {
         Some((thread.pml4, thread.pid))
     }
+}
+
+/// Memory layout of the current ring-3 process.
+pub fn current_user_memory() -> Option<UserMemory> {
+    let sched = SCHED.lock();
+    if !sched.initialized || sched.current >= MAX_THREADS {
+        return None;
+    }
+    let thread = &sched.threads[sched.current];
+    if thread.pml4 == 0 {
+        None
+    } else {
+        Some(thread.memory)
+    }
+}
+
+/// Save a new memory layout for the running user process.
+pub fn update_current_memory(memory: UserMemory) -> Result<(), &'static str> {
+    if !memory.valid() {
+        return Err("bad-user-memory");
+    }
+    let mut sched = SCHED.lock();
+    if !sched.initialized || sched.current >= MAX_THREADS {
+        return Err("scheduler-not-initialized");
+    }
+    let current = sched.current;
+    if sched.threads[current].pml4 == 0 {
+        return Err("not-user-thread");
+    }
+    sched.threads[current].memory = memory;
+    Ok(())
+}
+
+/// Find a live or exited child process by PID and verify its parent.
+pub fn find_user_child(parent_pid: u64, child_pid: u64) -> Result<ThreadId, &'static str> {
+    if parent_pid == 0 || child_pid == 0 {
+        return Err("no-such-child");
+    }
+    let sched = SCHED.lock();
+    if !sched.initialized {
+        return Err("scheduler-not-initialized");
+    }
+    for (slot, thread) in sched.threads.iter().enumerate() {
+        if thread.state != ThreadState::Unused
+            && thread.pml4 != 0
+            && thread.pid == child_pid
+            && thread.parent_pid == parent_pid
+            && thread.generation != 0
+            && slot != sched.current
+        {
+            return Ok(ThreadId::new(slot, thread.generation));
+        }
+    }
+    Err("no-such-child")
+}
+
+/// True when the identified thread has exited and is waiting to be reaped.
+pub fn thread_exited(id: ThreadId) -> bool {
+    let slot = id.slot();
+    if slot >= MAX_THREADS {
+        return false;
+    }
+    let sched = SCHED.lock();
+    let thread = &sched.threads[slot];
+    thread.state == ThreadState::Exited && thread.generation == id.generation()
+}
+
+/// Replace the current user process image with a fresh address space and
+/// memory layout. The caller owns the old root frame afterwards and must free
+/// it after this function returns. Returns the old PML4 physical address.
+pub fn replace_current_user(pml4: u64, memory: UserMemory) -> Result<u64, &'static str> {
+    if pml4 == 0 || !pml4.is_multiple_of(crate::memory::PAGE_SIZE) || pml4 == paging::kernel_root()
+    {
+        return Err("bad-user-process");
+    }
+    if !memory.valid() {
+        return Err("bad-user-memory");
+    }
+    let mut sched = SCHED.lock();
+    if !sched.initialized || sched.current >= MAX_THREADS {
+        return Err("scheduler-not-initialized");
+    }
+    let current = sched.current;
+    let old_root = sched.threads[current].pml4;
+    if old_root == 0 {
+        return Err("not-user-thread");
+    }
+    if old_root == pml4 {
+        return Err("same-user-root");
+    }
+    paging::switch_cr3(pml4)?;
+    sched.threads[current].pml4 = pml4;
+    sched.threads[current].memory = memory;
+    Ok(old_root)
 }
 
 /// Software interrupt hook (vector 48). Applies a pending sleep or join
