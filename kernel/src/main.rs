@@ -23,6 +23,7 @@ macro_rules! kprintln {
 }
 
 mod console;
+mod elf;
 mod font;
 mod graphics;
 mod heap;
@@ -37,6 +38,7 @@ mod serial;
 mod splash;
 mod sync;
 mod timer;
+mod user;
 
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
@@ -684,24 +686,134 @@ fn check_scheduler_preempt() -> bool {
     ok
 }
 
+fn check_user_init() -> bool {
+    let info = user::init_info();
+    let ok = info.max_processes == scheduler::MAX_THREADS - 2
+        && info.max_processes > 0
+        && info.user_code == 0x2b
+        && info.user_data == 0x33
+        && info.syscall_vector == 128
+        && info.stack_pages == 4
+        && info.stack_top == 0x0000_7fff_ffff_f000
+        && info.stack_top.is_multiple_of(4096)
+        && info.stack_guard == info.stack_top - (info.stack_pages + 1) * 4096;
+    kprintln!(
+        "RUSTYOS_KERNEL_USER_INIT ok={} max_processes={} user_code=0x{:x} user_data=0x{:x} syscall_vector={} stack_pages={} stack_top=0x{:x} stack_guard=0x{:x}",
+        ok,
+        info.max_processes,
+        info.user_code,
+        info.user_data,
+        info.syscall_vector,
+        info.stack_pages,
+        info.stack_top,
+        info.stack_guard
+    );
+    ok
+}
+
+fn check_user_elf() -> bool {
+    let result = user::run_elf_tests();
+    let ok = result.ok;
+    kprintln!(
+        "RUSTYOS_KERNEL_USER_ELF ok={} entry=0x{:x} segments={} rx_pages={} ro_pages={} rw_pages={} bss_bytes={} file_bytes={} permissions={} stack_mapping={} validation_cases={} validation_rejected={} header_ok={} isolation={} tables_freed={} frames_before={} frames_after={}",
+        ok,
+        result.entry,
+        result.segments,
+        result.rx_pages,
+        result.ro_pages,
+        result.rw_pages,
+        result.bss_bytes,
+        result.file_bytes,
+        result.permissions,
+        result.stack_mapping,
+        result.validation_cases,
+        result.validation_rejected,
+        result.header_ok,
+        result.isolation,
+        result.tables_freed,
+        result.frames_before,
+        result.frames_after
+    );
+    ok
+}
+
+fn check_user() -> bool {
+    let result = user::run_user_tests();
+    let ok = result.ok;
+    kprintln!(
+        "RUSTYOS_KERNEL_USER ok={} hello_code={} concurrent_a={} concurrent_b={} output_match={} output_bytes={} write_calls={} write_bytes={} zero_writes={} bad_pointer={} bad_fd={} bad_length={} bad_number={} yields={} sleeps={} getpids={} exits={} pids={} ring3_calls={} cr3_matches={} cr3_mismatches={} sleep_ticks={} faults={} read_vec={} read_error={} read_cr2=0x{:x} write_vec={} write_error={} write_cr2_ok={} priv_vec={} priv_error={} kernel_vec={} kernel_error={} kernel_cr2=0x{:x} user_fault_cs={} fault_names={} fault_codes={} frames_before={} frames_after={} frame_leak={} heap_before={} heap_after={} heap_leak={} alive={} cr3_restored={} invariants={}",
+        ok,
+        result.hello_code,
+        result.concurrent_a,
+        result.concurrent_b,
+        result.output_match,
+        result.output_bytes,
+        result.write_calls,
+        result.write_bytes,
+        result.zero_writes,
+        result.bad_pointer,
+        result.bad_fd,
+        result.bad_length,
+        result.bad_number,
+        result.yields,
+        result.sleeps,
+        result.getpids,
+        result.exits,
+        result.pids,
+        result.ring3_calls,
+        result.cr3_matches,
+        result.cr3_mismatches,
+        result.sleep_ticks,
+        result.faults,
+        result.read_vec,
+        result.read_error,
+        result.read_cr2,
+        result.write_vec,
+        result.write_error,
+        result.write_cr2_ok,
+        result.priv_vec,
+        result.priv_error,
+        result.kernel_vec,
+        result.kernel_error,
+        result.kernel_cr2,
+        result.user_fault_cs,
+        result.fault_names,
+        result.fault_codes,
+        result.frames_before,
+        result.frames_after,
+        result.frame_leak,
+        result.heap_before,
+        result.heap_after,
+        result.heap_leak,
+        result.alive,
+        result.cr3_restored,
+        result.invariants
+    );
+    ok
+}
+
 fn check_gdt_tss() -> bool {
     match interrupts::init_gdt_tss() {
         Ok(info) => {
-            let ok = info.gdt_limit == 39
+            let ok = info.gdt_limit == 55
                 && info.gdt_base != 0
                 && info.tss_base != 0
                 && info.ist1_top != 0
                 && info.cs == 0x08
-                && info.tr == 0x18;
+                && info.tr == 0x18
+                && info.user_cs == 0x2b
+                && info.user_data == 0x33;
             kprintln!(
-                "RUSTYOS_KERNEL_GDT_TSS ok={} gdt_limit={} gdt_base=0x{:x} tss_base=0x{:x} ist1_top=0x{:x} cs=0x{:x} tr=0x{:x}",
+                "RUSTYOS_KERNEL_GDT_TSS ok={} gdt_limit={} gdt_base=0x{:x} tss_base=0x{:x} ist1_top=0x{:x} cs=0x{:x} tr=0x{:x} user_cs=0x{:x} user_data=0x{:x}",
                 ok,
                 info.gdt_limit,
                 info.gdt_base,
                 info.tss_base,
                 info.ist1_top,
                 info.cs,
-                info.tr
+                info.tr,
+                info.user_cs,
+                info.user_data
             );
             ok
         }
@@ -716,18 +828,22 @@ fn check_idt() -> bool {
     match interrupts::init_idt() {
         Ok(info) => {
             let ok = info.entries == 256
-                && info.handlers == 49
+                && info.handlers == 50
                 && info.limit == 4095
                 && info.base != 0
-                && info.cs == 0x08;
+                && info.cs == 0x08
+                && info.syscall_vector == 128
+                && info.syscall_dpl == 3;
             kprintln!(
-                "RUSTYOS_KERNEL_IDT ok={} entries={} handlers={} limit={} base=0x{:x} cs=0x{:x}",
+                "RUSTYOS_KERNEL_IDT ok={} entries={} handlers={} limit={} base=0x{:x} cs=0x{:x} syscall_vector={} syscall_dpl={}",
                 ok,
                 info.entries,
                 info.handlers,
                 info.limit,
                 info.base,
-                info.cs
+                info.cs,
+                info.syscall_vector,
+                info.syscall_dpl
             );
             ok
         }
@@ -890,6 +1006,9 @@ fn kernel_main() -> ! {
     let mut sched_init_ok = false;
     let mut sched_ok = false;
     let mut preempt_ok = false;
+    let mut user_init_ok = false;
+    let mut user_elf_ok = false;
+    let mut user_ok = false;
     let mut splash_stages = 0u32;
     if let (Some(map), Some(hhdm)) = (memmap, hhdm) {
         match PhysAllocator::init(hhdm, &map) {
@@ -960,6 +1079,26 @@ fn kernel_main() -> ! {
                                 splash_stages += 1;
                             }
                         }
+                        if sched_init_ok && sched_ok && preempt_ok {
+                            user_init_ok = check_user_init();
+                            if user_init_ok {
+                                user_elf_ok = check_user_elf();
+                                user_ok = check_user();
+                            } else {
+                                kprintln!("RUSTYOS_KERNEL_USER_ELF ok=false reason=user-init");
+                                kprintln!("RUSTYOS_KERNEL_USER ok=false reason=user-init");
+                            }
+                        }
+                        if display_ok {
+                            let stage = if user_init_ok && user_elf_ok && user_ok {
+                                "User mode ready"
+                            } else {
+                                "User mode check failed"
+                            };
+                            if splash::draw(95, stage).drawn {
+                                splash_stages += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -983,7 +1122,10 @@ fn kernel_main() -> ! {
             && sync_irq_ok
             && sched_init_ok
             && sched_ok
-            && preempt_ok;
+            && preempt_ok
+            && user_init_ok
+            && user_elf_ok
+            && user_ok;
         let stage = if checks_ok {
             "Boot checks passed"
         } else {
@@ -993,7 +1135,7 @@ fn kernel_main() -> ! {
         if info.drawn {
             splash_stages += 1;
         }
-        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 5 && checks_ok;
+        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 6 && checks_ok;
         kprintln!(
             "RUSTYOS_KERNEL_SPLASH ok={} stages={} progress={} width={} height={} logo={} wordmark={} bar={} footer={} stage=\"{}\"",
             splash_ok,
@@ -1024,6 +1166,9 @@ fn kernel_main() -> ! {
         && sched_init_ok
         && sched_ok
         && preempt_ok
+        && user_init_ok
+        && user_elf_ok
+        && user_ok
         && splash_ok;
     #[cfg(rustyos_fatal_fault_test)]
     if ok {

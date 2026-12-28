@@ -20,8 +20,14 @@ use crate::timer;
 pub const EXCEPTION_COUNT: usize = 32;
 /// Number of remapped PIC IRQ vectors with stubs.
 pub const IRQ_COUNT: usize = 16;
-/// Total vectors installed in the IDT, including the scheduler yield gate.
-pub const HANDLER_COUNT: usize = EXCEPTION_COUNT + IRQ_COUNT + 1;
+/// Vector used by kernel threads for yield, sleep, join, and exit.
+const YIELD_GATE_VECTOR: usize = 48;
+/// Vector used by ring-3 programs for system calls.
+pub const SYSCALL_VECTOR: usize = 128;
+/// Handlers for exceptions, IRQs, and the kernel yield gate.
+const CORE_HANDLER_COUNT: usize = EXCEPTION_COUNT + IRQ_COUNT + 1;
+/// Total vectors installed in the IDT, including the user system call gate.
+pub const HANDLER_COUNT: usize = CORE_HANDLER_COUNT + 1;
 const IDT_ENTRIES: usize = 256;
 const IDT_LIMIT: u16 = (IDT_ENTRIES * 16 - 1) as u16;
 
@@ -33,15 +39,23 @@ const FAULT_PROBE_ADDRESS: u64 = 0x1000;
 pub const GDT_CODE_SELECTOR: u16 = 0x08;
 /// Selector for the 64-bit kernel data segment.
 pub const GDT_DATA_SELECTOR: u16 = 0x10;
+/// Selector for the 64-bit user code segment (GDT entry 5, ring 3).
+pub const USER_CODE_SELECTOR: u16 = 0x2b;
+/// Selector for the 64-bit user data segment (GDT entry 6, ring 3).
+pub const USER_DATA_SELECTOR: u16 = 0x33;
 const GDT_TSS_SELECTOR: u16 = 0x18;
 const INITIAL_THREAD_RFLAGS: u64 = 0x202;
-const GDT_ENTRIES: usize = 5;
+const GDT_ENTRIES: usize = 7;
 const DOUBLE_FAULT_IST: u8 = 1;
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
 
 const IDT_INTERRUPT_GATE: u8 = 0x8e; // Present, DPL 0, 64-bit interrupt gate.
+const IDT_USER_INTERRUPT_GATE: u8 = 0xee; // Present, DPL 3, 64-bit interrupt gate.
 
-const _: () = assert!(HANDLER_COUNT == 49);
+const _: () = assert!(HANDLER_COUNT == 50);
+const _: () = assert!(CORE_HANDLER_COUNT == 49);
+const _: () = assert!(YIELD_GATE_VECTOR == 48);
+const _: () = assert!(USER_CODE_SELECTOR == 0x2b && USER_DATA_SELECTOR == 0x33);
 
 global_asm!(
     r#"
@@ -114,6 +128,7 @@ RUSTYOS_ISR_NOERR 45
 RUSTYOS_ISR_NOERR 46
 RUSTYOS_ISR_NOERR 47
 RUSTYOS_ISR_NOERR 48
+RUSTYOS_ISR_NOERR 128
 
 .p2align 4
 .global rustyos_isr_common
@@ -275,12 +290,12 @@ impl IdtEntry {
         zero: 0,
     };
 
-    fn interrupt_gate(handler: u64, selector: u16, ist: u8) -> Self {
+    fn gate(handler: u64, selector: u16, ist: u8, type_attr: u8) -> Self {
         Self {
             offset_low: handler as u16,
             selector,
             ist: ist & 0x7,
-            type_attr: IDT_INTERRUPT_GATE,
+            type_attr,
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
             zero: 0,
@@ -316,6 +331,8 @@ struct Tss {
     reserved3: u16,
     iomap_base: u16,
 }
+
+const _: () = assert!(core::mem::offset_of!(Tss, rsp0) == 4);
 
 impl Tss {
     const ZERO: Self = Self {
@@ -388,7 +405,8 @@ const _: () = assert!(GDT_CODE_SELECTOR == 0x08 && GDT_DATA_SELECTOR == 0x10);
 
 extern "C" {
     #[link_name = "rustyos_isr_stub_table"]
-    static ISR_STUB_TABLE: [u64; HANDLER_COUNT];
+    static ISR_STUB_TABLE: [u64; CORE_HANDLER_COUNT];
+    fn rustyos_isr_stub_128();
     fn rustyos_load_gdt_tss(pointer: *const DescriptorTablePointer);
     fn rustyos_fault_probe();
     fn rustyos_fault_recovery();
@@ -413,6 +431,8 @@ pub struct GdtTssInfo {
     pub ist1_top: u64,
     pub cs: u16,
     pub tr: u16,
+    pub user_cs: u16,
+    pub user_data: u16,
 }
 
 /// Installed IDT details reported after table load.
@@ -422,6 +442,8 @@ pub struct IdtInfo {
     pub limit: u16,
     pub base: u64,
     pub cs: u16,
+    pub syscall_vector: usize,
+    pub syscall_dpl: u8,
 }
 
 /// Verified diagnostics captured from the controlled page fault.
@@ -561,10 +583,12 @@ pub fn init_gdt_tss() -> Result<GdtTssInfo, &'static str> {
         gdt_descriptor(0, 0x000f_ffff, 0x92, 0xc), // 64-bit kernel data.
         gdt_descriptor(tss_base, tss_limit, 0x89, 0x0), // Available 64-bit TSS.
         tss_base >> 32,
+        gdt_descriptor(0, 0x000f_ffff, 0xfa, 0xa), // 64-bit user code, DPL 3.
+        gdt_descriptor(0, 0x000f_ffff, 0xf2, 0xc), // 64-bit user data, DPL 3.
     ];
     let gdt = core::ptr::addr_of_mut!(GDT) as *mut u64;
     for (index, entry) in entries.iter().enumerate() {
-        // SAFETY: `index` is within the static 5-entry GDT array.
+        // SAFETY: `index` is within the static 7-entry GDT array.
         unsafe {
             core::ptr::write_volatile(gdt.add(index), *entry);
         }
@@ -599,7 +623,21 @@ pub fn init_gdt_tss() -> Result<GdtTssInfo, &'static str> {
         ist1_top: stack_top,
         cs,
         tr,
+        user_cs: USER_CODE_SELECTOR,
+        user_data: USER_DATA_SELECTOR,
     })
+}
+
+/// Set the kernel stack used by ring-3 to ring-0 interrupt and system call
+/// entries (TSS.RSP0).
+pub fn set_kernel_stack(top: u64) {
+    let tss = core::ptr::addr_of_mut!(TSS) as *mut u8;
+    // SAFETY: TSS is 16-byte aligned kernel BSS and RSP0 is at offset 4 in
+    // the packed 64-bit TSS layout. Interrupts are disabled by the caller
+    // while the scheduler switches stacks.
+    unsafe {
+        core::ptr::write_unaligned(tss.add(4) as *mut u64, top);
+    }
 }
 
 /// Build and load the IDT with vector 8 on IST1, then confirm the IDTR.
@@ -611,8 +649,8 @@ pub fn init_idt() -> Result<IdtInfo, &'static str> {
     let table = core::ptr::addr_of!(ISR_STUB_TABLE) as *const u64;
     let idt = core::ptr::addr_of_mut!(IDT) as *mut IdtEntry;
     for vector in 0..IDT_ENTRIES {
-        let entry = if vector < HANDLER_COUNT {
-            // SAFETY: The stub table has HANDLER_COUNT entries in rodata.
+        let entry = if vector < CORE_HANDLER_COUNT {
+            // SAFETY: The stub table has CORE_HANDLER_COUNT entries in rodata.
             let handler = unsafe { core::ptr::read_volatile(table.add(vector)) };
             if handler == 0 {
                 return Err("null-handler");
@@ -622,7 +660,10 @@ pub fn init_idt() -> Result<IdtInfo, &'static str> {
             } else {
                 0
             };
-            IdtEntry::interrupt_gate(handler, cs, ist)
+            IdtEntry::gate(handler, cs, ist, IDT_INTERRUPT_GATE)
+        } else if vector == SYSCALL_VECTOR {
+            let handler = rustyos_isr_stub_128 as *const () as usize as u64;
+            IdtEntry::gate(handler, cs, 0, IDT_USER_INTERRUPT_GATE)
         } else {
             IdtEntry::ZERO
         };
@@ -649,6 +690,8 @@ pub fn init_idt() -> Result<IdtInfo, &'static str> {
         limit,
         base,
         cs,
+        syscall_vector: SYSCALL_VECTOR,
+        syscall_dpl: IDT_USER_INTERRUPT_GATE >> 5 & 0x3,
     })
 }
 
@@ -712,6 +755,71 @@ pub unsafe fn write_initial_thread_frame(
         rflags: INITIAL_THREAD_RFLAGS,
         rsp: stack_top - 8,
         ss: u64::from(GDT_DATA_SELECTOR),
+    };
+    // SAFETY: The caller guarantees both writes are inside a valid kernel
+    // stack and do not overlap.
+    unsafe {
+        core::ptr::write(frame_address as *mut TrapFrame, frame);
+        core::ptr::write((stack_top - 8) as *mut u64, 0);
+    }
+    Ok(())
+}
+
+/// Fill an interrupt frame that starts a ring-3 program at `entry` with
+/// `user_stack` in RSP and interrupts enabled.
+///
+/// # Safety
+///
+/// `frame_address` must point to writable memory for one `TrapFrame`, be
+/// aligned for `TrapFrame`, and must not overlap the return-address slot at
+/// `stack_top - 8`. `stack_top` must be 16-byte aligned and both the frame and
+/// the slot must lie inside a valid kernel stack. `entry` and `user_stack`
+/// must be mapped user addresses in the process that will run.
+pub unsafe fn write_initial_user_frame(
+    frame_address: u64,
+    stack_top: u64,
+    entry: u64,
+    user_stack: u64,
+) -> Result<(), &'static str> {
+    if user_stack == 0 || entry == 0 {
+        return Err("zero-user-address");
+    }
+    if !stack_top.is_multiple_of(16)
+        || stack_top < 8
+        || !frame_address.is_multiple_of(core::mem::align_of::<TrapFrame>() as u64)
+    {
+        return Err("frame-unaligned");
+    }
+    let Some(frame_end) = frame_address.checked_add(core::mem::size_of::<TrapFrame>() as u64)
+    else {
+        return Err("frame-overlap");
+    };
+    if frame_end > stack_top - 8 {
+        return Err("frame-overlap");
+    }
+    let frame = TrapFrame {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        r11: 0,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rdi: 0,
+        rsi: 0,
+        rbp: 0,
+        rbx: 0,
+        rdx: 0,
+        rcx: 0,
+        rax: 0,
+        vector: 0,
+        error_code: 0,
+        rip: entry,
+        cs: u64::from(USER_CODE_SELECTOR),
+        rflags: INITIAL_THREAD_RFLAGS,
+        rsp: user_stack,
+        ss: u64::from(USER_DATA_SELECTOR),
     };
     // SAFETY: The caller guarantees both writes are inside a valid kernel
     // stack and do not overlap.
@@ -794,6 +902,9 @@ pub unsafe extern "C" fn rustyos_isr_dispatch(frame: *mut TrapFrame) -> *mut Tra
     if vector == u64::from(crate::scheduler::YIELD_VECTOR) {
         return crate::scheduler::on_yield(frame);
     }
+    if vector == SYSCALL_VECTOR as u64 {
+        return crate::user::handle_syscall(frame);
+    }
     if vector > u64::from(timer::TIMER_VECTOR) && timer::is_irq_vector(vector) {
         timer::handle_other_irq(vector as u8);
         return frame;
@@ -822,6 +933,24 @@ fn handle_exception(frame: *mut TrapFrame) -> *mut TrapFrame {
     } else {
         0
     };
+    let name = exception_name(vector);
+    if cs & 3 == 3 {
+        // A ring-3 fault must stop only the current user process. The kernel
+        // stays alive and the user fault path prints its own marker.
+        return crate::user::handle_user_fault(
+            frame,
+            crate::user::UserFault {
+                vector,
+                name,
+                error_code,
+                rip,
+                cs,
+                rflags,
+                rsp,
+                cr2,
+            },
+        );
+    }
     // SAFETY: The dispatcher guarantees a valid non-null TrapFrame pointer;
     // these fields were saved by the assembly stub and restorer.
     let (rax, rbx, rcx, rdx) = unsafe { ((*frame).rax, (*frame).rbx, (*frame).rcx, (*frame).rdx) };
@@ -831,7 +960,6 @@ fn handle_exception(frame: *mut TrapFrame) -> *mut TrapFrame {
     let (r8, r9, r10, r11) = unsafe { ((*frame).r8, (*frame).r9, (*frame).r10, (*frame).r11) };
     // SAFETY: Same valid TrapFrame guarantee.
     let (r12, r13, r14, r15) = unsafe { ((*frame).r12, (*frame).r13, (*frame).r14, (*frame).r15) };
-    let name = exception_name(vector);
     let armed = vector == PAGE_FAULT_VECTOR
         && cr2 == FAULT_PROBE_ADDRESS
         && error_code == 0

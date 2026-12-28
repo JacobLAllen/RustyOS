@@ -367,7 +367,7 @@ crates/
   init/              rustyos-init: root PID 1 supervisor, uid 1001 display/input broker, sandboxed session, rustyos-run CLI
   image-builder/     pinned assets, MBR/FAT16 + ext4 target generator/check, initramfs/cpio, ISO9660/El Torito
   bench/             software render benchmark harness
-kernel/              experimental custom Rust kernel (phase 6 kernel threads and scheduler; separate workspace)
+kernel/              experimental custom Rust kernel (phase 7 user mode, per-process page tables, system calls, ELF loader; separate workspace)
 boot/limine/         Limine configuration
 image/build-iso.sh   one-command ISO build
 image/build-and-boot-vbox.sh  create and start a configured VirtualBox VM
@@ -386,7 +386,7 @@ rustyos-data.img     persistent-home seed (created by the build if absent; not t
 
 ## Documentation
 
-- [kernel/README.md](kernel/README.md) — experimental custom kernel phase 6 (kernel threads, preemptive round-robin scheduler, yield/sleep/join/exit, stacks and guards; the Linux desktop image is unchanged)
+- [kernel/README.md](kernel/README.md) — experimental custom kernel phase 7 (ring-3 user mode, per-process page tables, system calls, static ELF loader, user faults; the Linux desktop image is unchanged)
 - [docs/architecture.md](docs/architecture.md) — current boot, session, display, persistence, input, desktop, and rendering architecture
 - [docs/testing.md](docs/testing.md) — verified results, manual QEMU/VirtualBox commands, boot options, test scripts, and developer commands
 - [docs/reports/0.2-desktop-preview.md](docs/reports/0.2-desktop-preview.md) — earlier verified report and limits (2026-12-18, before display fallbacks)

@@ -4,6 +4,8 @@
 //! and the kernel image, then switches CR3. Page-table frames come from the
 //! physical allocator and are accessed through the HHDM.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::limine::{self, ExecutableInfo, MemoryMapTable};
 use crate::memory::{PhysAllocator, PAGE_SIZE};
 use crate::sync::SpinLock;
@@ -13,6 +15,7 @@ const PAGE_SIZE_1G: u64 = 1024 * 1024 * 1024;
 
 const FLAG_PRESENT: u64 = 1 << 0;
 const FLAG_WRITABLE: u64 = 1 << 1;
+const FLAG_USER: u64 = 1 << 2;
 const FLAG_HUGE: u64 = 1 << 7;
 const FLAG_NX: u64 = 1 << 63;
 
@@ -23,6 +26,22 @@ pub const FLAGS_READ_EXECUTE: u64 = 0;
 pub const FLAGS_READ_ONLY_NX: u64 = FLAG_NX;
 /// Writable, non-executable leaf mapping.
 pub const FLAGS_READ_WRITE_NX: u64 = FLAG_WRITABLE | FLAG_NX;
+/// User-accessible read-only, executable leaf mapping.
+pub const FLAGS_USER_RX: u64 = FLAG_USER;
+/// User-accessible read-only, non-executable leaf mapping.
+pub const FLAGS_USER_RO_NX: u64 = FLAG_USER | FLAG_NX;
+/// User-accessible writable, non-executable leaf mapping.
+pub const FLAGS_USER_RW_NX: u64 = FLAG_USER | FLAG_WRITABLE | FLAG_NX;
+/// Exclusive upper bound of the canonical lower (user) half.
+pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
+/// Top of the user stack mapping (exclusive).
+pub const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
+/// Number of 4 KiB pages mapped for a user stack.
+pub const USER_STACK_PAGES: u64 = 4;
+/// Lowest mapped user stack page.
+pub const USER_STACK_BASE: u64 = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+/// Unmapped guard page directly below the user stack.
+pub const USER_STACK_GUARD: u64 = USER_STACK_BASE - PAGE_SIZE;
 
 const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 const ADDR_MASK_2M: u64 = ADDR_MASK & !(PAGE_SIZE_2M - 1);
@@ -110,6 +129,14 @@ impl LeafInfo {
     }
 }
 
+/// Leaf translation for a user-accessible page.
+#[derive(Clone, Copy)]
+pub struct UserLeaf {
+    pub physical: u64,
+    pub writable: bool,
+    pub executable: bool,
+}
+
 /// Fresh 4-level page table rooted at a physical PML4 frame.
 pub struct PageTables {
     hhdm: u64,
@@ -182,8 +209,14 @@ impl PageTables {
         if !is_canonical(virtual_address) {
             return Err("non-canonical");
         }
-        if flags & !(FLAG_WRITABLE | FLAG_NX) != 0 {
+        if flags & !(FLAG_WRITABLE | FLAG_NX | FLAG_USER) != 0 {
             return Err("bad-flags");
+        }
+        if flags & FLAG_WRITABLE != 0 && flags & FLAG_NX == 0 {
+            return Err("wx-mapping");
+        }
+        if flags & FLAG_USER != 0 && virtual_address >= USER_TOP {
+            return Err("user-high-address");
         }
         if !phys.is_multiple_of(PAGE_SIZE) {
             return Err("unaligned-phys");
@@ -196,16 +229,21 @@ impl PageTables {
         allocator: &mut PhysAllocator,
         table: u64,
         index: usize,
+        user: bool,
     ) -> Result<(u64, bool), &'static str> {
         let entry = self.read_table_entry(table, index)?;
         if entry & FLAG_PRESENT != 0 {
             if entry & FLAG_HUGE != 0 {
                 return Err("unexpected-huge-page");
             }
+            if user && entry & FLAG_USER == 0 {
+                self.write_table_entry(table, index, entry | FLAG_USER)?;
+            }
             return Ok((entry & ADDR_MASK, false));
         }
         let next = allocator.alloc()?;
-        self.write_table_entry(table, index, next | FLAG_PRESENT | FLAG_WRITABLE)?;
+        let user_bit = if user { FLAG_USER } else { 0 };
+        self.write_table_entry(table, index, next | FLAG_PRESENT | FLAG_WRITABLE | user_bit)?;
         Ok((next, true))
     }
 
@@ -238,8 +276,9 @@ impl PageTables {
         let pdpt_slot = pdpt_index(virtual_address);
         let pd_slot = pd_index(virtual_address);
         let slot = pt_index(virtual_address);
-        let (pdpt, made_pdpt) = self.next_table_or_alloc(allocator, self.pml4, pml4_slot)?;
-        let (pd, made_pd) = match self.next_table_or_alloc(allocator, pdpt, pdpt_slot) {
+        let user = flags & FLAG_USER != 0;
+        let (pdpt, made_pdpt) = self.next_table_or_alloc(allocator, self.pml4, pml4_slot, user)?;
+        let (pd, made_pd) = match self.next_table_or_alloc(allocator, pdpt, pdpt_slot, user) {
             Ok(result) => result,
             Err(reason) => {
                 if made_pdpt {
@@ -248,7 +287,7 @@ impl PageTables {
                 return Err(reason);
             }
         };
-        let (pt, made_pt) = match self.next_table_or_alloc(allocator, pd, pd_slot) {
+        let (pt, made_pt) = match self.next_table_or_alloc(allocator, pd, pd_slot, user) {
             Ok(result) => result,
             Err(reason) => {
                 if made_pd {
@@ -298,6 +337,9 @@ impl PageTables {
         flags: u64,
     ) -> Result<(), &'static str> {
         Self::check_mapping_arguments(virtual_address, phys, flags)?;
+        if flags & FLAG_USER != 0 {
+            return Err("user-2m-unsupported");
+        }
         if !virtual_address.is_multiple_of(PAGE_SIZE_2M) || !phys.is_multiple_of(PAGE_SIZE_2M) {
             return Err("unaligned-2m");
         }
@@ -668,11 +710,276 @@ struct KernelMemory {
 }
 
 static KERNEL_MEMORY: SpinLock<Option<KernelMemory>> = SpinLock::new(None);
+static HHDM_BASE: AtomicU64 = AtomicU64::new(0);
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// Move the boot physical allocator and the active page tables into global
 /// state so later subsystems can reserve virtual space and map pages.
 pub fn install_memory(allocator: PhysAllocator, tables: PageTables) {
+    HHDM_BASE.store(allocator.hhdm(), Ordering::Release);
+    KERNEL_ROOT.store(tables.pml4(), Ordering::Release);
     *KERNEL_MEMORY.lock() = Some(KernelMemory { allocator, tables });
+}
+
+/// HHDM offset cached at memory installation.
+pub fn hhdm_base() -> u64 {
+    HHDM_BASE.load(Ordering::Acquire)
+}
+
+/// Physical address of the kernel PML4.
+pub fn kernel_root() -> u64 {
+    KERNEL_ROOT.load(Ordering::Acquire)
+}
+
+/// Load a PML4 physical frame into CR3. Loading CR3 flushes non-global TLB
+/// entries, so mapping changes in a newly loaded table hierarchy are seen.
+pub fn switch_cr3(root: u64) -> Result<(), &'static str> {
+    if root == 0 || !root.is_multiple_of(PAGE_SIZE) {
+        return Err("bad-root");
+    }
+    if PageTables::current_cr3() == root {
+        return Ok(());
+    }
+    // SAFETY: `root` is a page-aligned PML4 frame prepared by this module or
+    // the kernel boot path. The kernel remains mapped in every root.
+    unsafe {
+        core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+    }
+    Ok(())
+}
+
+/// Create an empty user PML4 and copy the kernel's upper-half entries into
+/// it, so kernel text, data, the heap, the HHDM, and the framebuffer stay
+/// mapped while the lower half is private to the new process.
+pub fn create_user_tables() -> Result<u64, &'static str> {
+    let mut guard = KERNEL_MEMORY.lock();
+    let memory = guard.as_mut().ok_or("memory-not-installed")?;
+    let hhdm = memory.allocator.hhdm();
+    let root = memory.allocator.alloc()?;
+    let source = (hhdm + memory.tables.pml4) as *const u64;
+    let destination = (hhdm + root) as *mut u64;
+    for index in 256..512 {
+        // SAFETY: Both PML4 frames are 4 KiB aligned RAM mapped through the
+        // HHDM, and `index` is inside the 512-entry table.
+        unsafe {
+            let entry = core::ptr::read_volatile(source.add(index));
+            core::ptr::write_volatile(destination.add(index), entry);
+        }
+    }
+    Ok(root)
+}
+
+/// Allocate one physical frame, map it into user page tables `root` at
+/// `virtual_address`, and return the frame. The mapping is flushed when
+/// `root` is the active CR3; otherwise the next CR3 load sees it.
+pub fn map_user_page(root: u64, virtual_address: u64, flags: u64) -> Result<u64, &'static str> {
+    if root == 0 || !root.is_multiple_of(PAGE_SIZE) {
+        return Err("bad-root");
+    }
+    if flags & FLAG_USER == 0 {
+        return Err("not-user-page");
+    }
+    if flags & FLAG_WRITABLE != 0 && flags & FLAG_NX == 0 {
+        return Err("wx-user-page");
+    }
+    if flags & !(FLAG_USER | FLAG_WRITABLE | FLAG_NX) != 0 {
+        return Err("bad-user-flags");
+    }
+    let mut guard = KERNEL_MEMORY.lock();
+    let memory = guard.as_mut().ok_or("memory-not-installed")?;
+    let hhdm = memory.allocator.hhdm();
+    let frame = memory.allocator.alloc()?;
+    let mut tables = PageTables {
+        hhdm,
+        pml4: root,
+        mapped_2m: 0,
+        mapped_4k: 0,
+    };
+    if let Err(reason) = tables.map_4k(&mut memory.allocator, virtual_address, frame, flags) {
+        // SAFETY: `frame` was just allocated and `map_4k` failed before
+        // installing it in a leaf entry.
+        unsafe {
+            memory.allocator.free(frame)?;
+        }
+        return Err(reason);
+    }
+    if PageTables::current_cr3() == root {
+        tables.flush_tlb();
+    }
+    Ok(frame)
+}
+
+/// Free every user page, page-table frame, and the PML4 frame of an inactive
+/// user address space. Returns the number of frames returned to the allocator.
+pub fn destroy_user_tables(root: u64) -> Result<u64, &'static str> {
+    if root == 0 || !root.is_multiple_of(PAGE_SIZE) {
+        return Err("bad-root");
+    }
+    if root == kernel_root() {
+        return Err("kernel-root");
+    }
+    if PageTables::current_cr3() == root {
+        return Err("root-active");
+    }
+    let mut guard = KERNEL_MEMORY.lock();
+    let memory = guard.as_mut().ok_or("memory-not-installed")?;
+    let hhdm = memory.allocator.hhdm();
+    let tables = PageTables {
+        hhdm,
+        pml4: root,
+        mapped_2m: 0,
+        mapped_4k: 0,
+    };
+    let mut freed = 0u64;
+    for pml4_slot in 0..256 {
+        let pml4_entry = tables.read_table_entry(root, pml4_slot)?;
+        if pml4_entry & FLAG_PRESENT == 0 {
+            continue;
+        }
+        if pml4_entry & FLAG_HUGE != 0 {
+            return Err("huge-user-entry");
+        }
+        let pdpt = pml4_entry & ADDR_MASK;
+        for pdpt_slot in 0..512 {
+            let pdpt_entry = tables.read_table_entry(pdpt, pdpt_slot)?;
+            if pdpt_entry & FLAG_PRESENT == 0 {
+                continue;
+            }
+            if pdpt_entry & FLAG_HUGE != 0 {
+                return Err("huge-user-entry");
+            }
+            let pd = pdpt_entry & ADDR_MASK;
+            for pd_slot in 0..512 {
+                let pd_entry = tables.read_table_entry(pd, pd_slot)?;
+                if pd_entry & FLAG_PRESENT == 0 {
+                    continue;
+                }
+                if pd_entry & FLAG_HUGE != 0 {
+                    return Err("huge-user-entry");
+                }
+                let pt = pd_entry & ADDR_MASK;
+                for pt_slot in 0..512 {
+                    let pt_entry = tables.read_table_entry(pt, pt_slot)?;
+                    if pt_entry & FLAG_PRESENT != 0 {
+                        // SAFETY: This leaf frame was allocated by
+                        // `map_user_page` for this user root and is not freed
+                        // anywhere else.
+                        unsafe {
+                            memory.allocator.free(pt_entry & ADDR_MASK)?;
+                        }
+                        freed += 1;
+                    }
+                }
+                // SAFETY: `pt` is a page-table frame allocated for this
+                // address space, and all its leaves are handled above.
+                unsafe {
+                    memory.allocator.free(pt)?;
+                }
+                freed += 1;
+            }
+            // SAFETY: `pd` is a page-table frame allocated for this address
+            // space, and all its children are handled above.
+            unsafe {
+                memory.allocator.free(pd)?;
+            }
+            freed += 1;
+        }
+        // SAFETY: `pdpt` is a page-table frame allocated for this address
+        // space, and all its children are handled above.
+        unsafe {
+            memory.allocator.free(pdpt)?;
+        }
+        freed += 1;
+    }
+    // SAFETY: `root` is the PML4 frame allocated by `create_user_tables` for
+    // this address space and is inactive and empty of live lower entries.
+    unsafe {
+        memory.allocator.free(root)?;
+    }
+    freed += 1;
+    Ok(freed)
+}
+
+/// Walk the user half of `root` and return the leaf only if the mapping is
+/// present and user-accessible at every level.
+pub fn user_leaf_info(root: u64, virtual_address: u64) -> Option<UserLeaf> {
+    if root == 0 || !root.is_multiple_of(PAGE_SIZE) {
+        return None;
+    }
+    if !is_canonical(virtual_address) || virtual_address >= USER_TOP {
+        return None;
+    }
+    let hhdm = HHDM_BASE.load(Ordering::Acquire);
+    if hhdm == 0 {
+        return None;
+    }
+    let read = |table: u64, index: usize| -> Option<u64> {
+        // SAFETY: `table` is a frame referenced by this page-table walk and
+        // `index` is within its 512 entries.
+        Some(unsafe { core::ptr::read_volatile(((hhdm + table) as *const u64).add(index)) })
+    };
+    let pml4_entry = read(root, pml4_index(virtual_address))?;
+    if pml4_entry & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER)
+        || pml4_entry & FLAG_HUGE != 0
+    {
+        return None;
+    }
+    let pdpt_entry = read(pml4_entry & ADDR_MASK, pdpt_index(virtual_address))?;
+    if pdpt_entry & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER)
+        || pdpt_entry & FLAG_HUGE != 0
+    {
+        return None;
+    }
+    let pd_entry = read(pdpt_entry & ADDR_MASK, pd_index(virtual_address))?;
+    if pd_entry & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER)
+        || pd_entry & FLAG_HUGE != 0
+    {
+        return None;
+    }
+    let pt_entry = read(pd_entry & ADDR_MASK, pt_index(virtual_address))?;
+    if pt_entry & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER) {
+        return None;
+    }
+    Some(UserLeaf {
+        physical: (pt_entry & ADDR_MASK) | (virtual_address & (PAGE_SIZE - 1)),
+        writable: pt_entry & FLAG_WRITABLE != 0,
+        executable: pt_entry & FLAG_NX == 0,
+    })
+}
+
+/// Copy bytes from a user address in `root` into a kernel buffer. Every page
+/// is checked for a present, user-accessible mapping; the copy reads through
+/// the HHDM and never dereferences the user address directly.
+pub fn copy_from_user(root: u64, source: u64, destination: &mut [u8]) -> Result<(), &'static str> {
+    if destination.is_empty() {
+        return Ok(());
+    }
+    let end = source
+        .checked_add(destination.len() as u64)
+        .ok_or("bad-user-range")?;
+    if source >= USER_TOP || end > USER_TOP {
+        return Err("bad-user-range");
+    }
+    let hhdm = hhdm_base();
+    if hhdm == 0 {
+        return Err("no-hhdm");
+    }
+    let mut offset = 0usize;
+    while offset < destination.len() {
+        let address = source + offset as u64;
+        let page = address & !(PAGE_SIZE - 1);
+        let leaf = user_leaf_info(root, page).ok_or("not-mapped")?;
+        let page_offset = (address & (PAGE_SIZE - 1)) as usize;
+        let chunk = (destination.len() - offset).min((PAGE_SIZE as usize) - page_offset);
+        let bytes = (hhdm + leaf.physical) as *const u8;
+        // SAFETY: `leaf.physical` is a mapped physical address returned by a
+        // successful user page-table walk, and `chunk` stays inside the page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes, destination.as_mut_ptr().add(offset), chunk);
+        }
+        offset += chunk;
+    }
+    Ok(())
 }
 
 /// Reserve one unused high-half PML4 slot and return its base address.

@@ -1,4 +1,4 @@
-# RustyOS custom kernel (phase 6)
+# RustyOS custom kernel (phase 7)
 
 This folder is an experimental, freestanding Rust kernel. It is a separate
 Cargo workspace and does not replace the Linux-based RustyOS desktop image.
@@ -81,8 +81,9 @@ screens:
   white "R" and ice dot, the "RustyOS" wordmark, a caption, a staged progress
   bar, and a footer. It is drawn at progress 35 after memory and display, at
   55 after the heap and lock checks, at 80 after interrupts and timer, at 90
-  after thread and scheduler checks, and at 100 with "Boot checks passed"
-  before the final boot marker. The 100% splash is the screen left on halt.
+  after thread and scheduler checks, at 95 after user-mode checks, and at 100
+  with "Boot checks passed" before the final boot marker. The 100% splash is
+  the screen left on halt.
 - Unrecoverable CPU exceptions and Rust panics draw a panic screen before the
   serial panic marker and halt: a dark maroon gradient, a red top band, the
   "KERNEL PANIC" title, and console text with the fault details and a
@@ -169,7 +170,7 @@ Phase 6 adds kernel threads and a preemptive round-robin scheduler:
   thread through `iretq`. New threads start at a trampoline with interrupts
   enabled, one argument in RDI, and return an exit code that is stored in
   their control block. The IDT gains a ring-0 software interrupt gate at
-  vector 48 (49 handlers total) for yield, sleep, join, and exit.
+  vector 48 for yield, sleep, join, and exit.
 - The 100 Hz timer interrupt drives round-robin preemption when preemption
   is enabled: the running thread becomes ready, the next ready thread runs,
   and sleeping threads become ready when their wake tick is reached. Yield,
@@ -207,7 +208,83 @@ Phase 6 adds kernel threads and a preemptive round-robin scheduler:
   preemption results (`RUSTYOS_KERNEL_SCHED_PREEMPT`). The QEMU check
   validates all of them and their order.
 
-It has no drivers, user mode, file system, or compatibility layers yet. Those
+Phase 7 adds ring-3 user mode, per-process page tables, system calls, and a
+static ELF program loader:
+
+- The GDT grows to seven entries: ring-3 code selector `0x2b` and ring-3 data
+  selector `0x33` join the kernel selectors and TSS, so the GDT limit is 55.
+  The TSS RSP0 field is updated on every thread switch to the next thread's
+  kernel stack top, so ring-3 interrupts and system calls enter the kernel on
+  that process's own kernel stack.
+- Every user process has a private PML4. Creating a user address space copies
+  the kernel's upper-half PML4 entries (256..511) and leaves the lower half
+  empty. User mappings set the user bit on the leaf and every intermediate
+  page-table level, reject addresses outside the lower half, reject 2 MiB user
+  mappings, and use only RX, read-only NX, or writable NX permissions; the
+  paging API itself rejects writable executable user mappings. A user address space is destroyed, and all
+  of its remaining table and leaf frames are returned to the physical
+  allocator, when its process is joined or when loading fails.
+- A user process is one scheduler thread with a private PML4 and a nonzero
+  PID. The initial interrupt frame returns to ring 3 with `iretq`: CS `0x2b`,
+  SS `0x33`, RFLAGS with interrupts enabled, and RSP at the user stack. Each
+  user stack has four 4 KiB pages at `0x7fffffff_b000..0x7fffffff_f000`; the
+  page below it (`0x7fffffff_a000`) is an unmapped guard page. Thread switches
+  load the next thread's PML4 into CR3 (the kernel PML4 for kernel threads);
+  `join` reaps a user process's page tables after switching away from it.
+- Interrupt vector 128 is a DPL-3 interrupt gate for system calls
+  (`int 0x80`), received by the existing ISR stub and frame dispatcher. The IDT
+  has 50 handlers (49 core handlers plus vector 128). The ABI uses `rax` for
+  the call number, `rdi`, `rsi`, and `rdx` for arguments, and returns a signed
+  result in `rax`. Calls: 0 `exit`, 1 `write`, 2 `yield`, 3 `sleep`, 4
+  `getpid`. Errors are `-1` fault, `-2` bad fd, `-3` too long, `-4` no such
+  call, and `-5` invalid. `write` accepts only fd 1 or 2, at most 256 bytes of
+  valid UTF-8 copied from the caller's address space through its page table
+  and the HHDM, zero length returns 0, and output appends to the kernel output
+  log and goes to serial and console.
+- The static ELF loader accepts little-endian x86-64 `ET_EXEC` ELF64 files with
+  1 to 8 `PT_LOAD` segments. It rejects bad magic, class, endianness, ident
+  version, type, machine, version, header size, program-header entry size,
+  truncated program tables, `PT_INTERP` or `PT_DYNAMIC`, bad segment flags,
+  writable-executable segments, empty segments, filesz larger than memsz, file
+  ranges outside the image, bad or high addresses, stack overlap, more than
+  8 `PT_LOAD` segments, images over 256 pages, overlapping segments, missing
+  load segments, and bad entry points. Non-load program headers are allowed.
+  Each segment is mapped RX, read-only NX, or writable NX according to its
+  flags; file bytes are copied through the HHDM, BSS is left zeroed, and any
+  error destroys the new address space and all frames it allocated.
+- Five small static user programs are embedded in the kernel: `hello`,
+  `fault_read`, `fault_priv`, `fault_write`, and `fault_kernel`. `build.rs`
+  builds each from `kernel/user/*.rs` with `rustc`, `rust-lld`, and the shared
+  `kernel/user/user.ld` linker script.
+- CPU faults raised in ring 3 (CS RPL 3) are routed to the user fault handler
+  instead of the kernel panic path. The handler prints
+  `RUSTYOS_KERNEL_USER_FAULT` with the PID, vector, name, error code, RIP, CS,
+  RFLAGS, CR2, RSP, and fault exit code, then ends only that process with exit
+  code `0xfa000000 | vector`. Kernel faults still panic as before.
+- User mode self-tests check 24 malformed ELF cases, acceptance of an extra
+  non-load program header, user page permissions, writable-executable user
+  mapping rejection, user stack pages and the unmapped guard page, same-address
+  isolation between two loaded processes, and complete frame cleanup. They run three copies of `hello` (one alone and two concurrently),
+  check the exit code `0x700d`, three 18-byte output lines, successful and
+  failing system calls, distinct PIDs, CR3 selection on every call, yield,
+  sleep ticks, and system call counters. They run four faulting programs:
+  reading an unmapped address, writing read-only data, a privileged
+  instruction, and reading a kernel address. All four must report ring-3 CS,
+  the expected vector, error code, and CR2, and the expected fault exit code.
+  The tests also confirm that frame and heap usage returns to baseline, two
+  threads remain (main and idle), CR3 is restored to the kernel root, and the
+  scheduler invariants hold.
+- Serial markers: `RUSTYOS_KERNEL_GDT_TSS` reports `gdt_limit=55 user_cs=0x2b
+  user_data=0x33`; `RUSTYOS_KERNEL_IDT` reports `handlers=50
+  syscall_vector=128 syscall_dpl=3`; `RUSTYOS_KERNEL_USER_INIT` reports user
+  limits, selectors, system call vector, and stack geometry;
+  `RUSTYOS_KERNEL_USER_ELF` reports loader validation, permissions, isolation,
+  and frame cleanup; each `RUSTYOS_KERNEL_USER_FAULT` reports one fault; and
+  `RUSTYOS_KERNEL_USER` summarizes the hello and fault test results. The splash
+  has six stages, adding stage 95 ("User mode ready" or "User mode check
+  failed") before the 100% "Boot checks passed" screen.
+
+It has no device drivers, file system, or compatibility layers yet. Those
 come in later phases.
 
 ## Build
@@ -261,8 +338,8 @@ requires PMM initialization, frame allocator tests, HHDM and kernel page
 mappings (2 MiB and 4 KiB), a matching CR3 switch, the paging
 map/read/write/unmap test, the display page mapping and pixel readback, a
 console self-test with wrapping, scrolling, color, clearing, and drawn
-pixels, a loaded GDT/TSS with IST1, a loaded IDT with 49 handlers, the PIC
-remap, 100 Hz PIT setup, at least 10 timer ticks with interrupts enabled,
+pixels, a loaded GDT/TSS with IST1 and ring-3 selectors, a loaded IDT with 50
+handlers including the DPL-3 vector 128 system call gate, the PIC remap, 100 Hz PIT setup, at least 10 timer ticks with interrupts enabled,
 real page-fault diagnostics and register dump, recovered fault handling, the
 heap stress marker with 13 alignments, reuse, coalescing, allocator types,
 zeroed memory, `realloc`, rejected double and non-heap frees, integrity, zero
@@ -275,13 +352,16 @@ sleep/wake delta, idle execution, full table capacity 14, slot reuse, stack
 alignment, guards, the guard-corruption probe, zero leaked heap bytes, and
 two live threads), the timer
 preemption marker (two workers, 4 ticks each, at least 4 preemptions, zero
-yields, quiet idle thread), the splash marker with five stages and "Boot
-checks passed", the fatal double-fault crash screen and panic path, the Rust
+yields, quiet idle thread), the user init, ELF validation, user fault, and
+user mode markers (three hello processes, 15 writes, four ring-3 faults,
+restored frames and heap, two live threads), the splash marker with six
+stages and "Boot checks passed", the fatal double-fault crash screen and panic path, the Rust
 panic screen path, and all three screenshots. Run
 `node tests/qemu-kernel-boot.mjs --self-test` to check that the marker check
 rejects missing markers, failed checks, bad display, console, heap, lock,
-scheduler, preemption, splash, or crash screen results, bad PMM, paging,
-GDT/TSS, interrupt, register, timer, and fault diagnostics results, and that
+scheduler, preemption, user mode, ELF loader, user fault, splash, or crash
+screen results, bad PMM, paging, GDT/TSS, interrupt, register, timer, and
+fault diagnostics results, and that
 the screenshot checks reject wrong
 sizes, blank or uniform images, missing colors, inverted gradients, and
 splash and panic images swapped for each other. Console geometry is accepted

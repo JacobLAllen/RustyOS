@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::heap;
 use crate::interrupts::{self, TrapFrame};
+use crate::paging;
 use crate::sync::SpinLock;
 use crate::timer;
 
@@ -110,6 +111,8 @@ struct Thread {
     waiting_for: u32,
     exit_code: usize,
     pending: PendingOp,
+    pml4: u64,
+    pid: u64,
 }
 
 impl Thread {
@@ -126,6 +129,8 @@ impl Thread {
             waiting_for: 0,
             exit_code: 0,
             pending: PendingOp::None,
+            pml4: 0,
+            pid: 0,
         }
     }
 }
@@ -268,7 +273,7 @@ fn idle_entry(_arg: usize) -> usize {
     }
 }
 
-fn build_initial_frame(stack_base: u64, stack_top: u64, arg: usize) -> Result<u64, &'static str> {
+fn prepare_stack_frame(stack_base: u64, stack_top: u64) -> Result<u64, &'static str> {
     let frame_bytes = size_of::<TrapFrame>() as u64;
     let guard_bytes = (STACK_GUARD_WORDS * 8) as u64;
     let Some(minimum_top) = stack_base.checked_add(guard_bytes + frame_bytes + RETURN_SLOT_BYTES)
@@ -294,6 +299,11 @@ fn build_initial_frame(stack_base: u64, stack_top: u64, arg: usize) -> Result<u6
             ptr::write_volatile(guard.add(index), STACK_GUARD_VALUE);
         }
     }
+    Ok(frame_address)
+}
+
+fn build_initial_frame(stack_base: u64, stack_top: u64, arg: usize) -> Result<u64, &'static str> {
+    let frame_address = prepare_stack_frame(stack_base, stack_top)?;
     let start: extern "C" fn() -> ! = thread_start;
     // SAFETY: The frame sits inside the upper part of this stack allocation,
     // above the guard words and below the return-address slot.
@@ -304,6 +314,22 @@ fn build_initial_frame(stack_base: u64, stack_top: u64, arg: usize) -> Result<u6
             start as usize as u64,
             arg as u64,
         )?;
+    }
+    Ok(frame_address)
+}
+
+fn build_initial_user_frame(
+    stack_base: u64,
+    stack_top: u64,
+    entry: u64,
+    user_stack: u64,
+) -> Result<u64, &'static str> {
+    let frame_address = prepare_stack_frame(stack_base, stack_top)?;
+    // SAFETY: The frame sits inside the upper part of this stack allocation,
+    // above the guard words and below the return-address slot; entry and
+    // user_stack were validated as user addresses by `spawn_user`.
+    unsafe {
+        interrupts::write_initial_user_frame(frame_address, stack_top, entry, user_stack)?;
     }
     Ok(frame_address)
 }
@@ -387,6 +413,16 @@ fn validate(sched: &Scheduler) -> bool {
         if thread.state == ThreadState::Ready && thread.frame == 0 {
             return false;
         }
+        if thread.pml4 != 0
+            && (!thread.pml4.is_multiple_of(crate::memory::PAGE_SIZE)
+                || thread.pid == 0
+                || thread.pml4 == paging::kernel_root())
+        {
+            return false;
+        }
+        if thread.pml4 == 0 && thread.pid != 0 {
+            return false;
+        }
     }
     running == 1
 }
@@ -400,6 +436,17 @@ fn alive_count() -> u32 {
         }
     }
     alive
+}
+
+/// Number of live thread slots, including main, idle, and user processes.
+pub fn alive_threads() -> u32 {
+    alive_count()
+}
+
+/// True when the scheduler invariants hold for the current state.
+pub fn check_invariants() -> bool {
+    let sched = SCHED.lock();
+    validate(&sched)
 }
 
 /// Initialize the scheduler with the running boot context as the main thread
@@ -513,6 +560,77 @@ pub fn spawn(entry: ThreadEntry, arg: usize) -> Result<ThreadId, &'static str> {
         waiting_for: 0,
         exit_code: 0,
         pending: PendingOp::None,
+        pml4: 0,
+        pid: 0,
+    };
+    sched.spawns += 1;
+    Ok(ThreadId::new(slot, generation))
+}
+
+/// Create a new user process. It runs in ring 3 on `pml4` (a private user
+/// page table hierarchy with the kernel mapped in the upper half) and enters
+/// at `entry` with `user_stack` in RSP. One user process is one thread in
+/// this phase.
+pub fn spawn_user(
+    entry: u64,
+    user_stack: u64,
+    pml4: u64,
+    pid: u64,
+) -> Result<ThreadId, &'static str> {
+    if !scheduler_initialized() {
+        return Err("scheduler-not-initialized");
+    }
+    if pml4 == 0 || !pml4.is_multiple_of(crate::memory::PAGE_SIZE) || pid == 0 {
+        return Err("bad-user-process");
+    }
+    if entry == 0 || entry >= paging::USER_TOP || user_stack == 0 || user_stack >= paging::USER_TOP
+    {
+        return Err("bad-user-address");
+    }
+    if !user_stack.is_multiple_of(16) {
+        return Err("bad-user-stack");
+    }
+    let stack_base = alloc_stack()?;
+    let stack_top = stack_base
+        .checked_add(STACK_SIZE as u64)
+        .ok_or("stack-overflow")?;
+    let frame = match build_initial_user_frame(stack_base, stack_top, entry, user_stack) {
+        Ok(frame) => frame,
+        Err(reason) => {
+            free_stack(stack_base);
+            return Err(reason);
+        }
+    };
+    let mut sched = SCHED.lock();
+    if !sched.initialized {
+        drop(sched);
+        free_stack(stack_base);
+        return Err("scheduler-not-initialized");
+    }
+    let Some(slot) = sched
+        .threads
+        .iter()
+        .position(|thread| thread.state == ThreadState::Unused)
+    else {
+        drop(sched);
+        free_stack(stack_base);
+        return Err("thread-table-full");
+    };
+    let generation = sched.threads[slot].generation.wrapping_add(1).max(1);
+    sched.threads[slot] = Thread {
+        state: ThreadState::Ready,
+        generation,
+        entry: None,
+        arg: 0,
+        stack_base,
+        stack_owned: true,
+        frame,
+        wake_tick: 0,
+        waiting_for: 0,
+        exit_code: 0,
+        pending: PendingOp::None,
+        pml4,
+        pid,
     };
     sched.spawns += 1;
     Ok(ThreadId::new(slot, generation))
@@ -561,12 +679,18 @@ pub fn join(id: ThreadId) -> Result<usize, &'static str> {
             let code = sched.threads[slot].exit_code;
             let stack_base = sched.threads[slot].stack_base;
             let stack_owned = sched.threads[slot].stack_owned;
+            let pml4 = sched.threads[slot].pml4;
             sched.threads[slot] = Thread::unused();
             sched.threads[slot].generation = id.generation();
             sched.joins += 1;
             drop(sched);
             if stack_owned {
                 free_stack(stack_base);
+            }
+            if pml4 != 0 {
+                // SAFETY: The exited user thread was switched away before
+                // join reaped it, so its page tables are not active.
+                let _ = paging::destroy_user_tables(pml4);
             }
             return Ok(code);
         }
@@ -687,7 +811,22 @@ fn finish_switch(sched: &mut Scheduler, next: usize) -> *mut TrapFrame {
     sched.switches += 1;
     sched.threads[next].state = ThreadState::Running;
     sched.current = next;
-    sched.threads[next].frame as *mut TrapFrame
+    let thread = &sched.threads[next];
+    let root = if thread.pml4 != 0 {
+        thread.pml4
+    } else {
+        paging::kernel_root()
+    };
+    if root != 0 {
+        let _ = paging::switch_cr3(root);
+    }
+    let stack_top = if thread.stack_owned {
+        thread.stack_base + STACK_SIZE as u64
+    } else {
+        0
+    };
+    interrupts::set_kernel_stack(stack_top);
+    thread.frame as *mut TrapFrame
 }
 
 /// Save `frame` for the current thread, switch to the next ready thread when
@@ -757,6 +896,66 @@ pub fn on_timer(frame: *mut TrapFrame) -> *mut TrapFrame {
     let next_frame = switch_from(&mut sched, current, frame, kind);
     drop(sched);
     next_frame
+}
+
+/// Exit the current thread from an interrupt or system call handler and
+/// switch to the next ready thread. Returns the frame to resume. Used by the
+/// ring-3 exit system call and by user fault handling.
+pub fn exit_from_handler(frame: *mut TrapFrame, code: usize) -> *mut TrapFrame {
+    let mut sched = SCHED.lock();
+    if !sched.initialized || sched.current >= MAX_THREADS {
+        return frame;
+    }
+    let current = sched.current;
+    if sched.threads[current].state == ThreadState::Running {
+        sched.threads[current].state = ThreadState::Exited;
+        sched.threads[current].exit_code = code;
+        sched.threads[current].pending = PendingOp::None;
+        sched.threads[current].wake_tick = 0;
+        sched.exits += 1;
+        wake_joiners(&mut sched, current);
+    }
+    let next_frame = switch_from(&mut sched, current, frame, SwitchKind::Block);
+    drop(sched);
+    next_frame
+}
+
+/// Block the current user thread from its system call handler until at
+/// least `ticks` timer ticks pass, then return the frame to resume.
+pub fn user_sleep(frame: *mut TrapFrame, ticks: u64) -> Result<*mut TrapFrame, &'static str> {
+    if ticks == 0 {
+        return Err("zero-sleep");
+    }
+    {
+        let mut sched = SCHED.lock();
+        if !sched.initialized {
+            return Err("scheduler-not-initialized");
+        }
+        let current = sched.current;
+        if sched.threads[current].pml4 == 0 {
+            return Err("not-user-thread");
+        }
+        if sched.threads[current].state != ThreadState::Running {
+            return Err("sleep-not-running");
+        }
+        sched.threads[current].pending = PendingOp::Sleep(ticks);
+    }
+    Ok(on_yield(frame))
+}
+
+/// Page table root and process ID of the current thread when it is a user
+/// process.
+pub fn current_user() -> Option<(u64, u64)> {
+    let sched = SCHED.lock();
+    if !sched.initialized || sched.current >= MAX_THREADS {
+        return None;
+    }
+    let thread = &sched.threads[sched.current];
+    if thread.pml4 == 0 {
+        None
+    } else {
+        Some((thread.pml4, thread.pid))
+    }
 }
 
 /// Software interrupt hook (vector 48). Applies a pending sleep or join
