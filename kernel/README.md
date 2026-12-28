@@ -1,4 +1,4 @@
-# RustyOS custom kernel (phase 4)
+# RustyOS custom kernel (phase 5)
 
 This folder is an experimental, freestanding Rust kernel. It is a separate
 Cargo workspace and does not replace the Linux-based RustyOS desktop image.
@@ -80,8 +80,9 @@ screens:
   gradient with warm and cool glows, a copper rounded-square logo mark with a
   white "R" and ice dot, the "RustyOS" wordmark, a caption, a staged progress
   bar, and a footer. It is drawn at progress 35 after memory and display, at
-  70 after interrupts and timer, and at 100 with "Boot checks passed" before
-  the final boot marker. The 100% splash is the screen left on halt.
+  55 after the heap and lock checks, at 80 after interrupts and timer, and at
+  100 with "Boot checks passed" before the final boot marker. The 100% splash
+  is the screen left on halt.
 - Unrecoverable CPU exceptions and Rust panics draw a panic screen before the
   serial panic marker and halt: a dark maroon gradient, a red top band, the
   "KERNEL PANIC" title, and console text with the fault details and a
@@ -95,6 +96,58 @@ screens:
   vector and name for exceptions, geometry, and pixel-checked drawn
   elements). The splash and panic screen flags come from framebuffer pixel
   checks, not constants.
+
+Phase 5 adds the kernel heap and lock primitives:
+
+- The kernel reserves one free high-half PML4 slot and maps 4 KiB heap
+  pages there on demand from the boot physical frame allocator. Each page is
+  mapped writable and non-executable, and each growth flushes the TLB. The
+  heap accepts alignments from 1 byte up to 4096 bytes, splits blocks, reuses
+  freed blocks, and merges adjacent free blocks. Blocks carry a 48-byte
+  header with size, previous-size boundary tag, free-list links, state, and
+  magic. A 16-byte prefix before each returned pointer stores the block
+  address and a magic value, so `dealloc` validates the pointer and layout
+  before it changes the free list. Invalid frees are counted and ignored;
+  the self-test double-frees a block and frees a stack pointer, and expects
+  `invalid_frees=2`.
+- `#[global_allocator]` connects the heap to Rust's `alloc` crate. `Box`,
+  `Vec`, `String`, and `format!` work in the kernel, and `alloc_zeroed` and
+  `realloc` are implemented. Requests whose block (payload plus header and
+  alignment padding) would exceed 4 MiB, alignments above 4096 bytes, or
+  requests past the 1024-page cap fail with a null pointer and only increment
+  the failure count.
+- A spin lock saves RFLAGS, clears IF before it acquires the lock, and
+  restores the saved interrupt state when the guard drops. `lock`,
+  `try_lock`, and `is_locked` are available. An init-once cell runs its
+  initializer at most once under a lock and publishes the value with Release
+  ordering. A fixed-capacity ring buffer stores items first-in-first-out,
+  wraps around, returns the item on a full push, and drops stored items on
+  clear or drop.
+- The heap self-test checks raw readback, 13 alignments (1 to 4096 bytes),
+  block reuse and coalescing, a large multi-page block, 250 concurrent small
+  blocks, `Box`/`Vec`/`String`/`format!`, zeroed memory, `realloc` byte
+  preservation and failed-`realloc` retention, size and alignment rejection,
+  block and free-list integrity, and a leak check that ends with zero live
+  allocations, zero live bytes, and no new pages on a final allocate/free
+  loop. It then double-frees a block and frees a stack pointer to confirm the
+  two invalid frees are rejected and counted (`invalid_frees=2`). Last, it
+  fills the heap with three 1 MiB blocks, confirms the fourth block grows the
+  heap to the 1024-page cap and then fails with a null pointer and one new
+  failure, frees the blocks, validates the merged free block, and allocates
+  again from the existing pages without growth.
+- The lock self-test checks lock and try-lock behavior, masked interrupts, the
+  init-once call count, ring FIFO order, wrap, full rejection, and item drops.
+  A second lock test runs after interrupts are enabled: the guard masks
+  interrupts, the timer tick count stays unchanged while the lock is held and
+  spinning, `try_lock` fails while held, and the previous enabled state
+  returns after unlock so timer ticks advance again.
+- Serial markers report heap stress results (`RUSTYOS_KERNEL_HEAP`: base
+  address, pages, peak pages, growth count, allocation and free counts,
+  failure count, alignment count, behavior flags, live counts, invalid free
+  count, free frames, and total frames), lock and ring results
+  (`RUSTYOS_KERNEL_SYNC`), and the interrupt-masked lock test
+  (`RUSTYOS_KERNEL_SYNC_IRQ`: flags and tick counts before, during, and after
+  the locked section). The QEMU check validates all of them and their order.
 
 It has no scheduler, drivers, user mode, file system, or compatibility layers
 yet. Those come in later phases.
@@ -153,13 +206,18 @@ console self-test with wrapping, scrolling, color, clearing, and drawn
 pixels, a loaded GDT/TSS with IST1, a loaded IDT with 48 handlers, the PIC
 remap, 100 Hz PIT setup, at least 10 timer ticks with interrupts enabled,
 real page-fault diagnostics and register dump, recovered fault handling, the
-splash marker with three stages and "Boot checks passed", the fatal
+heap stress marker with 13 alignments, reuse, coalescing, allocator types,
+zeroed memory, `realloc`, rejected double and non-heap frees, integrity, zero
+leaks, and real exhaustion at the 1024-page cap followed by recovery, the lock
+and ring marker, the interrupt-masked lock tick test, the splash
+marker with four stages and "Boot checks passed", the fatal
 double-fault crash screen and panic path, the Rust panic screen path, and
 all three screenshots. Run
 `node tests/qemu-kernel-boot.mjs --self-test` to check that the marker check
-rejects missing markers, failed checks, bad display, console, splash, or
-crash screen results, bad PMM, paging, GDT/TSS, interrupt, register, timer,
-and fault diagnostics results, and that the screenshot checks reject wrong
+rejects missing markers, failed checks, bad display, console, heap, lock,
+splash, or crash screen results, bad PMM, paging, GDT/TSS, interrupt,
+register, timer, and fault diagnostics results, and that the screenshot
+checks reject wrong
 sizes, blank or uniform images, missing colors, inverted gradients, and
 splash and panic images swapped for each other. Console geometry is accepted
 from 640x480 (52x29 cells) upward; a 1280x800 framebuffer gives 105x49 cells.

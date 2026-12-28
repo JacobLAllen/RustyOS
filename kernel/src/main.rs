@@ -4,13 +4,16 @@
 //! boot protocol. It initializes the COM1 serial port, checks the base
 //! revision tag, reads the bootloader, framebuffer, memory map, and HHDM
 //! responses, builds a physical frame allocator and fresh page tables, sets up
-//! interrupts, CPU fault diagnostics, and a periodic timer, tests them, prints
-//! startup markers to serial, and halts. It does not replace the working
-//! Linux-based RustyOS image.
+//! interrupts, CPU fault diagnostics, and a periodic timer, initializes the
+//! page-backed kernel heap and lock primitives, tests them, prints startup
+//! markers to serial, and halts. It does not replace the working Linux-based
+//! RustyOS image.
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
 
 macro_rules! kprintln {
     ($($arg:tt)*) => {{
@@ -21,6 +24,7 @@ macro_rules! kprintln {
 mod console;
 mod font;
 mod graphics;
+mod heap;
 mod interrupts;
 mod limine;
 mod memory;
@@ -29,6 +33,7 @@ mod panic_screen;
 mod port;
 mod serial;
 mod splash;
+mod sync;
 mod timer;
 
 use core::fmt::Write as _;
@@ -497,6 +502,83 @@ fn check_console() -> bool {
     ok
 }
 
+fn check_heap() -> bool {
+    let result = heap::run_heap_tests();
+    let ok = result.ok;
+    kprintln!(
+        "RUSTYOS_KERNEL_HEAP ok={} base=0x{:x} pages={} peak_pages={} grows={} allocs={} frees={} failed={} alignments={} aligned={} readback={} reuse={} coalesce={} large={} blocks={} boxed={} vec={} string={} zeroed={} realloc={} oom={} integrity={} leak_free={} exhaust={} invalid_probe={} live_allocs={} live_bytes={} invalid_frees={} free_frames={} total_frames={}",
+        ok,
+        result.base,
+        result.pages,
+        result.peak_pages,
+        result.grows,
+        result.allocs,
+        result.frees,
+        result.failed,
+        result.alignments,
+        result.aligned,
+        result.readback,
+        result.reuse,
+        result.coalesce,
+        result.large,
+        result.blocks,
+        result.boxed,
+        result.vec,
+        result.string,
+        result.zeroed,
+        result.realloc_ok,
+        result.oom,
+        result.integrity,
+        result.leak_free,
+        result.exhaust,
+        result.invalid_probe,
+        result.live_allocs,
+        result.live_bytes,
+        result.invalid_frees,
+        result.free_frames,
+        result.total_frames
+    );
+    ok
+}
+
+fn check_sync() -> bool {
+    let result = sync::run_sync_test();
+    let ok = result.ok;
+    kprintln!(
+        "RUSTYOS_KERNEL_SYNC ok={} spin={} spin_masked={} spin_restore={} init_once={} init_calls={} ring_fifo={} ring_wrap={} ring_full={} ring_drop={} ring_capacity={}",
+        ok,
+        result.spin,
+        result.spin_masked,
+        result.spin_restore,
+        result.init_once,
+        result.init_calls,
+        result.ring_fifo,
+        result.ring_wrap,
+        result.ring_full,
+        result.ring_drop,
+        result.ring_capacity
+    );
+    ok
+}
+
+fn check_sync_irq() -> bool {
+    let result = sync::run_irq_lock_test();
+    let ok = result.ok;
+    kprintln!(
+        "RUSTYOS_KERNEL_SYNC_IRQ ok={} masked={} restored={} quiet={} try_lock={} ticks_advanced={} ticks_before={} ticks_during={} ticks_after={}",
+        ok,
+        result.masked,
+        result.restored,
+        result.quiet,
+        result.try_lock,
+        result.ticks_advanced,
+        result.ticks_before,
+        result.ticks_during,
+        result.ticks_after
+    );
+    ok
+}
+
 fn check_gdt_tss() -> bool {
     match interrupts::init_gdt_tss() {
         Ok(info) => {
@@ -696,7 +778,10 @@ fn kernel_main() -> ! {
     let mut paging_ok = false;
     let mut display_ok = false;
     let mut console_ok = false;
+    let mut heap_ok = false;
+    let mut sync_ok = false;
     let mut phase3_ok = false;
+    let mut sync_irq_ok = false;
     let mut splash_stages = 0u32;
     if let (Some(map), Some(hhdm)) = (memmap, hhdm) {
         match PhysAllocator::init(hhdm, &map) {
@@ -715,9 +800,22 @@ fn kernel_main() -> ! {
                     if let Some(tables) = check_paging(&map, hhdm, &mut allocator) {
                         paging_ok = true;
                         display_ok = check_display(&tables);
+                        paging::install_memory(allocator, tables);
                         if display_ok {
                             console_ok = check_console();
                             if splash::draw(35, "Memory and display ready").drawn {
+                                splash_stages += 1;
+                            }
+                        }
+                        heap_ok = check_heap();
+                        sync_ok = check_sync();
+                        if display_ok {
+                            let stage = if heap_ok && sync_ok {
+                                "Heap and locks ready"
+                            } else {
+                                "Heap or locks failed"
+                            };
+                            if splash::draw(55, stage).drawn {
                                 splash_stages += 1;
                             }
                         }
@@ -728,9 +826,12 @@ fn kernel_main() -> ! {
                             } else {
                                 "Interrupt check failed"
                             };
-                            if splash::draw(70, stage).drawn {
+                            if splash::draw(80, stage).drawn {
                                 splash_stages += 1;
                             }
+                        }
+                        if phase3_ok {
+                            sync_irq_ok = check_sync_irq();
                         }
                     }
                 }
@@ -745,7 +846,14 @@ fn kernel_main() -> ! {
         base_ok && bootloader_ok && framebuffer_ok && memmap.is_some() && hhdm.is_some();
     let mut splash_ok = false;
     if display_ok {
-        let checks_ok = phase1_ok && pmm_ok && paging_ok && console_ok && phase3_ok;
+        let checks_ok = phase1_ok
+            && pmm_ok
+            && paging_ok
+            && console_ok
+            && heap_ok
+            && sync_ok
+            && phase3_ok
+            && sync_irq_ok;
         let stage = if checks_ok {
             "Boot checks passed"
         } else {
@@ -755,7 +863,7 @@ fn kernel_main() -> ! {
         if info.drawn {
             splash_stages += 1;
         }
-        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 3 && checks_ok;
+        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 4 && checks_ok;
         kprintln!(
             "RUSTYOS_KERNEL_SPLASH ok={} stages={} progress={} width={} height={} logo={} wordmark={} bar={} footer={} stage=\"{}\"",
             splash_ok,
@@ -774,7 +882,16 @@ fn kernel_main() -> ! {
             "RUSTYOS_KERNEL_SPLASH ok=false stages=0 progress=0 width=0 height=0 logo=false wordmark=false bar=false footer=false stage=\"No display\""
         );
     }
-    let ok = phase1_ok && pmm_ok && paging_ok && display_ok && console_ok && phase3_ok && splash_ok;
+    let ok = phase1_ok
+        && pmm_ok
+        && paging_ok
+        && display_ok
+        && console_ok
+        && heap_ok
+        && sync_ok
+        && phase3_ok
+        && sync_irq_ok
+        && splash_ok;
     #[cfg(rustyos_fatal_fault_test)]
     if ok {
         run_fatal_fault_test();

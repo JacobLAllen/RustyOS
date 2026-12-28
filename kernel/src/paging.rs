@@ -6,6 +6,7 @@
 
 use crate::limine::{self, ExecutableInfo, MemoryMapTable};
 use crate::memory::{PhysAllocator, PAGE_SIZE};
+use crate::sync::SpinLock;
 
 const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
 const PAGE_SIZE_1G: u64 = 1024 * 1024 * 1024;
@@ -190,7 +191,38 @@ impl PageTables {
         Ok(())
     }
 
-    /// Map one 4 KiB page. Returns an error if the page is already mapped.
+    fn next_table_or_alloc(
+        &mut self,
+        allocator: &mut PhysAllocator,
+        table: u64,
+        index: usize,
+    ) -> Result<(u64, bool), &'static str> {
+        let entry = self.read_table_entry(table, index)?;
+        if entry & FLAG_PRESENT != 0 {
+            if entry & FLAG_HUGE != 0 {
+                return Err("unexpected-huge-page");
+            }
+            return Ok((entry & ADDR_MASK, false));
+        }
+        let next = allocator.alloc()?;
+        self.write_table_entry(table, index, next | FLAG_PRESENT | FLAG_WRITABLE)?;
+        Ok((next, true))
+    }
+
+    fn drop_table_entry(&mut self, allocator: &mut PhysAllocator, table: u64, index: usize) {
+        if let Ok(entry) = self.read_table_entry(table, index) {
+            let frame = entry & ADDR_MASK;
+            if self.write_table_entry(table, index, 0).is_ok() {
+                // SAFETY: `frame` is a table frame allocated during this
+                // failed mapping call, and the entry that referenced it is
+                // now clear. The table is empty, so no TLB entry can exist.
+                let _ = unsafe { allocator.free(frame) };
+            }
+        }
+    }
+
+    /// Map one 4 KiB page. Returns an error if the page is already mapped;
+    /// table frames allocated by a failed call are freed before return.
     pub fn map_4k(
         &mut self,
         allocator: &mut PhysAllocator,
@@ -202,15 +234,57 @@ impl PageTables {
         if !virtual_address.is_multiple_of(PAGE_SIZE) {
             return Err("unaligned-virt");
         }
-        let pdpt = self.ensure_next_table(allocator, self.pml4, pml4_index(virtual_address))?;
-        let pd = self.ensure_next_table(allocator, pdpt, pdpt_index(virtual_address))?;
-        let pt = self.ensure_next_table(allocator, pd, pd_index(virtual_address))?;
+        let pml4_slot = pml4_index(virtual_address);
+        let pdpt_slot = pdpt_index(virtual_address);
+        let pd_slot = pd_index(virtual_address);
         let slot = pt_index(virtual_address);
+        let (pdpt, made_pdpt) = self.next_table_or_alloc(allocator, self.pml4, pml4_slot)?;
+        let (pd, made_pd) = match self.next_table_or_alloc(allocator, pdpt, pdpt_slot) {
+            Ok(result) => result,
+            Err(reason) => {
+                if made_pdpt {
+                    self.drop_table_entry(allocator, self.pml4, pml4_slot);
+                }
+                return Err(reason);
+            }
+        };
+        let (pt, made_pt) = match self.next_table_or_alloc(allocator, pd, pd_slot) {
+            Ok(result) => result,
+            Err(reason) => {
+                if made_pd {
+                    self.drop_table_entry(allocator, pdpt, pdpt_slot);
+                }
+                if made_pdpt {
+                    self.drop_table_entry(allocator, self.pml4, pml4_slot);
+                }
+                return Err(reason);
+            }
+        };
         if self.read_table_entry(pt, slot)? & FLAG_PRESENT != 0 {
+            if made_pt {
+                self.drop_table_entry(allocator, pd, pd_slot);
+            }
+            if made_pd {
+                self.drop_table_entry(allocator, pdpt, pdpt_slot);
+            }
+            if made_pdpt {
+                self.drop_table_entry(allocator, self.pml4, pml4_slot);
+            }
             return Err("already-mapped");
         }
         let leaf = phys | flags | FLAG_PRESENT;
-        self.write_table_entry(pt, slot, leaf)?;
+        if let Err(reason) = self.write_table_entry(pt, slot, leaf) {
+            if made_pt {
+                self.drop_table_entry(allocator, pd, pd_slot);
+            }
+            if made_pd {
+                self.drop_table_entry(allocator, pdpt, pdpt_slot);
+            }
+            if made_pdpt {
+                self.drop_table_entry(allocator, self.pml4, pml4_slot);
+            }
+            return Err(reason);
+        }
         self.mapped_4k += 1;
         Ok(())
     }
@@ -586,6 +660,63 @@ impl PageTables {
     pub fn mapped_4k(&self) -> u64 {
         self.mapped_4k
     }
+}
+
+struct KernelMemory {
+    allocator: PhysAllocator,
+    tables: PageTables,
+}
+
+static KERNEL_MEMORY: SpinLock<Option<KernelMemory>> = SpinLock::new(None);
+
+/// Move the boot physical allocator and the active page tables into global
+/// state so later subsystems can reserve virtual space and map pages.
+pub fn install_memory(allocator: PhysAllocator, tables: PageTables) {
+    *KERNEL_MEMORY.lock() = Some(KernelMemory { allocator, tables });
+}
+
+/// Reserve one unused high-half PML4 slot and return its base address.
+pub fn reserve_high_region() -> Result<u64, &'static str> {
+    let mut guard = KERNEL_MEMORY.lock();
+    let memory = guard.as_mut().ok_or("memory-not-installed")?;
+    memory
+        .tables
+        .free_high_virtual_address()
+        .ok_or("no-free-pml4-slot")
+}
+
+/// Allocate one physical frame and map it at `virtual_address` as a writable,
+/// non-executable 4 KiB page. Flushes the TLB on success and frees the frame
+/// when the mapping fails.
+pub fn map_kernel_page(virtual_address: u64) -> Result<u64, &'static str> {
+    let mut guard = KERNEL_MEMORY.lock();
+    let memory = guard.as_mut().ok_or("memory-not-installed")?;
+    let frame = memory.allocator.alloc()?;
+    if let Err(reason) = memory.tables.map_4k(
+        &mut memory.allocator,
+        virtual_address,
+        frame,
+        FLAGS_READ_WRITE_NX,
+    ) {
+        // SAFETY: `frame` was just allocated and `map_4k` did not install it.
+        unsafe {
+            memory.allocator.free(frame)?;
+        }
+        return Err(reason);
+    }
+    memory.tables.flush_tlb();
+    Ok(frame)
+}
+
+/// Free and total physical frame counts.
+pub fn frame_stats() -> Option<(u64, u64)> {
+    let guard = KERNEL_MEMORY.lock();
+    guard.as_ref().map(|memory| {
+        (
+            memory.allocator.free_frames(),
+            memory.allocator.total_frames(),
+        )
+    })
 }
 
 /// Find a 2 MiB-aligned physical address inside an HHDM-mapped memory-map

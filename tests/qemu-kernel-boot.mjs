@@ -219,12 +219,15 @@ function verifyMarkers(log, label) {
     'RUSTYOS_KERNEL_PAGING_TEST ok=true',
     'RUSTYOS_KERNEL_DISPLAY ok=true',
     'RUSTYOS_KERNEL_CONSOLE_TEST ok=true',
+    'RUSTYOS_KERNEL_HEAP ok=true',
+    'RUSTYOS_KERNEL_SYNC ok=true',
     'RUSTYOS_KERNEL_GDT_TSS ok=true',
     'RUSTYOS_KERNEL_IDT ok=true',
     'RUSTYOS_KERNEL_PIC ok=true',
     'RUSTYOS_KERNEL_TIMER_INIT ok=true',
     'RUSTYOS_KERNEL_TIMER_TEST ok=true',
     'RUSTYOS_KERNEL_FAULT_TEST ok=true',
+    'RUSTYOS_KERNEL_SYNC_IRQ ok=true',
     'RUSTYOS_KERNEL_SPLASH ok=true',
     'RUSTYOS_KERNEL_BOOT ok=true',
     'RUSTYOS_KERNEL_HALT',
@@ -412,6 +415,45 @@ function verifyMarkers(log, label) {
     );
   }
 
+  const heap = log.match(
+    /RUSTYOS_KERNEL_HEAP ok=true base=0x([0-9a-f]+) pages=(\d+) peak_pages=(\d+) grows=(\d+) allocs=(\d+) frees=(\d+) failed=(\d+) alignments=(\d+) aligned=true readback=true reuse=true coalesce=true large=true blocks=true boxed=true vec=true string=true zeroed=true realloc=true oom=true integrity=true leak_free=true exhaust=true invalid_probe=true live_allocs=0 live_bytes=0 invalid_frees=2 free_frames=(\d+) total_frames=(\d+)/,
+  );
+  if (!heap) throw new Error(`${label}: serial log has no valid heap marker`);
+  const heapBase = BigInt(`0x${heap[1]}`);
+  const heapPages = Number(heap[2]);
+  const heapPeakPages = Number(heap[3]);
+  const heapGrows = Number(heap[4]);
+  const heapAllocs = Number(heap[5]);
+  const heapFrees = Number(heap[6]);
+  const heapFailed = Number(heap[7]);
+  const heapAlignments = Number(heap[8]);
+  const heapFreeFrames = Number(heap[9]);
+  const heapTotalFrames = Number(heap[10]);
+  if (
+    heapBase < 0xffff800000000000n ||
+    heapBase % BigInt(pageSize) !== 0n ||
+    heapPages !== 1024 ||
+    heapPeakPages !== heapPages ||
+    heapGrows !== heapPages ||
+    heapAlignments !== 13 ||
+    heapFailed < 4 ||
+    heapAllocs < 250 ||
+    heapAllocs !== heapFrees ||
+    heapFreeFrames <= 0 ||
+    heapFreeFrames >= totalFrames ||
+    heapFreeFrames + heapPages > totalFrames ||
+    heapTotalFrames !== totalFrames
+  ) {
+    throw new Error(
+      `${label}: heap marker looks invalid: base=0x${heapBase.toString(16)} pages=${heapPages} peak=${heapPeakPages} grows=${heapGrows} allocs=${heapAllocs} frees=${heapFrees} failed=${heapFailed} alignments=${heapAlignments} free=${heapFreeFrames}/${heapTotalFrames}`,
+    );
+  }
+
+  const sync = log.match(
+    /RUSTYOS_KERNEL_SYNC ok=true spin=true spin_masked=true spin_restore=true init_once=true init_calls=1 ring_fifo=true ring_wrap=true ring_full=true ring_drop=true ring_capacity=4/,
+  );
+  if (!sync) throw new Error(`${label}: serial log has no valid sync marker`);
+
   const gdtTss = log.match(
     /RUSTYOS_KERNEL_GDT_TSS ok=true gdt_limit=(\d+) gdt_base=0x([0-9a-f]+) tss_base=0x([0-9a-f]+) ist1_top=0x([0-9a-f]+) cs=0x([0-9a-f]+) tr=0x([0-9a-f]+)/,
   );
@@ -565,6 +607,19 @@ function verifyMarkers(log, label) {
     throw new Error(`${label}: fault test record does not match the exception diagnostics`);
   }
 
+  const syncIrq = log.match(
+    /RUSTYOS_KERNEL_SYNC_IRQ ok=true masked=true restored=true quiet=true try_lock=true ticks_advanced=true ticks_before=(\d+) ticks_during=(\d+) ticks_after=(\d+)/,
+  );
+  if (!syncIrq) throw new Error(`${label}: serial log has no valid IRQ lock marker`);
+  const syncTicksBefore = Number(syncIrq[1]);
+  const syncTicksDuring = Number(syncIrq[2]);
+  const syncTicksAfter = Number(syncIrq[3]);
+  if (syncTicksBefore !== syncTicksDuring || syncTicksAfter <= syncTicksDuring) {
+    throw new Error(
+      `${label}: IRQ lock ticks look invalid: before=${syncTicksBefore} during=${syncTicksDuring} after=${syncTicksAfter}`,
+    );
+  }
+
   const splash = log.match(
     /RUSTYOS_KERNEL_SPLASH ok=true stages=(\d+) progress=(\d+) width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="([^"]+)"/,
   );
@@ -575,7 +630,7 @@ function verifyMarkers(log, label) {
   const splashHeight = Number(splash[4]);
   const splashStage = splash[5];
   if (
-    splashStages < 3 ||
+    splashStages < 4 ||
     splashProgress !== 100 ||
     splashWidth !== width ||
     splashHeight !== height ||
@@ -589,7 +644,10 @@ function verifyMarkers(log, label) {
   const pagingTestIndex = log.indexOf('RUSTYOS_KERNEL_PAGING_TEST ok=true');
   const displayIndex = log.indexOf('RUSTYOS_KERNEL_DISPLAY ok=true');
   const consoleIndex = log.indexOf('RUSTYOS_KERNEL_CONSOLE_TEST ok=true');
+  const heapIndex = log.indexOf('RUSTYOS_KERNEL_HEAP ok=true');
+  const syncIndex = log.indexOf('RUSTYOS_KERNEL_SYNC ok=true');
   const gdtIndex = log.indexOf('RUSTYOS_KERNEL_GDT_TSS ok=true');
+  const syncIrqIndex = log.indexOf('RUSTYOS_KERNEL_SYNC_IRQ ok=true');
   const splashIndex = log.indexOf('RUSTYOS_KERNEL_SPLASH ok=true');
   const bootIndex = log.indexOf('RUSTYOS_KERNEL_BOOT ok=true');
   const haltIndex = log.indexOf('RUSTYOS_KERNEL_HALT');
@@ -598,22 +656,29 @@ function verifyMarkers(log, label) {
       pagingTestIndex >= 0 &&
       pagingTestIndex < displayIndex &&
       displayIndex < consoleIndex &&
-      consoleIndex < gdtIndex
+      consoleIndex < heapIndex &&
+      heapIndex < syncIndex &&
+      syncIndex < gdtIndex
     )
   ) {
-    throw new Error(`${label}: paging, display, console, and GDT/TSS markers are out of order`);
+    throw new Error(
+      `${label}: paging, display, console, heap, sync, and GDT/TSS markers are out of order`,
+    );
   }
   if (
     !(
       exceptionIndex >= 0 &&
       exceptionIndex < registersIndex &&
       registersIndex < faultTestIndex &&
-      faultTestIndex < splashIndex &&
+      faultTestIndex < syncIrqIndex &&
+      syncIrqIndex < splashIndex &&
       splashIndex < bootIndex &&
       bootIndex < haltIndex
     )
   ) {
-    throw new Error(`${label}: exception, register, fault, splash, boot, and halt markers are out of order`);
+    throw new Error(
+      `${label}: exception, register, fault, IRQ lock, splash, boot, and halt markers are out of order`,
+    );
   }
 
   return {
@@ -787,6 +852,8 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_PAGING_TEST ok=true virt=0xffffa00000000000 phys=0xfcef000 translated=true readback=true unmapped=true reused=true free_frames=65175',
   'RUSTYOS_KERNEL_DISPLAY ok=true width=1280 height=800 bpp=32 pitch=5120 bytes=4096000 address=0xffff8000fd000000 pages=1000 mapped=true writable=true nx=true readback=true red_size=8 red_shift=16 green_size=8 green_shift=8 blue_size=8 blue_shift=0 memory_model=1',
   'RUSTYOS_KERNEL_CONSOLE_TEST ok=true cols=105 rows=49 cell_w=12 cell_h=16 glyphs=95 chars=1306 wraps=1 scrolls=8 wrapped=true scrolled=true colored=true cleared=true glyphs_drawn=true',
+  'RUSTYOS_KERNEL_HEAP ok=true base=0xffff808000000000 pages=1024 peak_pages=1024 grows=1024 allocs=300 frees=300 failed=4 alignments=13 aligned=true readback=true reuse=true coalesce=true large=true blocks=true boxed=true vec=true string=true zeroed=true realloc=true oom=true integrity=true leak_free=true exhaust=true invalid_probe=true live_allocs=0 live_bytes=0 invalid_frees=2 free_frames=64147 total_frames=65181',
+  'RUSTYOS_KERNEL_SYNC ok=true spin=true spin_masked=true spin_restore=true init_once=true init_calls=1 ring_fifo=true ring_wrap=true ring_full=true ring_drop=true ring_capacity=4',
   'RUSTYOS_KERNEL_GDT_TSS ok=true gdt_limit=39 gdt_base=0xffffffff80006000 tss_base=0xffffffff80007000 ist1_top=0xffffffff80008000 cs=0x8 tr=0x18',
   'RUSTYOS_KERNEL_IDT ok=true entries=256 handlers=48 limit=4095 base=0xffffffff80002100 cs=0x8',
   'RUSTYOS_KERNEL_PIC ok=true master_vector=32 slave_vector=40 master_mask=0xfe slave_mask=0xff',
@@ -795,7 +862,8 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_EXCEPTION vector=14 name=page-fault error=0x0 rip=0xffffffff80001234 cs=0x8 rflags=0x246 cr2=0x1000 rsp=0xffff80000fffe000 recovered=true',
   'RUSTYOS_KERNEL_REGISTERS rax=0x1000 rbx=0x0 rcx=0x1869f rdx=0x3f8 rsi=0xffffffff80004c00 rdi=0x65 rbp=0xffff80000fffdf00 rsp=0xffff80000fffe000 r8=0x0 r9=0xffffffff r10=0x0 r11=0x60000020 r12=0x1 r13=0x2 r14=0x1 r15=0xffffffff80004000',
   'RUSTYOS_KERNEL_FAULT_TEST ok=true vector=14 name=page-fault cr2=0x1000 error=0x0 recovered=true cs=0x8 rip=0xffffffff80001234 rflags=0x246 rsp=0xffff80000fffe000',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=3 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_SYNC_IRQ ok=true masked=true restored=true quiet=true try_lock=true ticks_advanced=true ticks_before=13 ticks_during=13 ticks_after=14',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=4 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_BOOT ok=true',
   'RUSTYOS_KERNEL_HALT',
   '',
@@ -813,7 +881,7 @@ const FATAL_SAMPLE_LOG = [
 
 const RUST_PANIC_SAMPLE_LOG = [
   'RUSTYOS_KERNEL_DISPLAY ok=true width=1280 height=800 bpp=32 pitch=5120 bytes=4096000 address=0xffff8000fd000000 pages=1000 mapped=true writable=true nx=true readback=true red_size=8 red_shift=16 green_size=8 green_shift=8 blue_size=8 blue_shift=0 memory_model=1',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=3 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=4 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic',
   'RUSTYOS_KERNEL_CRASH_SCREEN ok=true source=panic width=1280 height=800 title=true details=true registers=false',
   'RUSTYOS_KERNEL_PANIC deliberate test panic for the kernel panic screen',
@@ -988,6 +1056,9 @@ function selfTest() {
   verifyMarkers(SAMPLE_LOG, 'self-test');
   const displaySample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_DISPLAY '));
   const consoleSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_CONSOLE_TEST '));
+  const heapSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_HEAP '));
+  const syncSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SYNC '));
+  const syncIrqSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SYNC_IRQ '));
   const splashSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_SPLASH '));
   const badCases = [
     ['missing halt', SAMPLE_LOG.replace('RUSTYOS_KERNEL_HALT', '')],
@@ -1082,7 +1153,87 @@ function selfTest() {
         `${consoleSample}\nRUSTYOS_KERNEL_IDT`,
       ),
     ],
+    ['missing heap marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_HEAP', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad heap alignment flag', SAMPLE_LOG.replace('aligned=true readback=true', 'aligned=false readback=true')],
+    ['bad heap reuse flag', SAMPLE_LOG.replace('reuse=true coalesce=true', 'reuse=false coalesce=true')],
+    ['bad heap alignment count', SAMPLE_LOG.replace('alignments=13 aligned=true', 'alignments=12 aligned=true')],
+    ['bad heap oom flag', SAMPLE_LOG.replace('oom=true integrity=true', 'oom=false integrity=true')],
+    ['bad heap leak flag', SAMPLE_LOG.replace('leak_free=true', 'leak_free=false')],
+    ['bad heap live allocs', SAMPLE_LOG.replace('live_allocs=0 live_bytes=0', 'live_allocs=1 live_bytes=0')],
+    ['bad heap alloc free mismatch', SAMPLE_LOG.replace('allocs=300 frees=300', 'allocs=300 frees=299')],
+    [
+      'bad heap page count',
+      SAMPLE_LOG.replace(
+        'base=0xffff808000000000 pages=1024 peak_pages=1024',
+        'base=0xffff808000000000 pages=0 peak_pages=1024',
+      ),
+    ],
+    [
+      'bad heap pages below cap',
+      SAMPLE_LOG.replace('pages=1024 peak_pages=1024', 'pages=1023 peak_pages=1024'),
+    ],
+    ['bad heap peak pages', SAMPLE_LOG.replace('pages=1024 peak_pages=1024', 'pages=1024 peak_pages=1023')],
+    ['bad heap grows count', SAMPLE_LOG.replace('grows=1024 allocs=300', 'grows=1023 allocs=300')],
+    ['bad heap low base', SAMPLE_LOG.replace('base=0xffff808000000000', 'base=0x0000000000400000')],
+    ['bad heap base alignment', SAMPLE_LOG.replace('base=0xffff808000000000', 'base=0xffff808000000123')],
+    ['bad heap failed count', SAMPLE_LOG.replace('failed=4 alignments=13', 'failed=3 alignments=13')],
+    [
+      'bad heap exhaust flag',
+      SAMPLE_LOG.replace('exhaust=true invalid_probe=true', 'exhaust=false invalid_probe=true'),
+    ],
+    [
+      'bad heap invalid probe flag',
+      SAMPLE_LOG.replace('exhaust=true invalid_probe=true', 'exhaust=true invalid_probe=false'),
+    ],
+    ['bad heap invalid frees', SAMPLE_LOG.replace('invalid_frees=2', 'invalid_frees=3')],
+    [
+      'bad heap free frames',
+      SAMPLE_LOG.replace('free_frames=64147 total_frames=65181', 'free_frames=65181 total_frames=65181'),
+    ],
+    [
+      'bad heap total frames',
+      SAMPLE_LOG.replace('free_frames=64147 total_frames=65181', 'free_frames=64147 total_frames=65180'),
+    ],
+    [
+      'heap after sync marker',
+      SAMPLE_LOG.replace(`${heapSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_GDT_TSS',
+        `${heapSample}\nRUSTYOS_KERNEL_GDT_TSS`,
+      ),
+    ],
+    ['missing sync marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SYNC ok', 'RUSTYOS_KERNEL_OTHER ok')],
+    ['bad sync spin flag', SAMPLE_LOG.replace('spin=true spin_masked=true', 'spin=false spin_masked=true')],
+    ['bad sync spin mask', SAMPLE_LOG.replace('spin_masked=true spin_restore=true', 'spin_masked=false spin_restore=true')],
+    ['bad sync init calls', SAMPLE_LOG.replace('init_calls=1', 'init_calls=2')],
+    ['bad sync ring fifo', SAMPLE_LOG.replace('ring_fifo=true', 'ring_fifo=false')],
+    ['bad sync ring capacity', SAMPLE_LOG.replace('ring_capacity=4', 'ring_capacity=3')],
+    [
+      'sync after gdt marker',
+      SAMPLE_LOG.replace(`${syncSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_IDT',
+        `${syncSample}\nRUSTYOS_KERNEL_IDT`,
+      ),
+    ],
+    ['missing sync irq marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SYNC_IRQ', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad sync irq mask', SAMPLE_LOG.replace('masked=true restored=true', 'masked=false restored=true')],
+    ['bad sync irq quiet', SAMPLE_LOG.replace('quiet=true', 'quiet=false')],
+    [
+      'bad sync irq ticks during',
+      SAMPLE_LOG.replace('ticks_before=13 ticks_during=13', 'ticks_before=13 ticks_during=14'),
+    ],
+    [
+      'bad sync irq ticks after',
+      SAMPLE_LOG.replace('ticks_during=13 ticks_after=14', 'ticks_during=13 ticks_after=13'),
+    ],
+    [
+      'sync irq before fault test',
+      SAMPLE_LOG.replace(`${syncIrqSample}\n`, '').replace(
+        'RUSTYOS_KERNEL_FAULT_TEST',
+        `${syncIrqSample}\nRUSTYOS_KERNEL_FAULT_TEST`,
+      ),
+    ],
     ['missing splash marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SPLASH', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad splash stages', SAMPLE_LOG.replace('SPLASH ok=true stages=4', 'SPLASH ok=true stages=3')],
     ['bad splash progress', SAMPLE_LOG.replace('progress=100 width=1280', 'progress=99 width=1280')],
     ['bad splash logo flag', SAMPLE_LOG.replace('logo=true wordmark=true', 'logo=false wordmark=true')],
     ['bad splash width', SAMPLE_LOG.replace('progress=100 width=1280 height=800', 'progress=100 width=1024 height=800')],
