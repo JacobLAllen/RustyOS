@@ -65,6 +65,8 @@ fn main() {
         "exec_start",
         "exec_target",
         "spawn_parent",
+        "spawn_exec_parent",
+        "spawn_exec_child",
         "wait_child",
         "wait_slow",
     ] {

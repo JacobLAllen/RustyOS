@@ -833,16 +833,20 @@ fn print_phase8(result: &user::Phase8Result) {
         paging::USER_IMAGE_LIMIT
     );
     kprintln!(
-        "RUSTYOS_KERNEL_USER_PROC ok={} files={} files_ok={} exec_code={} spawn_code={} exec_calls={} exec_ok={} exec_errors={} exec_freed_frames={} spawn_calls={} spawn_ok={} spawn_errors={} wait_calls={} wait_reaped={} wait_errors={} wait_blocks={} orphans_reaped={} output_match={} output_bytes={} frames_before={} frames_after={} frame_leak={} heap_before={} heap_after={} heap_leak={} alive={} cr3_restored={} invariants={}",
+        "RUSTYOS_KERNEL_USER_PROC ok={} files={} files_ok={} exec_code={} spawn_code={} spawn_exec_code={} exec_calls={} exec_ok={} exec_errors={} exec_freed_frames={} child_exec_calls={} child_exec_ok={} child_exec_freed_frames={} spawn_calls={} spawn_ok={} spawn_errors={} wait_calls={} wait_reaped={} wait_errors={} wait_blocks={} orphans_reaped={} output_match={} output_bytes={} frames_before={} frames_after={} frame_leak={} heap_before={} heap_after={} heap_leak={} alive={} cr3_restored={} invariants={}",
         result.proc_ok,
         result.files,
         result.files_ok,
         result.exec_code,
         result.spawn_code,
+        result.spawn_exec_code,
         result.exec_calls,
         result.exec_ok,
         result.exec_errors,
         result.exec_freed_frames,
+        result.child_exec_calls,
+        result.child_exec_ok,
+        result.child_exec_freed_frames,
         result.spawn_calls,
         result.spawn_ok,
         result.spawn_errors,

@@ -1,8 +1,8 @@
 //! Phase 8 exec target program.
 //!
-//! Runs after exec replaces exec_start. The old fixed mapping must be gone and
-//! the new mmap must be zero-filled, proving that exec used a fresh address
-//! space and memory layout.
+//! Runs after exec replaces exec_start or spawn_exec_child. The old fixed
+//! mapping must be gone and the new mmap must be zero-filled, proving that
+//! exec used a fresh address space and memory layout.
 
 #![no_std]
 #![no_main]

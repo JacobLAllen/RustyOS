@@ -299,7 +299,7 @@ Phase 8 adds user memory calls, process creation from ELF files, `exec`, and
   page-aligned hint must fit in the arena. Limits are 1024 pages per break or
   mmap call and 1024 mapped mmap pages per process.
 - The ELF loader reports each image end and rejects segments outside the image
-  area. `kernel/src/files.rs` embeds 13 named static ELF programs built by
+  area. `kernel/src/files.rs` embeds 15 named static ELF programs built by
   `build.rs`; `spawn` and `exec` look up exact names in that table because
   there is no file system yet.
 - `spawn` creates a child process with a fresh address space and stack and
@@ -319,13 +319,19 @@ Phase 8 adds user memory calls, process creation from ELF files, `exec`, and
   with `exec_target` (exit code `0x810d`); `spawn_parent` spawns `wait_slow`
   (exit code `0x8202`) and `wait_child` (exit code `0x8201`), blocks in wait,
   reaps both, leaves one unwaited `wait_child` child, and exits `0x8a5e`; the
-  kernel must reap that orphan when the parent exits. The exec and spawn tests
-  print `exec ok` and `spawn wait ok` (22 bytes total). Frame and heap usage
-  return to baseline, two threads remain, and the scheduler invariants hold.
+  kernel must reap that orphan when the parent exits. `spawn_exec_parent`
+  spawns `spawn_exec_child`, which grows the heap, maps an old fixed page,
+  sleeps, and execs `exec_target`; the parent blocks in wait, checks status
+  `0x810d`, reaps the child, and exits `0x8b0e`. The old child page tables must
+  be freed, the child exec counters must show one success with freed frames,
+  and frame and heap usage must return to baseline. The exec and spawn tests
+  print `exec ok` twice, `spawn wait ok`, and `spawn exec ok` (44 bytes total).
+  Two threads remain and the scheduler invariants hold.
 - New serial markers: `RUSTYOS_KERNEL_USER_MEM` reports memory call counts,
   rejection counts, the two new faults, caps, and layout constants;
   `RUSTYOS_KERNEL_USER_PROC` reports file-table and process results, `exec`,
-  `spawn`, `wait`, orphan reaping, output length, cleanup, and invariants. The splash has seven
+  child exec cleanup, `spawn`, `wait`, orphan reaping, output length, cleanup,
+  and invariants. The splash has seven
   stages, adding stage 97 ("User memory and processes ready" or "User memory
   and process check failed") before the 100% screen.
 

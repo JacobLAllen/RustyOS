@@ -1096,6 +1096,20 @@ pub fn current_user() -> Option<(u64, u64)> {
     }
 }
 
+/// Parent process ID of the current ring-3 process, if it has one.
+pub fn current_user_parent_pid() -> Option<u64> {
+    let sched = SCHED.lock();
+    if !sched.initialized || sched.current >= MAX_THREADS {
+        return None;
+    }
+    let thread = &sched.threads[sched.current];
+    if thread.pml4 == 0 {
+        None
+    } else {
+        Some(thread.parent_pid)
+    }
+}
+
 /// Memory layout of the current ring-3 process.
 pub fn current_user_memory() -> Option<UserMemory> {
     let sched = SCHED.lock();

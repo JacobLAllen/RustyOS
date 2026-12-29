@@ -14,6 +14,10 @@ static MEMTEST_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/memtest.el
 static EXEC_START_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exec_start.elf"));
 static EXEC_TARGET_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exec_target.elf"));
 static SPAWN_PARENT_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spawn_parent.elf"));
+static SPAWN_EXEC_PARENT_ELF: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/spawn_exec_parent.elf"));
+static SPAWN_EXEC_CHILD_ELF: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/spawn_exec_child.elf"));
 static WAIT_CHILD_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wait_child.elf"));
 static WAIT_SLOW_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wait_slow.elf"));
 static FAULT_READ_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fault_read.elf"));
@@ -24,7 +28,7 @@ static FAULT_UNMAP_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fault_
 static FAULT_MPROTECT_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fault_mprotect.elf"));
 
 /// Number of named ELF files available to `spawn` and `exec`.
-pub const FILE_COUNT: usize = 13;
+pub const FILE_COUNT: usize = 15;
 
 static FILES: [ElfFile; FILE_COUNT] = [
     ElfFile {
@@ -46,6 +50,14 @@ static FILES: [ElfFile; FILE_COUNT] = [
     ElfFile {
         name: "spawn_parent",
         image: SPAWN_PARENT_ELF,
+    },
+    ElfFile {
+        name: "spawn_exec_parent",
+        image: SPAWN_EXEC_PARENT_ELF,
+    },
+    ElfFile {
+        name: "spawn_exec_child",
+        image: SPAWN_EXEC_CHILD_ELF,
     },
     ElfFile {
         name: "wait_child",
@@ -114,6 +126,8 @@ pub fn self_check() -> bool {
         && lookup(b"memtest").is_some()
         && lookup(b"exec_target").is_some()
         && lookup(b"spawn_parent").is_some()
+        && lookup(b"spawn_exec_parent").is_some()
+        && lookup(b"spawn_exec_child").is_some()
         && lookup(b"wait_child").is_some()
         && lookup(b"wait_slow").is_some()
         && lookup(b"fault_unmap").is_some()

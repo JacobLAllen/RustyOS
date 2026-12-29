@@ -269,6 +269,7 @@ function verifyMarkers(log, label) {
     'hello from ring 3',
     'exec ok',
     'spawn wait ok',
+    'spawn exec ok',
     'RUSTYOS_KERNEL_SPLASH ok=true',
     'RUSTYOS_KERNEL_BOOT ok=true',
     'RUSTYOS_KERNEL_HALT',
@@ -1056,49 +1057,57 @@ function verifyMarkers(log, label) {
   }
 
   const userProc = log.match(
-    /RUSTYOS_KERNEL_USER_PROC ok=true files=(\d+) files_ok=true exec_code=(\d+) spawn_code=(\d+) exec_calls=(\d+) exec_ok=(\d+) exec_errors=(\d+) exec_freed_frames=(\d+) spawn_calls=(\d+) spawn_ok=(\d+) spawn_errors=(\d+) wait_calls=(\d+) wait_reaped=(\d+) wait_errors=(\d+) wait_blocks=(\d+) orphans_reaped=(\d+) output_match=true output_bytes=(\d+) frames_before=(\d+) frames_after=(\d+) frame_leak=(\d+) heap_before=(\d+) heap_after=(\d+) heap_leak=(\d+) alive=(\d+) cr3_restored=true invariants=true/,
+    /RUSTYOS_KERNEL_USER_PROC ok=true files=(\d+) files_ok=true exec_code=(\d+) spawn_code=(\d+) spawn_exec_code=(\d+) exec_calls=(\d+) exec_ok=(\d+) exec_errors=(\d+) exec_freed_frames=(\d+) child_exec_calls=(\d+) child_exec_ok=(\d+) child_exec_freed_frames=(\d+) spawn_calls=(\d+) spawn_ok=(\d+) spawn_errors=(\d+) wait_calls=(\d+) wait_reaped=(\d+) wait_errors=(\d+) wait_blocks=(\d+) orphans_reaped=(\d+) output_match=true output_bytes=(\d+) frames_before=(\d+) frames_after=(\d+) frame_leak=(\d+) heap_before=(\d+) heap_after=(\d+) heap_leak=(\d+) alive=(\d+) cr3_restored=true invariants=true/,
   );
   if (!userProc) throw new Error(`${label}: serial log has no valid user process marker`);
   const userFiles = Number(userProc[1]);
   const userExecCode = Number(userProc[2]);
   const userSpawnCode = Number(userProc[3]);
-  const userExecCalls = Number(userProc[4]);
-  const userExecOk = Number(userProc[5]);
-  const userExecErrors = Number(userProc[6]);
-  const userExecFreedFrames = Number(userProc[7]);
-  const userSpawnCalls = Number(userProc[8]);
-  const userSpawnOk = Number(userProc[9]);
-  const userSpawnErrors = Number(userProc[10]);
-  const userWaitCalls = Number(userProc[11]);
-  const userWaitReaped = Number(userProc[12]);
-  const userWaitErrors = Number(userProc[13]);
-  const userWaitBlocks = Number(userProc[14]);
-  const userOrphansReaped = Number(userProc[15]);
-  const userProcOutputBytes = Number(userProc[16]);
-  const userProcFramesBefore = Number(userProc[17]);
-  const userProcFramesAfter = Number(userProc[18]);
-  const userProcFrameLeak = Number(userProc[19]);
-  const userProcHeapBefore = Number(userProc[20]);
-  const userProcHeapAfter = Number(userProc[21]);
-  const userProcHeapLeak = Number(userProc[22]);
-  const userProcAlive = Number(userProc[23]);
+  const userSpawnExecCode = Number(userProc[4]);
+  const userExecCalls = Number(userProc[5]);
+  const userExecOk = Number(userProc[6]);
+  const userExecErrors = Number(userProc[7]);
+  const userExecFreedFrames = Number(userProc[8]);
+  const userChildExecCalls = Number(userProc[9]);
+  const userChildExecOk = Number(userProc[10]);
+  const userChildExecFreedFrames = Number(userProc[11]);
+  const userSpawnCalls = Number(userProc[12]);
+  const userSpawnOk = Number(userProc[13]);
+  const userSpawnErrors = Number(userProc[14]);
+  const userWaitCalls = Number(userProc[15]);
+  const userWaitReaped = Number(userProc[16]);
+  const userWaitErrors = Number(userProc[17]);
+  const userWaitBlocks = Number(userProc[18]);
+  const userOrphansReaped = Number(userProc[19]);
+  const userProcOutputBytes = Number(userProc[20]);
+  const userProcFramesBefore = Number(userProc[21]);
+  const userProcFramesAfter = Number(userProc[22]);
+  const userProcFrameLeak = Number(userProc[23]);
+  const userProcHeapBefore = Number(userProc[24]);
+  const userProcHeapAfter = Number(userProc[25]);
+  const userProcHeapLeak = Number(userProc[26]);
+  const userProcAlive = Number(userProc[27]);
   if (
-    userFiles !== 13 ||
+    userFiles !== 15 ||
     userExecCode !== 0x810d ||
     userSpawnCode !== 0x8a5e ||
-    userExecCalls !== 2 ||
-    userExecOk !== 1 ||
+    userSpawnExecCode !== 0x8b0e ||
+    userExecCalls !== 3 ||
+    userExecOk !== 2 ||
     userExecErrors !== 1 ||
     userExecFreedFrames < 1 ||
-    userSpawnCalls !== 6 ||
-    userSpawnOk !== 3 ||
+    userChildExecCalls !== 1 ||
+    userChildExecOk !== 1 ||
+    userChildExecFreedFrames < 14 ||
+    userSpawnCalls !== 7 ||
+    userSpawnOk !== 4 ||
     userSpawnErrors !== 3 ||
-    userWaitCalls !== 6 ||
-    userWaitReaped !== 2 ||
-    userWaitErrors !== 4 ||
-    userWaitBlocks < 1 ||
+    userWaitCalls !== 8 ||
+    userWaitReaped !== 3 ||
+    userWaitErrors !== 5 ||
+    userWaitBlocks !== 2 ||
     userOrphansReaped !== 1 ||
-    userProcOutputBytes !== 22 ||
+    userProcOutputBytes !== 44 ||
     userProcFramesBefore < 1 ||
     userProcFramesAfter !== userProcFramesBefore ||
     userProcFrameLeak !== 0 ||
@@ -1108,7 +1117,7 @@ function verifyMarkers(log, label) {
     userProcAlive !== 2
   ) {
     throw new Error(
-      `${label}: user process marker looks invalid: files=${userFiles} exec=${userExecCode}/${userExecCalls}/${userExecOk}/${userExecErrors}/freed${userExecFreedFrames} spawn=${userSpawnCode}/${userSpawnCalls}/${userSpawnOk}/${userSpawnErrors} wait=${userWaitCalls}/${userWaitReaped}/${userWaitErrors}/blocks${userWaitBlocks} orphans=${userOrphansReaped} output=${userProcOutputBytes} frames=${userProcFramesBefore}->${userProcFramesAfter}/leak${userProcFrameLeak} heap=${userProcHeapBefore}->${userProcHeapAfter}/leak${userProcHeapLeak} alive=${userProcAlive}`,
+      `${label}: user process marker looks invalid: files=${userFiles} exec=${userExecCode}/${userExecCalls}/${userExecOk}/${userExecErrors}/freed${userExecFreedFrames} childExec=${userChildExecCalls}/${userChildExecOk}/freed${userChildExecFreedFrames} spawn=${userSpawnCode}/${userSpawnCalls}/${userSpawnOk}/${userSpawnErrors} spawnExec=${userSpawnExecCode} wait=${userWaitCalls}/${userWaitReaped}/${userWaitErrors}/blocks${userWaitBlocks} orphans=${userOrphansReaped} output=${userProcOutputBytes} frames=${userProcFramesBefore}->${userProcFramesAfter}/leak${userProcFrameLeak} heap=${userProcHeapBefore}->${userProcHeapAfter}/leak${userProcHeapLeak} alive=${userProcAlive}`,
     );
   }
 
@@ -1400,8 +1409,10 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_USER_FAULT ok=true pid=9 vector=14 name=page-fault error=0x7 rip=0x400042 cs=0x2b rflags=0x246 cr2=0x40000000 rsp=0x7fffffffeff0 code=0xfa00000e',
   'exec ok',
   'spawn wait ok',
+  'exec ok',
+  'spawn exec ok',
   'RUSTYOS_KERNEL_USER_MEM ok=true mem_code=32781 brk_calls=12 brk_ok=5 brk_errors=2 mmap_calls=12 mmap_ok=8 mmap_errors=4 unmap_calls=9 unmap_ok=7 unmap_errors=2 mprotect_calls=7 mprotect_ok=3 mprotect_errors=4 wx_rejected=2 bad_range_rejected=6 invalid_prot_rejected=2 faults=2 unmap_fault_pid=8 unmap_fault_vec=14 unmap_fault_error=4 unmap_cr2_ok=true unmap_code_ok=true mprotect_fault_pid=9 mprotect_fault_vec=14 mprotect_fault_error=7 mprotect_cr2_ok=true mprotect_code_ok=true user_fault_cs=true max_brk_pages=1024 max_mmap_pages=1024 mmap_base=0x40000000 mmap_limit=0x50000000 image_limit=0x20000000',
-  'RUSTYOS_KERNEL_USER_PROC ok=true files=13 files_ok=true exec_code=33037 spawn_code=35422 exec_calls=2 exec_ok=1 exec_errors=1 exec_freed_frames=18 spawn_calls=6 spawn_ok=3 spawn_errors=3 wait_calls=6 wait_reaped=2 wait_errors=4 wait_blocks=1 orphans_reaped=1 output_match=true output_bytes=22 frames_before=65090 frames_after=65090 frame_leak=0 heap_before=16384 heap_after=16384 heap_leak=0 alive=2 cr3_restored=true invariants=true',
+  'RUSTYOS_KERNEL_USER_PROC ok=true files=15 files_ok=true exec_code=33037 spawn_code=35422 spawn_exec_code=35598 exec_calls=3 exec_ok=2 exec_errors=1 exec_freed_frames=36 child_exec_calls=1 child_exec_ok=1 child_exec_freed_frames=18 spawn_calls=7 spawn_ok=4 spawn_errors=3 wait_calls=8 wait_reaped=3 wait_errors=5 wait_blocks=2 orphans_reaped=1 output_match=true output_bytes=44 frames_before=65090 frames_after=65090 frame_leak=0 heap_before=16384 heap_after=16384 heap_leak=0 alive=2 cr3_restored=true invariants=true',
   'RUSTYOS_KERNEL_SPLASH ok=true stages=7 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_BOOT ok=true',
   'RUSTYOS_KERNEL_HALT',
@@ -2026,22 +2037,26 @@ function selfTest() {
     ['bad user mem mmap limit', mutateMem('mmap_limit=0x50000000', 'mmap_limit=0x60000000')],
     ['bad user mem image limit', mutateMem('image_limit=0x20000000', 'image_limit=0x10000000')],
     ['missing user proc marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_USER_PROC ok=true', 'RUSTYOS_KERNEL_OTHER ok=true')],
-    ['bad user proc files', mutateProc('files=13', 'files=12')],
+    ['bad user proc files', mutateProc('files=15', 'files=14')],
     ['bad user proc exec code', mutateProc('exec_code=33037', 'exec_code=33036')],
     ['bad user proc spawn code', mutateProc('spawn_code=35422', 'spawn_code=35421')],
-    ['bad user proc exec calls', mutateProc('exec_calls=2', 'exec_calls=1')],
-    ['bad user proc exec ok', mutateProc('exec_ok=1', 'exec_ok=0')],
+    ['bad user proc spawn exec code', mutateProc('spawn_exec_code=35598', 'spawn_exec_code=35597')],
+    ['bad user proc exec calls', mutateProc('exec_calls=3', 'exec_calls=2')],
+    ['bad user proc exec ok', mutateProc('exec_ok=2', 'exec_ok=1')],
     ['bad user proc exec errors', mutateProc('exec_errors=1', 'exec_errors=0')],
-    ['bad user proc exec freed frames', mutateProc('exec_freed_frames=18', 'exec_freed_frames=0')],
-    ['bad user proc spawn calls', mutateProc('spawn_calls=6', 'spawn_calls=5')],
-    ['bad user proc spawn ok', mutateProc('spawn_ok=3', 'spawn_ok=2')],
+    ['bad user proc exec freed frames', mutateProc('exec_freed_frames=36', 'exec_freed_frames=0')],
+    ['bad user proc child exec calls', mutateProc('child_exec_calls=1', 'child_exec_calls=0')],
+    ['bad user proc child exec ok', mutateProc('child_exec_ok=1', 'child_exec_ok=0')],
+    ['bad user proc child exec freed frames', mutateProc('child_exec_freed_frames=18', 'child_exec_freed_frames=0')],
+    ['bad user proc spawn calls', mutateProc('spawn_calls=7', 'spawn_calls=6')],
+    ['bad user proc spawn ok', mutateProc('spawn_ok=4', 'spawn_ok=3')],
     ['bad user proc spawn errors', mutateProc('spawn_errors=3', 'spawn_errors=2')],
-    ['bad user proc wait calls', mutateProc('wait_calls=6', 'wait_calls=5')],
-    ['bad user proc wait reaped', mutateProc('wait_reaped=2', 'wait_reaped=1')],
-    ['bad user proc wait errors', mutateProc('wait_errors=4', 'wait_errors=3')],
-    ['bad user proc wait blocks', mutateProc('wait_blocks=1', 'wait_blocks=0')],
+    ['bad user proc wait calls', mutateProc('wait_calls=8', 'wait_calls=7')],
+    ['bad user proc wait reaped', mutateProc('wait_reaped=3', 'wait_reaped=2')],
+    ['bad user proc wait errors', mutateProc('wait_errors=5', 'wait_errors=4')],
+    ['bad user proc wait blocks', mutateProc('wait_blocks=2', 'wait_blocks=0')],
     ['bad user proc orphans reaped', mutateProc('orphans_reaped=1', 'orphans_reaped=0')],
-    ['bad user proc output bytes', mutateProc('output_bytes=22', 'output_bytes=21')],
+    ['bad user proc output bytes', mutateProc('output_bytes=44', 'output_bytes=43')],
     ['bad user proc frames mismatch', mutateProc('frames_before=65090 frames_after=65090', 'frames_before=65090 frames_after=65089')],
     ['bad user proc frame leak', mutateProc('frame_leak=0', 'frame_leak=1')],
     ['bad user proc heap mismatch', mutateProc('heap_before=16384 heap_after=16384', 'heap_before=16384 heap_after=32768')],

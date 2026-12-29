@@ -59,8 +59,10 @@ const HELLO_EXIT_CODE: usize = 0x700d;
 const MEM_EXIT_CODE: usize = 0x800d;
 const EXEC_EXIT_CODE: usize = 0x810d;
 const SPAWN_EXIT_CODE: usize = 0x8a5e;
+const SPAWN_EXEC_EXIT_CODE: usize = 0x8b0e;
 const EXEC_MESSAGE: [u8; 8] = *b"exec ok\n";
 const SPAWN_MESSAGE: [u8; 14] = *b"spawn wait ok\n";
+const SPAWN_EXEC_MESSAGE: [u8; 14] = *b"spawn exec ok\n";
 const MAX_SLEEP_TICKS: u64 = 250;
 /// Exit code base for a ring-3 process killed by CPU exception `vector`.
 pub const USER_FAULT_CODE_BASE: usize = 0xfa00_0000;
@@ -108,6 +110,9 @@ static EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
 static EXEC_OK: AtomicU64 = AtomicU64::new(0);
 static EXEC_ERRORS: AtomicU64 = AtomicU64::new(0);
 static EXEC_FREED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static CHILD_EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
+static CHILD_EXEC_OK: AtomicU64 = AtomicU64::new(0);
+static CHILD_EXEC_FREED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
 static WAIT_REAPED: AtomicU64 = AtomicU64::new(0);
 static WAIT_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -241,6 +246,9 @@ fn reset_phase8_stats() {
         &EXEC_OK,
         &EXEC_ERRORS,
         &EXEC_FREED_FRAMES,
+        &CHILD_EXEC_CALLS,
+        &CHILD_EXEC_OK,
+        &CHILD_EXEC_FREED_FRAMES,
         &WAIT_CALLS,
         &WAIT_REAPED,
         &WAIT_ERRORS,
@@ -664,6 +672,10 @@ fn sys_spawn(root: u64, parent_pid: u64, pointer: u64, length: u64) -> i64 {
 
 fn sys_exec(frame: *mut TrapFrame, root: u64, pointer: u64, length: u64) -> *mut TrapFrame {
     EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+    let child_exec = scheduler::current_user_parent_pid().is_some_and(|parent| parent != 0);
+    if child_exec {
+        CHILD_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     let fail = |code: i64, frame: *mut TrapFrame| -> *mut TrapFrame {
         EXEC_ERRORS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: The interrupt dispatcher passes a valid TrapFrame pointer.
@@ -693,6 +705,10 @@ fn sys_exec(frame: *mut TrapFrame, root: u64, pointer: u64, length: u64) -> *mut
             match paging::destroy_user_tables(old_root) {
                 Ok(freed) => {
                     EXEC_FREED_FRAMES.fetch_add(freed, Ordering::Relaxed);
+                    if child_exec {
+                        CHILD_EXEC_FREED_FRAMES.fetch_add(freed, Ordering::Relaxed);
+                        CHILD_EXEC_OK.fetch_add(1, Ordering::Relaxed);
+                    }
                     EXEC_OK.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(_) => {
@@ -1590,10 +1606,14 @@ pub struct Phase8Result {
     pub user_fault_cs: bool,
     pub exec_code: usize,
     pub spawn_code: usize,
+    pub spawn_exec_code: usize,
     pub exec_calls: u64,
     pub exec_ok: u64,
     pub exec_errors: u64,
     pub exec_freed_frames: u64,
+    pub child_exec_calls: u64,
+    pub child_exec_ok: u64,
+    pub child_exec_freed_frames: u64,
     pub spawn_calls: u64,
     pub spawn_ok: u64,
     pub spawn_errors: u64,
@@ -1641,6 +1661,7 @@ pub fn run_phase8_tests() -> Phase8Result {
     let mem_code = run_program(elf_file(b"memtest"));
     let exec_code = run_program(elf_file(b"exec_start"));
     let spawn_code = run_program(elf_file(b"spawn_parent"));
+    let spawn_exec_code = run_program(elf_file(b"spawn_exec_parent"));
     let orphans_reaped = scheduler::orphan_reaps().saturating_sub(orphans_before);
 
     let output_bytes = OUTPUT_BYTES
@@ -1648,12 +1669,25 @@ pub fn run_phase8_tests() -> Phase8Result {
         .saturating_sub(output_offset);
     let output_match = {
         let log = OUTPUT_LOG.lock();
-        let expected = EXEC_MESSAGE.len() + SPAWN_MESSAGE.len();
+        let expected_messages: [&[u8]; 4] = [
+            &EXEC_MESSAGE,
+            &SPAWN_MESSAGE,
+            &EXEC_MESSAGE,
+            &SPAWN_EXEC_MESSAGE,
+        ];
+        let expected: usize = expected_messages.iter().map(|message| message.len()).sum();
         let end = log_offset + expected;
-        log.len >= end
-            && log_offset + output_bytes as usize == end
-            && log.bytes[log_offset..log_offset + EXEC_MESSAGE.len()] == EXEC_MESSAGE
-            && log.bytes[log_offset + EXEC_MESSAGE.len()..end] == SPAWN_MESSAGE
+        let mut offset = log_offset;
+        let mut messages_match = true;
+        for message in expected_messages {
+            let next = offset + message.len();
+            if next > log.len || &log.bytes[offset..next] != message {
+                messages_match = false;
+                break;
+            }
+            offset = next;
+        }
+        log.len >= end && log_offset + output_bytes as usize == end && messages_match
     };
 
     let faults = fault_record().count.saturating_sub(faults_before);
@@ -1719,10 +1753,14 @@ pub fn run_phase8_tests() -> Phase8Result {
         user_fault_cs,
         exec_code,
         spawn_code,
+        spawn_exec_code,
         exec_calls: EXEC_CALLS.load(Ordering::SeqCst),
         exec_ok: EXEC_OK.load(Ordering::SeqCst),
         exec_errors: EXEC_ERRORS.load(Ordering::SeqCst),
         exec_freed_frames: EXEC_FREED_FRAMES.load(Ordering::SeqCst),
+        child_exec_calls: CHILD_EXEC_CALLS.load(Ordering::SeqCst),
+        child_exec_ok: CHILD_EXEC_OK.load(Ordering::SeqCst),
+        child_exec_freed_frames: CHILD_EXEC_FREED_FRAMES.load(Ordering::SeqCst),
         spawn_calls: SPAWN_CALLS.load(Ordering::SeqCst),
         spawn_ok: SPAWN_OK.load(Ordering::SeqCst),
         spawn_errors: SPAWN_ERRORS.load(Ordering::SeqCst),
@@ -1776,20 +1814,25 @@ pub fn run_phase8_tests() -> Phase8Result {
         && result.files == files::FILE_COUNT as u64
         && result.exec_code == EXEC_EXIT_CODE
         && result.spawn_code == SPAWN_EXIT_CODE
-        && result.exec_calls == 2
-        && result.exec_ok == 1
+        && result.spawn_exec_code == SPAWN_EXEC_EXIT_CODE
+        && result.exec_calls == 3
+        && result.exec_ok == 2
         && result.exec_errors == 1
         && result.exec_freed_frames > 0
-        && result.spawn_calls == 6
-        && result.spawn_ok == 3
+        && result.child_exec_calls == 1
+        && result.child_exec_ok == 1
+        && result.child_exec_freed_frames >= 14
+        && result.spawn_calls == 7
+        && result.spawn_ok == 4
         && result.spawn_errors == 3
-        && result.wait_calls == 6
-        && result.wait_reaped == 2
-        && result.wait_errors == 4
-        && result.wait_blocks >= 1
+        && result.wait_calls == 8
+        && result.wait_reaped == 3
+        && result.wait_errors == 5
+        && result.wait_blocks == 2
         && result.orphans_reaped == 1
         && result.output_match
-        && result.output_bytes == (EXEC_MESSAGE.len() + SPAWN_MESSAGE.len()) as u64
+        && result.output_bytes
+            == (EXEC_MESSAGE.len() * 2 + SPAWN_MESSAGE.len() + SPAWN_EXEC_MESSAGE.len()) as u64
         && result.frame_leak == 0
         && result.heap_leak == 0
         && result.alive == 2
