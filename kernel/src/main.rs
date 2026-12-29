@@ -24,6 +24,7 @@ macro_rules! kprintln {
     }};
 }
 
+mod block;
 mod console;
 mod elf;
 mod font;
@@ -35,7 +36,9 @@ mod limine;
 mod memory;
 mod paging;
 mod panic_screen;
+mod pci;
 mod port;
+mod rfs;
 mod scheduler;
 mod serial;
 mod splash;
@@ -43,6 +46,7 @@ mod store_format;
 mod sync;
 mod timer;
 mod user;
+mod virtio_blk;
 
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
@@ -732,6 +736,101 @@ fn check_fs() -> bool {
     ok
 }
 
+fn check_volume() -> rfs::VolumeInitResult {
+    let result = rfs::init_and_test();
+    if result.driver_ok {
+        kprintln!(
+            "RUSTYOS_KERNEL_VIRTIO_BLK ok=true pci={:02x}:{:02x}.{} io=0x{:x} capacity_sectors={} blocks={} queue_size={} flush={} features=0x{:x}",
+            result.bus,
+            result.slot,
+            result.function,
+            result.io_base,
+            result.capacity_sectors,
+            result.driver_blocks,
+            result.queue_size,
+            result.flush,
+            result.device_features
+        );
+    } else {
+        kprintln!(
+            "RUSTYOS_KERNEL_VIRTIO_BLK ok=false reason={}",
+            result.driver_reason
+        );
+    }
+    if result.volume_ok {
+        kprintln!(
+            "RUSTYOS_KERNEL_VOLUME ok={} fresh={} total_blocks={} block_size={} journal_entries={} generation={} files={} boot_count={} previous_count={} persisted={} api_checks={} api_ok={} crash_cases={} crash_ok={} corrupt_rejected={} corrupt_ok={} sync_ok={}",
+            result.ok,
+            result.fresh,
+            result.total_blocks,
+            block::BLOCK_SIZE,
+            result.journal_entries,
+            result.generation,
+            result.files,
+            result.boot_count,
+            result.previous_count,
+            result.persisted,
+            result.api_checks,
+            result.api_ok,
+            result.crash_cases,
+            result.crash_ok,
+            result.corrupt_rejected,
+            result.corrupt_ok,
+            result.sync_ok
+        );
+    } else {
+        kprintln!("RUSTYOS_KERNEL_VOLUME ok=false reason={}", result.reason);
+    }
+    result
+}
+
+fn check_user_fs() -> bool {
+    let result = user::run_user_fs_tests();
+    if result.ok {
+        kprintln!(
+            "RUSTYOS_KERNEL_USER_FS ok=true code={} create_calls={} create_ok={} create_errors={} read_calls={} read_ok={} read_errors={} write_calls={} write_ok={} write_errors={} remove_calls={} remove_ok={} remove_errors={} stat_calls={} stat_ok={} stat_errors={} list_calls={} list_ok={} list_errors={} sync_calls={} sync_ok={} sync_errors={} bytes_read={} bytes_written={} fault_errors={} file_ok={} frames_before={} frames_after={} frame_leak={} heap_before={} heap_after={} heap_leak={} alive={} cr3_restored={} invariants={}",
+            result.code,
+            result.create_calls,
+            result.create_ok,
+            result.create_errors,
+            result.read_calls,
+            result.read_ok,
+            result.read_errors,
+            result.write_calls,
+            result.write_ok,
+            result.write_errors,
+            result.remove_calls,
+            result.remove_ok,
+            result.remove_errors,
+            result.stat_calls,
+            result.stat_ok,
+            result.stat_errors,
+            result.list_calls,
+            result.list_ok,
+            result.list_errors,
+            result.sync_calls,
+            result.sync_ok,
+            result.sync_errors,
+            result.bytes_read,
+            result.bytes_written,
+            result.fault_errors,
+            result.file_ok,
+            result.frames_before,
+            result.frames_after,
+            result.frame_leak,
+            result.heap_before,
+            result.heap_after,
+            result.heap_leak,
+            result.alive,
+            result.cr3_restored,
+            result.invariants
+        );
+    } else {
+        kprintln!("RUSTYOS_KERNEL_USER_FS ok=false reason={}", result.reason);
+    }
+    result.ok
+}
+
 fn check_user_init() -> bool {
     let info = user::init_info();
     let ok = info.max_processes == scheduler::MAX_THREADS - 2
@@ -1143,6 +1242,8 @@ fn kernel_main() -> ! {
     let mut user_ok = false;
     let mut phase8_mem_ok = false;
     let mut phase8_proc_ok = false;
+    let mut volume_ok = false;
+    let mut user_fs_ok = false;
     let mut splash_stages = 0u32;
     if let (Some(map), Some(hhdm)) = (memmap, hhdm) {
         match PhysAllocator::init(hhdm, &map) {
@@ -1226,12 +1327,20 @@ fn kernel_main() -> ! {
                                 splash_stages += 1;
                             }
                         }
+                        if heap_ok && paging_ok {
+                            let volume = check_volume();
+                            volume_ok = volume.ok;
+                        } else {
+                            kprintln!("RUSTYOS_KERNEL_VIRTIO_BLK ok=false reason=heap");
+                            kprintln!("RUSTYOS_KERNEL_VOLUME ok=false reason=heap");
+                        }
                         if sched_init_ok && sched_ok && preempt_ok {
                             if !fs_ok {
                                 kprintln!("RUSTYOS_KERNEL_USER_ELF ok=false reason=fs");
                                 kprintln!("RUSTYOS_KERNEL_USER ok=false reason=fs");
                                 kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=fs");
                                 kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=fs");
+                                kprintln!("RUSTYOS_KERNEL_USER_FS ok=false reason=fs");
                             } else {
                                 user_init_ok = check_user_init();
                                 if user_init_ok {
@@ -1241,15 +1350,24 @@ fn kernel_main() -> ! {
                                         let (mem_ok, proc_ok) = check_phase8();
                                         phase8_mem_ok = mem_ok;
                                         phase8_proc_ok = proc_ok;
+                                        if mem_ok && proc_ok {
+                                            user_fs_ok = check_user_fs();
+                                        } else {
+                                            kprintln!(
+                                                "RUSTYOS_KERNEL_USER_FS ok=false reason=phase8"
+                                            );
+                                        }
                                     } else {
                                         kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=user");
                                         kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=user");
+                                        kprintln!("RUSTYOS_KERNEL_USER_FS ok=false reason=user");
                                     }
                                 } else {
                                     kprintln!("RUSTYOS_KERNEL_USER_ELF ok=false reason=user-init");
                                     kprintln!("RUSTYOS_KERNEL_USER ok=false reason=user-init");
                                     kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=user-init");
                                     kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=user-init");
+                                    kprintln!("RUSTYOS_KERNEL_USER_FS ok=false reason=user-init");
                                 }
                             }
                         }
@@ -1270,6 +1388,16 @@ fn kernel_main() -> ! {
                                 "User memory check failed"
                             };
                             if splash::draw(97, stage).drawn {
+                                splash_stages += 1;
+                            }
+                        }
+                        if display_ok {
+                            let stage = if volume_ok && user_fs_ok {
+                                "Persistent storage ready"
+                            } else {
+                                "Persistent storage check failed"
+                            };
+                            if splash::draw(98, stage).drawn {
                                 splash_stages += 1;
                             }
                         }
@@ -1302,7 +1430,9 @@ fn kernel_main() -> ! {
             && user_elf_ok
             && user_ok
             && phase8_mem_ok
-            && phase8_proc_ok;
+            && phase8_proc_ok
+            && volume_ok
+            && user_fs_ok;
         let stage = if checks_ok {
             "Boot checks passed"
         } else {
@@ -1312,7 +1442,7 @@ fn kernel_main() -> ! {
         if info.drawn {
             splash_stages += 1;
         }
-        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 8 && checks_ok;
+        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 9 && checks_ok;
         kprintln!(
             "RUSTYOS_KERNEL_SPLASH ok={} stages={} progress={} width={} height={} logo={} wordmark={} bar={} footer={} stage=\"{}\"",
             splash_ok,
@@ -1349,6 +1479,8 @@ fn kernel_main() -> ! {
         && user_ok
         && phase8_mem_ok
         && phase8_proc_ok
+        && volume_ok
+        && user_fs_ok
         && splash_ok;
     #[cfg(rustyos_fatal_fault_test)]
     if ok {

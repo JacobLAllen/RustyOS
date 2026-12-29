@@ -25,7 +25,7 @@ pub const MAX_FILE_SIZE: u32 = 4 * 1024 * 1024;
 pub const MAX_STORE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Program files in the store, in sorted directory order.
-pub const PROGRAM_NAMES: [&str; 15] = [
+pub const PROGRAM_NAMES: [&str; 16] = [
     "exec_start",
     "exec_target",
     "fault_kernel",
@@ -34,6 +34,7 @@ pub const PROGRAM_NAMES: [&str; 15] = [
     "fault_read",
     "fault_unmap",
     "fault_write",
+    "fstest",
     "hello",
     "memtest",
     "spawn_exec_child",

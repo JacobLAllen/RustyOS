@@ -228,7 +228,186 @@ function parseRegisterMarker(log, fromIndex = 0) {
   return registers;
 }
 
-function verifyMarkers(log, label) {
+const DEFAULT_VOLUME_EXPECTATION = {
+  fresh: true,
+  bootCount: 1,
+  previousCount: 0,
+  persisted: false,
+  generation: 10,
+  files: 1,
+};
+
+function parseVirtioBlkMarker(log, label) {
+  const match = log.match(
+    /RUSTYOS_KERNEL_VIRTIO_BLK ok=true pci=([0-9a-f]{2}):([0-9a-f]{2})\.(\d) io=0x([0-9a-f]+) capacity_sectors=(\d+) blocks=(\d+) queue_size=(\d+) flush=(true|false) features=0x([0-9a-f]+)/,
+  );
+  if (!match) throw new Error(`${label}: serial log has no valid virtio-blk marker`);
+  const info = {
+    bus: parseInt(match[1], 16),
+    slot: parseInt(match[2], 16),
+    function: Number(match[3]),
+    ioBase: parseInt(match[4], 16),
+    capacitySectors: Number(match[5]),
+    blocks: Number(match[6]),
+    queueSize: Number(match[7]),
+    flush: match[8] === 'true',
+    features: BigInt(`0x${match[9]}`),
+  };
+  if (
+    info.bus > 7 ||
+    info.slot > 31 ||
+    info.function > 7 ||
+    info.ioBase < 0x100 ||
+    info.ioBase > 0xfffc ||
+    info.ioBase % 4 !== 0 ||
+    info.capacitySectors !== 8192 ||
+    info.blocks !== 1024 ||
+    info.queueSize !== 256 ||
+    !info.flush ||
+    (info.features & 0x200n) === 0n
+  ) {
+    throw new Error(
+      `${label}: virtio-blk marker looks invalid: pci=${info.bus.toString(16)}:${info.slot.toString(16)}.${info.function} io=0x${info.ioBase.toString(16)} capacity=${info.capacitySectors} blocks=${info.blocks} queue=${info.queueSize} flush=${info.flush} features=0x${info.features.toString(16)}`,
+    );
+  }
+  return info;
+}
+
+function parseVolumeMarker(log, label, expected = DEFAULT_VOLUME_EXPECTATION) {
+  const match = log.match(
+    /RUSTYOS_KERNEL_VOLUME ok=true fresh=(true|false) total_blocks=(\d+) block_size=(\d+) journal_entries=(\d+) generation=(\d+) files=(\d+) boot_count=(\d+) previous_count=(\d+) persisted=(true|false) api_checks=(\d+) api_ok=(true|false) crash_cases=(\d+) crash_ok=(true|false) corrupt_rejected=(\d+) corrupt_ok=(true|false) sync_ok=(true|false)/,
+  );
+  if (!match) throw new Error(`${label}: serial log has no valid volume marker`);
+  const info = {
+    fresh: match[1] === 'true',
+    totalBlocks: Number(match[2]),
+    blockSize: Number(match[3]),
+    journalEntries: Number(match[4]),
+    generation: Number(match[5]),
+    files: Number(match[6]),
+    bootCount: Number(match[7]),
+    previousCount: Number(match[8]),
+    persisted: match[9] === 'true',
+    apiChecks: Number(match[10]),
+    apiOk: match[11] === 'true',
+    crashCases: Number(match[12]),
+    crashOk: match[13] === 'true',
+    corruptRejected: Number(match[14]),
+    corruptOk: match[15] === 'true',
+    syncOk: match[16] === 'true',
+  };
+  if (
+    info.totalBlocks !== 1024 ||
+    info.blockSize !== 4096 ||
+    info.journalEntries !== 20 ||
+    info.files !== expected.files ||
+    info.apiChecks !== 24 ||
+    !info.apiOk ||
+    info.crashCases !== 104 ||
+    !info.crashOk ||
+    info.corruptRejected !== 6 ||
+    !info.corruptOk ||
+    !info.syncOk ||
+    info.fresh !== expected.fresh ||
+    info.bootCount !== expected.bootCount ||
+    info.previousCount !== expected.previousCount ||
+    info.persisted !== expected.persisted ||
+    info.generation !== expected.generation
+  ) {
+    throw new Error(
+      `${label}: volume marker looks invalid: fresh=${info.fresh} total=${info.totalBlocks} block=${info.blockSize} journal=${info.journalEntries} generation=${info.generation} files=${info.files} boot=${info.bootCount} previous=${info.previousCount} persisted=${info.persisted} api=${info.apiChecks}/${info.apiOk} crash=${info.crashCases}/${info.crashOk} corrupt=${info.corruptRejected}/${info.corruptOk} sync=${info.syncOk} expected=${JSON.stringify(expected)}`,
+    );
+  }
+  return info;
+}
+
+function parseUserFsMarker(log, label) {
+  const match = log.match(
+    /RUSTYOS_KERNEL_USER_FS ok=true code=(\d+) create_calls=(\d+) create_ok=(\d+) create_errors=(\d+) read_calls=(\d+) read_ok=(\d+) read_errors=(\d+) write_calls=(\d+) write_ok=(\d+) write_errors=(\d+) remove_calls=(\d+) remove_ok=(\d+) remove_errors=(\d+) stat_calls=(\d+) stat_ok=(\d+) stat_errors=(\d+) list_calls=(\d+) list_ok=(\d+) list_errors=(\d+) sync_calls=(\d+) sync_ok=(\d+) sync_errors=(\d+) bytes_read=(\d+) bytes_written=(\d+) fault_errors=(\d+) file_ok=(true|false) frames_before=(\d+) frames_after=(\d+) frame_leak=(\d+) heap_before=(\d+) heap_after=(\d+) heap_leak=(\d+) alive=(\d+) cr3_restored=(true|false) invariants=(true|false)/,
+  );
+  if (!match) throw new Error(`${label}: serial log has no valid user file-system marker`);
+  const info = {
+    code: Number(match[1]),
+    createCalls: Number(match[2]),
+    createOk: Number(match[3]),
+    createErrors: Number(match[4]),
+    readCalls: Number(match[5]),
+    readOk: Number(match[6]),
+    readErrors: Number(match[7]),
+    writeCalls: Number(match[8]),
+    writeOk: Number(match[9]),
+    writeErrors: Number(match[10]),
+    removeCalls: Number(match[11]),
+    removeOk: Number(match[12]),
+    removeErrors: Number(match[13]),
+    statCalls: Number(match[14]),
+    statOk: Number(match[15]),
+    statErrors: Number(match[16]),
+    listCalls: Number(match[17]),
+    listOk: Number(match[18]),
+    listErrors: Number(match[19]),
+    syncCalls: Number(match[20]),
+    syncOkCount: Number(match[21]),
+    syncErrors: Number(match[22]),
+    bytesRead: Number(match[23]),
+    bytesWritten: Number(match[24]),
+    faultErrors: Number(match[25]),
+    fileOk: match[26] === 'true',
+    framesBefore: Number(match[27]),
+    framesAfter: Number(match[28]),
+    frameLeak: Number(match[29]),
+    heapBefore: Number(match[30]),
+    heapAfter: Number(match[31]),
+    heapLeak: Number(match[32]),
+    alive: Number(match[33]),
+    cr3Restored: match[34] === 'true',
+    invariants: match[35] === 'true',
+  };
+  if (
+    info.code !== 0x900d ||
+    info.createCalls !== 3 ||
+    info.createOk !== 2 ||
+    info.createErrors !== 1 ||
+    info.readCalls !== 7 ||
+    info.readOk !== 5 ||
+    info.readErrors !== 2 ||
+    info.writeCalls !== 6 ||
+    info.writeOk !== 3 ||
+    info.writeErrors !== 3 ||
+    info.removeCalls !== 2 ||
+    info.removeOk !== 1 ||
+    info.removeErrors !== 1 ||
+    info.statCalls !== 2 ||
+    info.statOk !== 1 ||
+    info.statErrors !== 1 ||
+    info.listCalls !== 4 ||
+    info.listOk !== 3 ||
+    info.listErrors !== 1 ||
+    info.syncCalls !== 1 ||
+    info.syncOkCount !== 1 ||
+    info.syncErrors !== 0 ||
+    info.bytesRead !== 60 ||
+    info.bytesWritten !== 37 ||
+    info.faultErrors !== 2 ||
+    !info.fileOk ||
+    info.framesBefore < 1 ||
+    info.framesAfter !== info.framesBefore ||
+    info.frameLeak !== 0 ||
+    info.heapBefore < 1 ||
+    info.heapAfter !== info.heapBefore ||
+    info.heapLeak !== 0 ||
+    info.alive !== 2 ||
+    !info.cr3Restored ||
+    !info.invariants
+  ) {
+    throw new Error(
+      `${label}: user file-system marker looks invalid: code=${info.code} create=${info.createCalls}/${info.createOk}/${info.createErrors} read=${info.readCalls}/${info.readOk}/${info.readErrors} write=${info.writeCalls}/${info.writeOk}/${info.writeErrors} remove=${info.removeCalls}/${info.removeOk}/${info.removeErrors} stat=${info.statCalls}/${info.statOk}/${info.statErrors} list=${info.listCalls}/${info.listOk}/${info.listErrors} sync=${info.syncCalls}/${info.syncOkCount}/${info.syncErrors} bytes=${info.bytesRead}/${info.bytesWritten} faults=${info.faultErrors} file=${info.fileOk} frames=${info.framesBefore}->${info.framesAfter}/${info.frameLeak} heap=${info.heapBefore}->${info.heapAfter}/${info.heapLeak} alive=${info.alive} cr3=${info.cr3Restored} invariants=${info.invariants}`,
+    );
+  }
+  return info;
+}
+
+function verifyMarkers(log, label, expectedVolume = DEFAULT_VOLUME_EXPECTATION) {
   if (log.includes('RUSTYOS_KERNEL_PANIC')) throw new Error(`${label}: custom kernel panic detected`);
   if (!log.includes('RUSTYOS_KERNEL_HALT')) {
     throw new Error(`${label}: timeout waiting for RUSTYOS_KERNEL_HALT\n${log.slice(-1600)}`);
@@ -262,11 +441,14 @@ function verifyMarkers(log, label) {
     'RUSTYOS_KERNEL_SCHED ok=true',
     'RUSTYOS_KERNEL_SCHED_PREEMPT ok=true',
     'RUSTYOS_KERNEL_FS ok=true',
+    'RUSTYOS_KERNEL_VIRTIO_BLK ok=true',
+    'RUSTYOS_KERNEL_VOLUME ok=true',
     'RUSTYOS_KERNEL_USER_INIT ok=true',
     'RUSTYOS_KERNEL_USER_ELF ok=true',
     'RUSTYOS_KERNEL_USER ok=true',
     'RUSTYOS_KERNEL_USER_MEM ok=true',
     'RUSTYOS_KERNEL_USER_PROC ok=true',
+    'RUSTYOS_KERNEL_USER_FS ok=true',
     'hello from ring 3',
     'exec ok',
     'spawn wait ok',
@@ -805,7 +987,7 @@ function verifyMarkers(log, label) {
   const fsReadBytes = Number(fs[21]);
   const fsReadErrors = Number(fs[22]);
   if (
-    fsFiles !== 15 ||
+    fsFiles !== 16 ||
     fsHeaderSize !== 32 ||
     fsEntrySize !== 64 ||
     fsNameBytes !== 32 ||
@@ -821,8 +1003,8 @@ function verifyMarkers(log, label) {
     fsMissingRejected < 6 ||
     fsBadNamesRejected < 4 ||
     fsLookups !== fsLookupHits + fsLookupMisses ||
-    fsLookupHits < 15 ||
-    fsLookupMisses < 6 ||
+    fsLookupHits < 16 ||
+    fsLookupMisses < 7 ||
     fsBytesServed < 1 ||
     fsReads < 4 ||
     fsReadBytes < 96 ||
@@ -832,6 +1014,9 @@ function verifyMarkers(log, label) {
       `${label}: program store marker looks invalid: files=${fsFiles} total=${fsTotalBytes} dir=${fsDirectoryBytes} data=${fsDataBytes} header=${fsHeaderSize} entry=${fsEntrySize} name=${fsNameBytes} max_name=${fsMaxNameLen} validation=${fsValidationCases}/${fsValidationRejected} read=${fsReadChecks}/${fsReadOk} eof=${fsEofChecks} missing=${fsMissingRejected} bad_names=${fsBadNamesRejected} lookups=${fsLookups}/${fsLookupHits}/${fsLookupMisses} served=${fsBytesServed} reads=${fsReads}/${fsReadBytes}/${fsReadErrors}`,
     );
   }
+
+  const virtio = parseVirtioBlkMarker(log, label);
+  const volume = parseVolumeMarker(log, label, expectedVolume);
 
   const userInit = log.match(
     /RUSTYOS_KERNEL_USER_INIT ok=true max_processes=(\d+) user_code=0x([0-9a-f]+) user_data=0x([0-9a-f]+) syscall_vector=(\d+) stack_pages=(\d+) stack_top=0x([0-9a-f]+) stack_guard=0x([0-9a-f]+)/,
@@ -1148,7 +1333,7 @@ function verifyMarkers(log, label) {
   const userProcHeapLeak = Number(userProc[30]);
   const userProcAlive = Number(userProc[31]);
   if (
-    userFiles !== 15 ||
+    userFiles !== 16 ||
     userFsLookups !== 15 ||
     userFsHits !== 12 ||
     userFsMisses !== 3 ||
@@ -1186,6 +1371,8 @@ function verifyMarkers(log, label) {
     );
   }
 
+  const userFs = parseUserFsMarker(log, label);
+
   const splash = log.match(
     /RUSTYOS_KERNEL_SPLASH ok=true stages=(\d+) progress=(\d+) width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="([^"]+)"/,
   );
@@ -1196,7 +1383,7 @@ function verifyMarkers(log, label) {
   const splashHeight = Number(splash[4]);
   const splashStage = splash[5];
   if (
-    splashStages < 8 ||
+    splashStages < 9 ||
     splashProgress !== 100 ||
     splashWidth !== width ||
     splashHeight !== height ||
@@ -1218,6 +1405,8 @@ function verifyMarkers(log, label) {
   const schedIndex = log.indexOf('RUSTYOS_KERNEL_SCHED ok=true');
   const preemptIndex = log.indexOf('RUSTYOS_KERNEL_SCHED_PREEMPT ok=true');
   const fsIndex = log.indexOf('RUSTYOS_KERNEL_FS ok=true');
+  const virtioIndex = log.indexOf('RUSTYOS_KERNEL_VIRTIO_BLK ok=true');
+  const volumeIndex = log.indexOf('RUSTYOS_KERNEL_VOLUME ok=true');
   const userInitIndex = log.indexOf('RUSTYOS_KERNEL_USER_INIT ok=true');
   const userElfIndex = log.indexOf('RUSTYOS_KERNEL_USER_ELF ok=true');
   const userFaultIndex = log.indexOf('RUSTYOS_KERNEL_USER_FAULT ok=true');
@@ -1227,6 +1416,7 @@ function verifyMarkers(log, label) {
     : -1;
   const userMemIndex = log.indexOf('RUSTYOS_KERNEL_USER_MEM ok=true');
   const userProcIndex = log.indexOf('RUSTYOS_KERNEL_USER_PROC ok=true');
+  const userFsIndex = log.indexOf('RUSTYOS_KERNEL_USER_FS ok=true');
   const splashIndex = log.indexOf('RUSTYOS_KERNEL_SPLASH ok=true');
   const bootIndex = log.indexOf('RUSTYOS_KERNEL_BOOT ok=true');
   const haltIndex = log.indexOf('RUSTYOS_KERNEL_HALT');
@@ -1254,14 +1444,17 @@ function verifyMarkers(log, label) {
       schedInitIndex < schedIndex &&
       schedIndex < preemptIndex &&
       preemptIndex < fsIndex &&
-      fsIndex < userInitIndex &&
+      fsIndex < virtioIndex &&
+      virtioIndex < volumeIndex &&
+      volumeIndex < userInitIndex &&
       userInitIndex < userElfIndex &&
       userElfIndex < userFaultIndex &&
       userFaultIndex < userIndex &&
       userIndex < phase8FaultIndex &&
       phase8FaultIndex < userMemIndex &&
       userMemIndex < userProcIndex &&
-      userProcIndex < splashIndex &&
+      userProcIndex < userFsIndex &&
+      userFsIndex < splashIndex &&
       splashIndex < bootIndex &&
       bootIndex < haltIndex
     )
@@ -1291,6 +1484,9 @@ function verifyMarkers(log, label) {
     preemptCount,
     preemptPTicks,
     preemptQTicks,
+    virtio,
+    volume,
+    userFs,
   };
 }
 
@@ -1303,12 +1499,17 @@ function verifyStoreFailureMarkers(log, label) {
   }
   const required = [
     'RUSTYOS_KERNEL_FS ok=false reason=bad-crc',
+    'RUSTYOS_KERNEL_VIRTIO_BLK ok=true',
+    'RUSTYOS_KERNEL_VOLUME ok=true',
     'RUSTYOS_KERNEL_USER_ELF ok=false reason=fs',
     'RUSTYOS_KERNEL_USER ok=false reason=fs',
     'RUSTYOS_KERNEL_USER_MEM ok=false reason=fs',
     'RUSTYOS_KERNEL_USER_PROC ok=false reason=fs',
+    'RUSTYOS_KERNEL_USER_FS ok=false reason=fs',
     'RUSTYOS_KERNEL_BOOT ok=false',
   ];
+  parseVirtioBlkMarker(log, `${label} (store failure)`);
+  parseVolumeMarker(log, `${label} (store failure)`);
   for (const needle of required) {
     if (!log.includes(needle)) {
       throw new Error(
@@ -1317,7 +1518,7 @@ function verifyStoreFailureMarkers(log, label) {
     }
   }
   const splash = log.match(
-    /RUSTYOS_KERNEL_SPLASH ok=false stages=8 progress=100 width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="Boot checks failed"/,
+    /RUSTYOS_KERNEL_SPLASH ok=false stages=9 progress=100 width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="Boot checks failed"/,
   );
   if (!splash) throw new Error(`${label}: store failure log has no failed splash marker`);
   for (const forbidden of [
@@ -1326,6 +1527,7 @@ function verifyStoreFailureMarkers(log, label) {
     'RUSTYOS_KERNEL_USER ok=true',
     'RUSTYOS_KERNEL_USER_MEM ok=true',
     'RUSTYOS_KERNEL_USER_PROC ok=true',
+    'RUSTYOS_KERNEL_USER_FS ok=true',
     'RUSTYOS_KERNEL_BOOT ok=true',
     'hello from ring 3',
   ]) {
@@ -1334,20 +1536,91 @@ function verifyStoreFailureMarkers(log, label) {
     }
   }
   const fsIndex = log.indexOf('RUSTYOS_KERNEL_FS ok=false reason=bad-crc');
+  const virtioIndex = log.indexOf('RUSTYOS_KERNEL_VIRTIO_BLK ok=true');
+  const volumeIndex = log.indexOf('RUSTYOS_KERNEL_VOLUME ok=true');
   const userElfIndex = log.indexOf('RUSTYOS_KERNEL_USER_ELF ok=false reason=fs');
+  const userProcIndex = log.indexOf('RUSTYOS_KERNEL_USER_PROC ok=false reason=fs');
+  const userFsIndex = log.indexOf('RUSTYOS_KERNEL_USER_FS ok=false reason=fs');
   const splashIndex = log.indexOf('RUSTYOS_KERNEL_SPLASH ok=false');
   const bootIndex = log.indexOf('RUSTYOS_KERNEL_BOOT ok=false');
   const haltIndex = log.indexOf('RUSTYOS_KERNEL_HALT');
   if (
     !(
       fsIndex >= 0 &&
-      fsIndex < userElfIndex &&
-      userElfIndex < splashIndex &&
+      fsIndex < virtioIndex &&
+      virtioIndex < volumeIndex &&
+      volumeIndex < userElfIndex &&
+      userElfIndex < userProcIndex &&
+      userProcIndex < userFsIndex &&
+      userFsIndex < splashIndex &&
       splashIndex < bootIndex &&
       bootIndex < haltIndex
     )
   ) {
     throw new Error(`${label}: store failure markers are out of order`);
+  }
+}
+
+// Corrupted real virtio-blk disk: the non-blank disk has no valid superblock,
+// so the kernel must reject it without formatting. Phase 8 user checks still
+// pass because the read-only program store is intact, but user file-system
+// calls fail and the boot check fails.
+function verifyVolumeFailureMarkers(log, label) {
+  if (log.includes('RUSTYOS_KERNEL_PANIC')) {
+    throw new Error(`${label}: custom kernel panic detected`);
+  }
+  if (!log.includes('RUSTYOS_KERNEL_HALT')) {
+    throw new Error(`${label}: timeout waiting for RUSTYOS_KERNEL_HALT\n${log.slice(-1600)}`);
+  }
+  parseVirtioBlkMarker(log, `${label} (volume failure)`);
+  for (const needle of [
+    'RUSTYOS_KERNEL_VOLUME ok=false reason=bad-superblock',
+    'RUSTYOS_KERNEL_USER_INIT ok=true',
+    'RUSTYOS_KERNEL_USER_PROC ok=true',
+    'RUSTYOS_KERNEL_USER_FS ok=false reason=fs',
+    'RUSTYOS_KERNEL_BOOT ok=false',
+  ]) {
+    if (!log.includes(needle)) {
+      throw new Error(
+        `${label}: volume failure log does not contain ${JSON.stringify(needle)}\n${log.slice(-1600)}`,
+      );
+    }
+  }
+  for (const forbidden of [
+    'RUSTYOS_KERNEL_VOLUME ok=true',
+    'RUSTYOS_KERNEL_USER_FS ok=true',
+    'RUSTYOS_KERNEL_BOOT ok=true',
+    'RUSTYOS_KERNEL_USER_INIT ok=false',
+  ]) {
+    if (log.includes(forbidden)) {
+      throw new Error(`${label}: volume failure log contains ${JSON.stringify(forbidden)}`);
+    }
+  }
+  const splash = log.match(
+    /RUSTYOS_KERNEL_SPLASH ok=false stages=9 progress=100 width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="Boot checks failed"/,
+  );
+  if (!splash) throw new Error(`${label}: volume failure log has no failed nine-stage splash marker`);
+  const virtioIndex = log.indexOf('RUSTYOS_KERNEL_VIRTIO_BLK ok=true');
+  const volumeIndex = log.indexOf('RUSTYOS_KERNEL_VOLUME ok=false reason=bad-superblock');
+  const userInitIndex = log.indexOf('RUSTYOS_KERNEL_USER_INIT ok=true');
+  const userProcIndex = log.indexOf('RUSTYOS_KERNEL_USER_PROC ok=true');
+  const userFsIndex = log.indexOf('RUSTYOS_KERNEL_USER_FS ok=false reason=fs');
+  const splashIndex = log.indexOf('RUSTYOS_KERNEL_SPLASH ok=false');
+  const bootIndex = log.indexOf('RUSTYOS_KERNEL_BOOT ok=false');
+  const haltIndex = log.indexOf('RUSTYOS_KERNEL_HALT');
+  if (
+    !(
+      virtioIndex >= 0 &&
+      virtioIndex < volumeIndex &&
+      volumeIndex < userInitIndex &&
+      userInitIndex < userProcIndex &&
+      userProcIndex < userFsIndex &&
+      userFsIndex < splashIndex &&
+      splashIndex < bootIndex &&
+      bootIndex < haltIndex
+    )
+  ) {
+    throw new Error(`${label}: volume failure markers are out of order`);
   }
 }
 
@@ -1438,6 +1711,9 @@ function verifyFatalMarkers(log, label) {
 // deliberate panic draws the panic screen with the panic message. There is no
 // exception or register dump on this path.
 function verifyRustPanicMarkers(log, label) {
+  if (log.includes('ok=false')) {
+    throw new Error(`${label}: Rust panic kernel reported a failed check\n${log.slice(-1600)}`);
+  }
   if (log.includes('RUSTYOS_KERNEL_HALT')) throw new Error(`${label}: Rust panic log has a halt marker`);
   if (log.includes('RUSTYOS_KERNEL_BOOT ')) {
     throw new Error(`${label}: Rust panic log has a normal boot marker`);
@@ -1453,7 +1729,7 @@ function verifyRustPanicMarkers(log, label) {
     /RUSTYOS_KERNEL_SPLASH ok=true stages=(\d+) progress=100 width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="Boot checks passed"/,
   );
   if (!splash) throw new Error(`${label}: Rust panic log has no valid splash marker`);
-  if (Number(splash[1]) < 8) throw new Error(`${label}: Rust panic splash has too few stages`);
+  if (Number(splash[1]) < 9) throw new Error(`${label}: Rust panic splash has too few stages`);
   const test = log.match(/RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic/);
   if (!test) throw new Error(`${label}: Rust panic log has no panic test marker`);
   const crash = log.match(
@@ -1519,7 +1795,9 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_SCHED_INIT ok=true max_threads=16 stack_bytes=16384 stack_align=4096 yield_vector=48 main_slot=0 idle_slot=1 idle_stack=0xffff808000400000 preempt=true',
   'RUSTYOS_KERNEL_SCHED ok=true initialized=true max_threads=16 stack_bytes=16384 created=21 exited=21 joined=21 yields=8 blocks=21 switches=50 sleeps=15 wakes=15 round_robin=true args=true exit_codes=true join_blocked=true join_errors=true sleep_delta=4 sleep_wake=true idle_ran=true capacity=14 capacity_full=true slots_reused=true stacks_aligned=true guards=true guard_probe=true guard_checks=40 reap=true heap_live_before=16384 heap_live_after=16384 alive=2 preempts=0 invariants=true',
   'RUSTYOS_KERNEL_SCHED_PREEMPT ok=true workers=2 target_ticks=4 p_code=24589 q_code=24589 p_ticks=5 q_ticks=4 both_ran=true preempts=5 yields=0 switches=8 ticks_before=120 ticks_after=127 idle_before=9 idle_after=9 idle_quiet=true preempt_enabled=true',
-  'RUSTYOS_KERNEL_FS ok=true files=15 total_bytes=107680 directory_bytes=992 data_bytes=106688 header_size=32 entry_size=64 name_bytes=32 max_name_len=17 crc32=true sorted=true read_only=true elf_headers=true names_ok=true validation_cases=25 validation_rejected=25 synthetic_ok=true read_checks=2 read_ok=2 eof_checks=1 missing_rejected=7 bad_names_rejected=5 lookups=22 lookup_hits=15 lookup_misses=7 bytes_served=106688 reads=5 read_bytes=96 read_errors=2',
+  'RUSTYOS_KERNEL_FS ok=true files=16 total_bytes=131640 directory_bytes=1056 data_bytes=130584 header_size=32 entry_size=64 name_bytes=32 max_name_len=17 crc32=true sorted=true read_only=true elf_headers=true names_ok=true validation_cases=25 validation_rejected=25 synthetic_ok=true read_checks=2 read_ok=2 eof_checks=1 missing_rejected=7 bad_names_rejected=5 lookups=23 lookup_hits=16 lookup_misses=7 bytes_served=130584 reads=5 read_bytes=96 read_errors=2',
+  'RUSTYOS_KERNEL_VIRTIO_BLK ok=true pci=00:02.0 io=0xc000 capacity_sectors=8192 blocks=1024 queue_size=256 flush=true features=0x79006e54',
+  'RUSTYOS_KERNEL_VOLUME ok=true fresh=true total_blocks=1024 block_size=4096 journal_entries=20 generation=10 files=1 boot_count=1 previous_count=0 persisted=false api_checks=24 api_ok=true crash_cases=104 crash_ok=true corrupt_rejected=6 corrupt_ok=true sync_ok=true',
   'RUSTYOS_KERNEL_USER_INIT ok=true max_processes=14 user_code=0x2b user_data=0x33 syscall_vector=128 stack_pages=4 stack_top=0x7ffffffff000 stack_guard=0x7fffffffa000',
   'RUSTYOS_KERNEL_USER_ELF ok=true entry=0x400000 segments=3 rx_pages=1 ro_pages=1 rw_pages=2 bss_bytes=4108 file_bytes=424 permissions=true stack_mapping=true validation_cases=25 validation_rejected=25 header_ok=true isolation=true tables_freed=true frames_before=65090 frames_after=65090',
   'hello from ring 3',
@@ -1537,8 +1815,9 @@ const SAMPLE_LOG = [
   'exec ok',
   'spawn exec ok',
   'RUSTYOS_KERNEL_USER_MEM ok=true mem_code=32781 brk_calls=12 brk_ok=5 brk_errors=2 mmap_calls=12 mmap_ok=8 mmap_errors=4 unmap_calls=9 unmap_ok=7 unmap_errors=2 mprotect_calls=7 mprotect_ok=3 mprotect_errors=4 wx_rejected=2 bad_range_rejected=6 invalid_prot_rejected=2 faults=2 unmap_fault_pid=8 unmap_fault_vec=14 unmap_fault_error=4 unmap_cr2_ok=true unmap_code_ok=true mprotect_fault_pid=9 mprotect_fault_vec=14 mprotect_fault_error=7 mprotect_cr2_ok=true mprotect_code_ok=true user_fault_cs=true max_brk_pages=1024 max_mmap_pages=1024 mmap_base=0x40000000 mmap_limit=0x50000000 image_limit=0x20000000',
-  'RUSTYOS_KERNEL_USER_PROC ok=true files=15 files_ok=true fs_lookups=15 fs_hits=12 fs_misses=3 fs_bytes=84360 exec_code=33037 spawn_code=35422 spawn_exec_code=35598 exec_calls=3 exec_ok=2 exec_errors=1 exec_freed_frames=36 child_exec_calls=1 child_exec_ok=1 child_exec_freed_frames=18 spawn_calls=7 spawn_ok=4 spawn_errors=3 wait_calls=8 wait_reaped=3 wait_errors=5 wait_blocks=2 orphans_reaped=1 output_match=true output_bytes=44 frames_before=65090 frames_after=65090 frame_leak=0 heap_before=16384 heap_after=16384 heap_leak=0 alive=2 cr3_restored=true invariants=true',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=8 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_USER_PROC ok=true files=16 files_ok=true fs_lookups=15 fs_hits=12 fs_misses=3 fs_bytes=84360 exec_code=33037 spawn_code=35422 spawn_exec_code=35598 exec_calls=3 exec_ok=2 exec_errors=1 exec_freed_frames=36 child_exec_calls=1 child_exec_ok=1 child_exec_freed_frames=18 spawn_calls=7 spawn_ok=4 spawn_errors=3 wait_calls=8 wait_reaped=3 wait_errors=5 wait_blocks=2 orphans_reaped=1 output_match=true output_bytes=44 frames_before=65090 frames_after=65090 frame_leak=0 heap_before=16384 heap_after=16384 heap_leak=0 alive=2 cr3_restored=true invariants=true',
+  'RUSTYOS_KERNEL_USER_FS ok=true code=36877 create_calls=3 create_ok=2 create_errors=1 read_calls=7 read_ok=5 read_errors=2 write_calls=6 write_ok=3 write_errors=3 remove_calls=2 remove_ok=1 remove_errors=1 stat_calls=2 stat_ok=1 stat_errors=1 list_calls=4 list_ok=3 list_errors=1 sync_calls=1 sync_ok=1 sync_errors=0 bytes_read=60 bytes_written=37 fault_errors=2 file_ok=true frames_before=65090 frames_after=65090 frame_leak=0 heap_before=16384 heap_after=16384 heap_leak=0 alive=2 cr3_restored=true invariants=true',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=9 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_BOOT ok=true',
   'RUSTYOS_KERNEL_HALT',
   '',
@@ -1554,9 +1833,21 @@ const FATAL_SAMPLE_LOG = [
   '',
 ].join('\n');
 
+const VOLUME_FAILURE_SAMPLE_LOG = [
+  'RUSTYOS_KERNEL_VIRTIO_BLK ok=true pci=00:02.0 io=0xc000 capacity_sectors=8192 blocks=1024 queue_size=256 flush=true features=0x79006e54',
+  'RUSTYOS_KERNEL_VOLUME ok=false reason=bad-superblock',
+  'RUSTYOS_KERNEL_USER_INIT ok=true',
+  'RUSTYOS_KERNEL_USER_PROC ok=true',
+  'RUSTYOS_KERNEL_USER_FS ok=false reason=fs',
+  'RUSTYOS_KERNEL_SPLASH ok=false stages=9 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks failed"',
+  'RUSTYOS_KERNEL_BOOT ok=false',
+  'RUSTYOS_KERNEL_HALT',
+  '',
+].join('\n');
+
 const RUST_PANIC_SAMPLE_LOG = [
   'RUSTYOS_KERNEL_DISPLAY ok=true width=1280 height=800 bpp=32 pitch=5120 bytes=4096000 address=0xffff8000fd000000 pages=1000 mapped=true writable=true nx=true readback=true red_size=8 red_shift=16 green_size=8 green_shift=8 blue_size=8 blue_shift=0 memory_model=1',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=8 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=9 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic',
   'RUSTYOS_KERNEL_CRASH_SCREEN ok=true source=panic width=1280 height=800 title=true details=true registers=false',
   'RUSTYOS_KERNEL_PANIC deliberate test panic for the kernel panic screen',
@@ -1743,7 +2034,13 @@ function selfTest() {
   const userMemSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER_MEM '));
   const userProcSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER_PROC '));
   const fsSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_FS '));
+  const virtioSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_VIRTIO_BLK '));
+  const volumeSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_VOLUME '));
+  const userFsSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER_FS '));
   const mutateFs = (from, to) => SAMPLE_LOG.replace(fsSample, fsSample.replace(from, to));
+  const mutateVirtio = (from, to) => SAMPLE_LOG.replace(virtioSample, virtioSample.replace(from, to));
+  const mutateVolume = (from, to) => SAMPLE_LOG.replace(volumeSample, volumeSample.replace(from, to));
+  const mutateUserFs = (from, to) => SAMPLE_LOG.replace(userFsSample, userFsSample.replace(from, to));
   const mutateMem = (from, to) => SAMPLE_LOG.replace(userMemSample, userMemSample.replace(from, to));
   const mutateProc = (from, to) => SAMPLE_LOG.replace(userProcSample, userProcSample.replace(from, to));
   const userFaultLines = SAMPLE_LOG.split('\n').filter((line) => line.startsWith('RUSTYOS_KERNEL_USER_FAULT '));
@@ -2018,7 +2315,7 @@ function selfTest() {
       ),
     ],
     ['missing splash marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SPLASH', 'RUSTYOS_KERNEL_OTHER')],
-    ['bad splash stages', SAMPLE_LOG.replace('SPLASH ok=true stages=8', 'SPLASH ok=true stages=7')],
+    ['bad splash stages', SAMPLE_LOG.replace('SPLASH ok=true stages=9', 'SPLASH ok=true stages=8')],
     ['bad splash progress', SAMPLE_LOG.replace('progress=100 width=1280', 'progress=99 width=1280')],
     ['bad splash logo flag', SAMPLE_LOG.replace('logo=true wordmark=true', 'logo=false wordmark=true')],
     ['bad splash width', SAMPLE_LOG.replace('progress=100 width=1280 height=800', 'progress=100 width=1024 height=800')],
@@ -2164,9 +2461,9 @@ function selfTest() {
     ['bad user mem mmap limit', mutateMem('mmap_limit=0x50000000', 'mmap_limit=0x60000000')],
     ['bad user mem image limit', mutateMem('image_limit=0x20000000', 'image_limit=0x10000000')],
     ['missing program store marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_FS ok=true', 'RUSTYOS_KERNEL_OTHER ok=true')],
-    ['bad program store files', mutateFs('files=15', 'files=14')],
-    ['bad program store total bytes', mutateFs('total_bytes=107680', 'total_bytes=107681')],
-    ['bad program store data bytes', mutateFs('data_bytes=106688', 'data_bytes=0')],
+    ['bad program store files', mutateFs('files=16', 'files=15')],
+    ['bad program store total bytes', mutateFs('total_bytes=131640', 'total_bytes=131641')],
+    ['bad program store data bytes', mutateFs('data_bytes=130584', 'data_bytes=0')],
     ['bad program store header size', mutateFs('header_size=32', 'header_size=31')],
     ['bad program store entry size', mutateFs('entry_size=64', 'entry_size=63')],
     ['bad program store name bytes', mutateFs('name_bytes=32', 'name_bytes=31')],
@@ -2183,10 +2480,10 @@ function selfTest() {
     ['bad program store eof checks', mutateFs('eof_checks=1', 'eof_checks=0')],
     ['bad program store missing rejected', mutateFs('missing_rejected=7', 'missing_rejected=5')],
     ['bad program store bad names rejected', mutateFs('bad_names_rejected=5', 'bad_names_rejected=3')],
-    ['bad program store lookup consistency', mutateFs('lookup_hits=15 lookup_misses=7', 'lookup_hits=15 lookup_misses=6')],
-    ['bad program store lookup hits low', mutateFs('lookup_hits=15', 'lookup_hits=14')],
+    ['bad program store lookup consistency', mutateFs('lookup_hits=16 lookup_misses=7', 'lookup_hits=16 lookup_misses=6')],
+    ['bad program store lookup hits low', mutateFs('lookup_hits=16', 'lookup_hits=15')],
     ['bad program store lookup misses low', mutateFs('lookup_misses=7', 'lookup_misses=5')],
-    ['bad program store bytes served', mutateFs('bytes_served=106688', 'bytes_served=0')],
+    ['bad program store bytes served', mutateFs('bytes_served=130584', 'bytes_served=0')],
     ['bad program store reads low', mutateFs('reads=5', 'reads=3')],
     ['bad program store read bytes low', mutateFs('read_bytes=96', 'read_bytes=95')],
     ['bad program store read errors low', mutateFs('read_errors=2', 'read_errors=1')],
@@ -2198,7 +2495,7 @@ function selfTest() {
       ),
     ],
     ['missing user proc marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_USER_PROC ok=true', 'RUSTYOS_KERNEL_OTHER ok=true')],
-    ['bad user proc files', mutateProc('files=15', 'files=14')],
+    ['bad user proc files', mutateProc('files=16', 'files=15')],
     ['bad user proc fs lookups', mutateProc('fs_lookups=15', 'fs_lookups=14')],
     ['bad user proc fs hits', mutateProc('fs_hits=12', 'fs_hits=11')],
     ['bad user proc fs misses zero', mutateProc('fs_misses=3', 'fs_misses=0')],
@@ -2241,6 +2538,99 @@ function selfTest() {
       SAMPLE_LOG.replace(`${userProcSample}\n`, '').replace(
         'RUSTYOS_KERNEL_BOOT ok=true',
         `${userProcSample}\nRUSTYOS_KERNEL_BOOT ok=true`,
+      ),
+    ],
+    ['missing virtio-blk marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_VIRTIO_BLK', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad virtio pci slot', mutateVirtio('pci=00:02.0', 'pci=00:20.0')],
+    ['bad virtio io base', mutateVirtio('io=0xc000', 'io=0x0')],
+    ['bad virtio capacity', mutateVirtio('capacity_sectors=8192', 'capacity_sectors=8191')],
+    ['bad virtio blocks', mutateVirtio('blocks=1024', 'blocks=1023')],
+    ['bad virtio queue size', mutateVirtio('queue_size=256', 'queue_size=8')],
+    ['bad virtio flush', mutateVirtio('flush=true', 'flush=false')],
+    ['bad virtio features', mutateVirtio('features=0x79006e54', 'features=0x79006c54')],
+    [
+      'virtio after volume marker',
+      SAMPLE_LOG.replace(`${virtioSample}\n`, '').replace(
+        `${volumeSample}\n`,
+        `${volumeSample}\n${virtioSample}\n`,
+      ),
+    ],
+    ['missing volume marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_VOLUME', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad volume fresh', mutateVolume('fresh=true', 'fresh=false')],
+    ['bad volume persisted', mutateVolume('persisted=false', 'persisted=true')],
+    ['bad volume boot count', mutateVolume('boot_count=1', 'boot_count=2')],
+    ['bad volume previous count', mutateVolume('previous_count=0', 'previous_count=1')],
+    ['bad volume total blocks', mutateVolume('total_blocks=1024', 'total_blocks=1023')],
+    ['bad volume block size', mutateVolume('block_size=4096', 'block_size=512')],
+    ['bad volume journal entries', mutateVolume('journal_entries=20', 'journal_entries=19')],
+    ['bad volume generation', mutateVolume('generation=10', 'generation=9')],
+    ['bad volume files', mutateVolume('files=1 ', 'files=0 ')],
+    ['bad volume api checks', mutateVolume('api_checks=24', 'api_checks=23')],
+    ['bad volume api flag', mutateVolume('api_ok=true', 'api_ok=false')],
+    ['bad volume crash cases', mutateVolume('crash_cases=104', 'crash_cases=103')],
+    ['bad volume crash flag', mutateVolume('crash_ok=true', 'crash_ok=false')],
+    ['bad volume corrupt rejected', mutateVolume('corrupt_rejected=6', 'corrupt_rejected=5')],
+    ['bad volume corrupt flag', mutateVolume('corrupt_ok=true', 'corrupt_ok=false')],
+    ['bad volume sync flag', mutateVolume('sync_ok=true', 'sync_ok=false')],
+    [
+      'volume after user init marker',
+      SAMPLE_LOG.replace(`${volumeSample}\n`, '').replace(
+        `${userInitSample}\n`,
+        `${userInitSample}\n${volumeSample}\n`,
+      ),
+    ],
+    ['missing user fs marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_USER_FS', 'RUSTYOS_KERNEL_OTHER')],
+    ['bad user fs code', mutateUserFs('code=36877', 'code=36876')],
+    ['bad user fs create calls', mutateUserFs('create_calls=3', 'create_calls=2')],
+    ['bad user fs create ok', mutateUserFs('create_ok=2', 'create_ok=1')],
+    ['bad user fs create errors', mutateUserFs('create_errors=1', 'create_errors=0')],
+    ['bad user fs read calls', mutateUserFs('read_calls=7', 'read_calls=6')],
+    ['bad user fs read ok', mutateUserFs('read_ok=5', 'read_ok=4')],
+    ['bad user fs read errors', mutateUserFs('read_errors=2', 'read_errors=1')],
+    ['bad user fs write calls', mutateUserFs('write_calls=6', 'write_calls=5')],
+    ['bad user fs write ok', mutateUserFs('write_ok=3', 'write_ok=2')],
+    ['bad user fs write errors', mutateUserFs('write_errors=3', 'write_errors=2')],
+    ['bad user fs remove calls', mutateUserFs('remove_calls=2', 'remove_calls=1')],
+    ['bad user fs remove ok', mutateUserFs('remove_ok=1', 'remove_ok=0')],
+    ['bad user fs remove errors', mutateUserFs('remove_errors=1', 'remove_errors=0')],
+    ['bad user fs stat calls', mutateUserFs('stat_calls=2', 'stat_calls=1')],
+    ['bad user fs stat ok', mutateUserFs('stat_ok=1', 'stat_ok=0')],
+    ['bad user fs stat errors', mutateUserFs('stat_errors=1', 'stat_errors=0')],
+    ['bad user fs list calls', mutateUserFs('list_calls=4', 'list_calls=3')],
+    ['bad user fs list ok', mutateUserFs('list_ok=3', 'list_ok=2')],
+    ['bad user fs list errors', mutateUserFs('list_errors=1', 'list_errors=0')],
+    ['bad user fs sync calls', mutateUserFs('sync_calls=1', 'sync_calls=0')],
+    ['bad user fs sync ok', mutateUserFs('sync_ok=1', 'sync_ok=0')],
+    ['bad user fs sync errors', mutateUserFs('sync_errors=0', 'sync_errors=1')],
+    ['bad user fs bytes read', mutateUserFs('bytes_read=60', 'bytes_read=59')],
+    ['bad user fs bytes written', mutateUserFs('bytes_written=37', 'bytes_written=36')],
+    ['bad user fs fault errors', mutateUserFs('fault_errors=2', 'fault_errors=1')],
+    ['bad user fs file flag', mutateUserFs('file_ok=true', 'file_ok=false')],
+    ['bad user fs frame leak', mutateUserFs('frame_leak=0', 'frame_leak=1')],
+    [
+      'bad user fs frame mismatch',
+      mutateUserFs('frames_before=65090 frames_after=65090', 'frames_before=65090 frames_after=65089'),
+    ],
+    ['bad user fs heap leak', mutateUserFs('heap_leak=0', 'heap_leak=1')],
+    [
+      'bad user fs heap mismatch',
+      mutateUserFs('heap_before=16384 heap_after=16384', 'heap_before=16384 heap_after=32768'),
+    ],
+    ['bad user fs alive', mutateUserFs('alive=2', 'alive=3')],
+    ['bad user fs cr3 restored', mutateUserFs('cr3_restored=true', 'cr3_restored=false')],
+    ['bad user fs invariants', mutateUserFs('invariants=true', 'invariants=false')],
+    [
+      'user fs before user proc marker',
+      SAMPLE_LOG.replace(`${userFsSample}\n`, '').replace(
+        `${userProcSample}\n`,
+        `${userFsSample}\n${userProcSample}\n`,
+      ),
+    ],
+    [
+      'user fs after splash marker',
+      SAMPLE_LOG.replace(`${userFsSample}\n`, '').replace(
+        `${splashSample}\n`,
+        `${splashSample}\n${userFsSample}\n`,
       ),
     ],
   ];
@@ -2403,6 +2793,32 @@ function selfTest() {
     crossRejected = true;
   }
   if (!crossRejected) throw new Error('self-test: Rust panic log was accepted as a double fault');
+  verifyVolumeFailureMarkers(VOLUME_FAILURE_SAMPLE_LOG, 'self-test volume failure');
+  const volumeFailureBadCases = [
+    ['volume failure ok', VOLUME_FAILURE_SAMPLE_LOG.replace('VOLUME ok=false reason=bad-superblock', 'VOLUME ok=true')],
+    ['volume failure missing reason', VOLUME_FAILURE_SAMPLE_LOG.replace('VOLUME ok=false reason=bad-superblock', 'VOLUME ok=false')],
+    ['volume failure user fs ok', VOLUME_FAILURE_SAMPLE_LOG.replace('USER_FS ok=false reason=fs', 'USER_FS ok=true')],
+    ['volume failure user proc failed', VOLUME_FAILURE_SAMPLE_LOG.replace('USER_PROC ok=true', 'USER_PROC ok=false')],
+    ['volume failure bad stages', VOLUME_FAILURE_SAMPLE_LOG.replace('stages=9', 'stages=8')],
+    ['volume failure boot ok', VOLUME_FAILURE_SAMPLE_LOG.replace('BOOT ok=false', 'BOOT ok=true')],
+    ['volume failure panic', `${VOLUME_FAILURE_SAMPLE_LOG}RUSTYOS_KERNEL_PANIC test\n`],
+    [
+      'volume failure user fs before user proc',
+      VOLUME_FAILURE_SAMPLE_LOG.replace('RUSTYOS_KERNEL_USER_FS ok=false reason=fs\n', '').replace(
+        'RUSTYOS_KERNEL_USER_PROC ok=true\n',
+        'RUSTYOS_KERNEL_USER_FS ok=false reason=fs\nRUSTYOS_KERNEL_USER_PROC ok=true\n',
+      ),
+    ],
+  ];
+  for (const [name, log] of volumeFailureBadCases) {
+    let rejected = false;
+    try {
+      verifyVolumeFailureMarkers(log, name);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new Error(`self-test case '${name}' was accepted`);
+  }
   console.log('PASS: kernel marker self-test');
 
   const imageInfo = { width: 320, height: 200 };
@@ -2436,6 +2852,114 @@ function selfTest() {
   console.log('PASS: kernel screenshot self-test');
 }
 
+const DISK_BYTES = 4 * 1024 * 1024;
+
+function createBlankDisk(tempDir, name) {
+  const diskPath = path.join(tempDir, name);
+  const bytes = Buffer.alloc(DISK_BYTES, 0);
+  fs.writeFileSync(diskPath, bytes);
+  return diskPath;
+}
+
+// Read RustyFS v2 superblocks and boot_count directly from the raw disk image
+// to prove the data is really on the virtual block device.
+function verifyDiskVolume(diskPath, expected, label) {
+  const bytes = fs.readFileSync(diskPath);
+  if (bytes.length !== DISK_BYTES) {
+    throw new Error(`${label}: disk image is ${bytes.length} bytes, expected ${DISK_BYTES}`);
+  }
+  const parseSuperblock = (slot) => {
+    const block = bytes.subarray(slot * 4096, slot * 4096 + 4096);
+    if (block.subarray(0, 8).toString('latin1') !== 'RUSTYFS2') return null;
+    if (block.readUInt32LE(8) !== 2 || block.readUInt32LE(12) !== 4096) {
+      throw new Error(`${label}: superblock ${slot} has a bad version or block size`);
+    }
+    for (let i = 40; i < 60; i++) {
+      if (block[i] !== 0) throw new Error(`${label}: superblock ${slot} reserved bytes are not zero`);
+    }
+    for (let i = 64; i < 4096; i++) {
+      if (block[i] !== 0) throw new Error(`${label}: superblock ${slot} header tail is not zero`);
+    }
+    const storedCrc = block.readUInt32LE(60);
+    if (crc32(block.subarray(0, 60)) !== storedCrc) {
+      throw new Error(`${label}: superblock ${slot} CRC does not match`);
+    }
+    return {
+      slot,
+      generation: Number(block.readBigUInt64LE(16)),
+      totalBlocks: Number(block.readBigUInt64LE(24)),
+      dirCrc: block.readUInt32LE(32),
+      bitmapCrc: block.readUInt32LE(36),
+    };
+  };
+  const slots = [parseSuperblock(0), parseSuperblock(1)];
+  if (!slots[0] || !slots[1]) {
+    throw new Error(`${label}: disk is missing a valid RustyFS superblock copy`);
+  }
+  for (const slot of slots) {
+    if (slot.totalBlocks !== 1024) {
+      throw new Error(`${label}: superblock ${slot.slot} total_blocks=${slot.totalBlocks}, expected 1024`);
+    }
+  }
+  const newest = slots[0].generation > slots[1].generation ? slots[0] : slots[1];
+  const older = newest === slots[0] ? slots[1] : slots[0];
+  if (newest.slot !== (newest.generation % 2 === 1 ? 0 : 1)) {
+    throw new Error(`${label}: superblock slot ${newest.slot} does not match generation ${newest.generation}`);
+  }
+  if (newest.generation !== expected.generation || older.generation !== expected.previousGeneration) {
+    throw new Error(
+      `${label}: disk generations ${slots[0].generation}/${slots[1].generation}, expected newest=${expected.generation} older=${expected.previousGeneration}`,
+    );
+  }
+  const block = (index) => bytes.subarray(index * 4096, index * 4096 + 4096);
+  if (crc32(block(2)) !== newest.dirCrc || crc32(block(3)) !== newest.bitmapCrc) {
+    throw new Error(`${label}: disk directory or bitmap CRC does not match the newest superblock`);
+  }
+  const directory = block(2);
+  const files = [];
+  for (let index = 0; index < 64; index++) {
+    const entry = directory.subarray(index * 64, index * 64 + 64);
+    if (entry[0] === 0) break;
+    const nameEnd = entry.indexOf(0);
+    if (nameEnd <= 0 || nameEnd >= 32) throw new Error(`${label}: disk has an invalid file name`);
+    files.push({
+      name: entry.subarray(0, nameEnd).toString('latin1'),
+      size: entry.readUInt32LE(32),
+      firstBlock: entry.readUInt32LE(36),
+      kind: entry.readUInt32LE(40),
+      crc: entry.readUInt32LE(44),
+    });
+  }
+  const byName = new Map(files.map((file) => [file.name, file]));
+  const bootCount = byName.get('boot_count');
+  const note = byName.get('syscall_note');
+  if (!bootCount || !note) {
+    throw new Error(`${label}: disk directory is missing boot_count or syscall_note: ${files.map((file) => file.name).join(',')}`);
+  }
+  const readFile = (file) => {
+    const out = Buffer.alloc(file.size);
+    let copied = 0;
+    let blockIndex = 0;
+    while (copied < file.size) {
+      const count = Math.min(4096, file.size - copied);
+      bytes.copy(out, copied, (file.firstBlock + blockIndex) * 4096, (file.firstBlock + blockIndex) * 4096 + count);
+      copied += count;
+      blockIndex += 1;
+    }
+    if (crc32(out) !== file.crc) throw new Error(`${label}: disk file ${file.name} CRC does not match`);
+    return out;
+  };
+  const bootText = readFile(bootCount).toString('latin1');
+  const noteText = readFile(note).toString('latin1');
+  if (bootText !== String(expected.bootCount)) {
+    throw new Error(`${label}: disk boot_count is ${JSON.stringify(bootText)}, expected ${expected.bootCount}`);
+  }
+  if (noteText !== 'written by ring 3\n') {
+    throw new Error(`${label}: disk syscall_note is ${JSON.stringify(noteText)}`);
+  }
+  return { newest: newest.generation, older: older.generation, files: files.map((file) => file.name) };
+}
+
 async function bootMode({
   label,
   firmware,
@@ -2446,7 +2970,11 @@ async function bootMode({
   expectPanic = false,
   panicKind = 'exception',
   expectStoreFailure = false,
+  expectVolumeFailure = false,
   serialKey = firmware,
+  diskFile,
+  expectedVolume = DEFAULT_VOLUME_EXPECTATION,
+  expectedDisk = null,
 }) {
   const serialFile = path.join(tempDir, `serial-${serialKey}.log`);
   const monitorPort = await getFreePort();
@@ -2456,6 +2984,8 @@ async function bootMode({
     '-serial', `file:${serialFile.replace(/\\/g, '/')}`,
     '-monitor', `tcp:127.0.0.1:${monitorPort},server=on,wait=off`,
     '-cdrom', iso,
+    '-drive', `file=${diskFile.replace(/\\/g, '/')},if=none,id=blk0,format=raw`,
+    '-device', 'virtio-blk-pci,drive=blk0',
   ];
   if (firmware === 'uefi') {
     args.push('-drive', `if=pflash,format=raw,readonly=on,unit=0,file=${ovmfCode.replace(/\\/g, '/')}`);
@@ -2522,16 +3052,21 @@ async function bootMode({
       if (!haltedAt) fail(`${label}: store failure boot did not complete in time`);
       verifyStoreFailureMarkers(log, label);
       console.log(`${label} rejected the corrupted program store after ${haltedAt - start} ms`);
+    } else if (expectVolumeFailure) {
+      if (panickedAt) fail(`${label}: custom kernel panic detected\n${log.slice(-1600)}`);
+      if (!haltedAt) fail(`${label}: volume failure boot did not complete in time`);
+      verifyVolumeFailureMarkers(log, label);
+      console.log(`${label} rejected the corrupted volume after ${haltedAt - start} ms`);
     } else {
       if (panickedAt) fail(`${label}: custom kernel panic detected\n${log.slice(-1600)}`);
-      info = verifyMarkers(log, label);
+      info = verifyMarkers(log, label, expectedVolume);
       if (!haltedAt) fail(`${label}: boot did not complete in time`);
       console.log(
         `${label} booted in ${haltedAt - start} ms: Limine, ${info.width}x${info.height} ${info.bpp}bpp framebuffer, ${info.entries} memory map entries, ${Math.round(info.usableBytes / (1024 * 1024))} MiB usable, ${info.totalFrames} frames, ${info.regions} HHDM regions (${info.mapped2m}x2MiB + ${info.mapped4k}x4KiB), CR3 switch and paging test passed, ${info.displayPages} display pages, ${info.consoleCols}x${info.consoleRows} console cells, ${info.timerTicks} timer ticks, GDT/TSS/IST1 and IDT loaded, page-fault diagnostics recovered, ${info.schedCreated} threads created, ${info.preemptCount} timer preemptions across 2 workers (${info.preemptPTicks}/${info.preemptQTicks} ticks), splash drawn (${info.splashStages} stages)`,
       );
     }
 
-    if (!expectStoreFailure) {
+    if (!expectStoreFailure && !expectVolumeFailure) {
       const expected = expectPanic
         ? { width: fatalInfo.width, height: fatalInfo.height }
         : { width: info.width, height: info.height };
@@ -2571,6 +3106,12 @@ async function bootMode({
         ? 'boot checks, splash, Rust panic screen, crash screen, and panic marker verified'
         : 'IST1 stack, diagnostics, register dump, crash screen, and panic marker verified';
       console.log(`${label} hit a fatal ${kindText} after ${panickedAt - start} ms: ${checkedText}`);
+    }
+    if (expectedDisk) {
+      const diskInfo = verifyDiskVolume(diskFile, expectedDisk, label);
+      console.log(
+        `${label} disk image verified: generation ${diskInfo.newest} (older ${diskInfo.older}), files ${diskInfo.files.join(',')}`,
+      );
     }
     return log;
   } catch (error) {
@@ -2722,12 +3263,34 @@ async function main() {
     );
 
     const { code: ovmfCode, vars: ovmfVars } = findOvmf();
+    const persistenceDisk = createBlankDisk(tempDir, 'persistence-volume.img');
+    const uefiDisk = createBlankDisk(tempDir, 'uefi-volume.img');
+    const corruptDisk = createBlankDisk(tempDir, 'corrupt-volume.img');
+    const fatalDisk = createBlankDisk(tempDir, 'fatal-volume.img');
+    const rustDisk = createBlankDisk(tempDir, 'rust-volume.img');
+    const brokenVolumeDisk = path.join(tempDir, 'broken-volume.img');
+    const brokenVolumeBytes = Buffer.alloc(DISK_BYTES, 0);
+    brokenVolumeBytes.fill(0xa5, 0, 4096);
+    brokenVolumeBytes.fill(0x5a, 4096, 8192);
+    fs.writeFileSync(brokenVolumeDisk, brokenVolumeBytes);
 
     const biosLog = await bootMode({
       label: 'legacy BIOS',
       firmware: 'bios',
       iso,
       tempDir,
+      diskFile: persistenceDisk,
+      expectedDisk: { generation: 16, previousGeneration: 15, bootCount: 1 },
+    });
+    const persistLog = await bootMode({
+      label: 'legacy BIOS persistent reboot',
+      firmware: 'bios',
+      iso,
+      tempDir,
+      serialKey: 'bios-persist',
+      diskFile: persistenceDisk,
+      expectedVolume: { fresh: false, bootCount: 2, previousCount: 1, persisted: true, generation: 24, files: 2 },
+      expectedDisk: { generation: 31, previousGeneration: 30, bootCount: 2 },
     });
     const uefiLog = await bootMode({
       label: 'UEFI',
@@ -2736,7 +3299,22 @@ async function main() {
       tempDir,
       ovmfCode,
       ovmfVars,
+      diskFile: uefiDisk,
+      expectedDisk: { generation: 16, previousGeneration: 15, bootCount: 1 },
     });
+    const volumeFailureLog = await bootMode({
+      label: 'legacy BIOS corrupt volume disk',
+      firmware: 'bios',
+      iso,
+      tempDir,
+      serialKey: 'volume-failure',
+      expectVolumeFailure: true,
+      diskFile: brokenVolumeDisk,
+    });
+    if (!fs.readFileSync(brokenVolumeDisk).equals(brokenVolumeBytes)) {
+      fail('corrupt volume disk was modified by the rejected boot');
+    }
+    console.log('corrupt volume disk image verified unchanged: no auto-format');
     const corruptLog = await bootMode({
       label: 'legacy BIOS corrupt program store',
       firmware: 'bios',
@@ -2744,6 +3322,7 @@ async function main() {
       tempDir,
       serialKey: 'store-failure',
       expectStoreFailure: true,
+      diskFile: corruptDisk,
     });
     const fatalLog = await bootMode({
       label: 'legacy BIOS fatal double-fault',
@@ -2752,6 +3331,8 @@ async function main() {
       tempDir,
       expectPanic: true,
       serialKey: 'fatal',
+      diskFile: fatalDisk,
+      expectedDisk: { generation: 16, previousGeneration: 15, bootCount: 1 },
     });
     const rustPanicLog = await bootMode({
       label: 'legacy BIOS Rust panic screen',
@@ -2761,15 +3342,17 @@ async function main() {
       expectPanic: true,
       panicKind: 'rust',
       serialKey: 'rust',
+      diskFile: rustDisk,
+      expectedDisk: { generation: 16, previousGeneration: 15, bootCount: 1 },
     });
     fs.writeFileSync(
       path.join(artifactsDir, 'qemu-kernel-boot.log'),
-      `=== legacy BIOS ===\n${biosLog}\n=== UEFI ===\n${uefiLog}\n=== legacy BIOS corrupt program store ===\n${corruptLog}\n=== legacy BIOS fatal double-fault ===\n${fatalLog}\n=== legacy BIOS Rust panic screen ===\n${rustPanicLog}\n`,
+      `=== legacy BIOS ===\n${biosLog}\n=== legacy BIOS persistent reboot ===\n${persistLog}\n=== UEFI ===\n${uefiLog}\n=== legacy BIOS corrupt volume disk ===\n${volumeFailureLog}\n=== legacy BIOS corrupt program store ===\n${corruptLog}\n=== legacy BIOS fatal double-fault ===\n${fatalLog}\n=== legacy BIOS Rust panic screen ===\n${rustPanicLog}\n`,
     );
     console.log(
       `kernel ISO: ${isoResult.iso_bytes} bytes, kernel ${isoResult.kernel_bytes} bytes, store ${isoResult.module_bytes} bytes; corrupt store ISO ${corruptIsoResult.iso_bytes} bytes; fatal kernel ${fatalIsoResult.kernel_bytes} bytes; Rust panic kernel ${rustPanicIsoResult.kernel_bytes} bytes`,
     );
-    console.log('PASS: QEMU custom kernel boot test (BIOS, UEFI, corrupt program store, fatal double-fault, Rust panic screen; splash and panic screenshots)');
+    console.log('PASS: QEMU custom kernel boot test (BIOS, persistent reboot, UEFI, corrupt volume disk, corrupt program store, fatal double-fault, Rust panic screen; disk, splash, and panic screenshots)');
   } finally {
     for (let attempt = 0; attempt < 10; attempt++) {
       try {

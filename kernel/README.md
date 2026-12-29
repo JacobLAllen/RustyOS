@@ -1,4 +1,4 @@
-# RustyOS custom kernel (phase 9)
+# RustyOS custom kernel (phase 10)
 
 This folder is an experimental, freestanding Rust kernel. It is a separate
 Cargo workspace and does not replace the Linux-based RustyOS desktop image.
@@ -82,9 +82,9 @@ screens:
   bar, and a footer. It is drawn at progress 35 after memory and display, at
   55 after the heap and lock checks, at 80 after interrupts and timer, at 90
   after thread and scheduler checks, at 93 after the program store checks, at
-  95 after user-mode checks, at 97 after user memory and process checks, and at
-  100 with "Boot checks passed" before the final boot marker. The 100% splash
-  is the screen left on halt.
+  95 after user-mode checks, at 97 after user memory and process checks, at 98
+  after persistent storage checks, and at 100 with "Boot checks passed" before
+  the final boot marker. The 100% splash is the screen left on halt.
 - Unrecoverable CPU exceptions and Rust panics draw a panic screen before the
   serial panic marker and halt: a dark maroon gradient, a red top band, the
   "KERNEL PANIC" title, and console text with the fault details and a
@@ -300,9 +300,10 @@ Phase 8 adds user memory calls, process creation from ELF files, `exec`, and
   page-aligned hint must fit in the arena. Limits are 1024 pages per break or
   mmap call and 1024 mapped mmap pages per process.
 - The ELF loader reports each image end and rejects segments outside the image
-  area. `build.rs` builds 15 named static ELF programs; phase 9 packs them
-  into the read-only program store, and `spawn` and `exec` load them by exact
-  name from the mounted file system.
+  area. `build.rs` builds 16 named static ELF programs (15 from phase 8 plus
+  the phase 10 `fstest` program); phase 9 packs them into the read-only
+  program store, and `spawn` and `exec` load them by exact name from the
+  mounted file system.
 - `spawn` creates a child process with a fresh address space and stack and
   records its parent PID. `wait` validates that the target is a child, checks
   the status pointer first, blocks through the scheduler join path until the
@@ -337,7 +338,7 @@ Phase 8 adds user memory calls, process creation from ELF files, `exec`, and
 
 Phase 9 adds a read-only program store and file system support:
 
-- `build.rs` packs the 15 static ELF programs, sorted by name, into one
+- `build.rs` packs the 16 static ELF programs, sorted by name, into one
   read-only RustyFS image at
   `target/x86_64-unknown-none/release/programs.rfs`. `kernel/src/store_format.rs`
   is compiled into both `build.rs` and the kernel, so the packer and the
@@ -356,9 +357,9 @@ Phase 9 adds a read-only program store and file system support:
   (offset reads with EOF and bad-offset handling), file count, and stats.
   `spawn` and `exec` load programs from the mounted store by exact name; the
   embedded program table is gone.
-- Phase 9 self-tests check the real store (15 files, a 992-byte directory, ELF
-  headers, the CRC-32 known vector `123456789` = `0xcbf4_3926`, lookups, reads,
-  EOF, and missing and bad names) and 25 malformed synthetic archives:
+- Phase 9 self-tests check the real store (16 files, a 1056-byte directory,
+  ELF headers, the CRC-32 known vector `123456789` = `0xcbf4_3926`, lookups,
+  reads, EOF, and missing and bad names) and 25 malformed synthetic archives:
   truncated header, bad magic, version, header size, entry size, count, or
   total size, truncated directory, bad names, unsorted and duplicate names,
   bad kind, nonzero reserved bytes, empty file, bad file size, bad ranges,
@@ -368,11 +369,127 @@ Phase 9 adds a read-only program store and file system support:
 - New serial marker `RUSTYOS_KERNEL_FS` reports mount, geometry, validation,
   read, lookup, and byte counters. `RUSTYOS_KERNEL_USER_PROC` adds
   `fs_lookups`, `fs_hits`, `fs_misses`, and `fs_bytes` for the phase 8 load
-  delta. The splash has eight stages: stage 93 ("Program store ready" or
-  "Program store check failed") sits between stage 90 and stage 95.
+  delta. Stage 93 ("Program store ready" or "Program store check failed") sits
+  between stage 90 and stage 95; phase 10 raises the splash total to nine
+  stages with stage 98.
 
-It has a read-only in-memory program store, but no writable file system, disk
-driver, or compatibility layers yet. Those come in later phases.
+Phase 10 adds a virtio-blk block driver, a writable crash-safe RustyFS
+volume, and file-system system calls:
+
+- `kernel/src/block.rs` defines the 4096-byte block device trait (`block_count`,
+  synchronous `read_block` and `write_block`, and `flush`).
+- `kernel/src/pci.rs` scans PCI configuration mechanism #1 buses 0..=7, slots,
+  and functions for a vendor/device pair, reads an I/O BAR0, and enables I/O
+  space and bus-master DMA. `kernel/src/port.rs` adds 16-bit and 32-bit port
+  helpers.
+- `kernel/src/virtio_blk.rs` probes the transitional virtio-blk device
+  (`1af4:1001`; modern-only devices are rejected), resets it, requires the
+  flush feature (bit 9), rejects read-only devices, and sets up legacy queue
+  0. Legacy QEMU keeps its maximum queue size when QueueNum is written, so the
+  driver reads back 256 entries and lays out the descriptor table, available
+  ring, and page-aligned used ring from that value inside static page-aligned
+  DMA buffers (four queue pages and an 8 KiB I/O buffer). DMA physical
+  addresses come from the Limine executable address response. Requests are
+  synchronous and poll the used ring: read/write requests chain a 16-byte
+  header, one 4096-byte data block, and a one-byte status; flush requests chain
+  a header and status. Completion checks the used ID, used length, and status
+  byte. The driver reports `RUSTYOS_KERNEL_VIRTIO_BLK` with PCI location, I/O
+  base, capacity sectors (8192 for the test disk), blocks (1024), queue size
+  (256), flush support, and host features.
+- `kernel/src/rfs.rs` implements RustyFS version 2 with magic `RUSTYFS2` and
+  4096-byte blocks: superblock copies in blocks 0 and 1, a sorted 64-entry
+  directory in block 2 (64-byte entries: 32-byte NUL-padded name, size,
+  first block, kind 1, data CRC-32, 16 zero reserved bytes), an allocation
+  bitmap in block 3, a journal header in block 4, 20 journal payload slots in
+  blocks 5..24, and file data from block 25. Each 64-byte superblock header
+  holds magic, version 2, block size, generation, total blocks, directory and
+  bitmap CRCs, 20 zero reserved bytes, and a CRC-32 over bytes 0..60; odd
+  generations use copy A and even generations use copy B. The journal header
+  (magic `RFS2JRNL`, version 1, count, sequence, 20 target blocks, 20 payload
+  CRCs, and a header CRC) changes at most 20 blocks per transaction. A write
+  rewrites the directory and bitmap and copies file data to a newly allocated
+  contiguous extent inside one transaction: write payloads to the journal and
+  flush, write the journal header and flush, apply targets and flush, write
+  the next superblock copy and flush, then clear the journal and flush.
+- Mount selects the valid superblock copy with the highest generation and
+  replays a valid journal with `sequence >= generation` after checking its
+  target bounds, duplicates, and payload CRCs; a newer journal also writes
+  its recovered superblock and clears the journal. A torn, invalid, or stale
+  (`sequence < generation`) journal header is ignored. Directory and bitmap
+  CRCs, entry names and sorted order, file sizes (at most 64 KiB, 16 blocks),
+  ranges, overlap, bitmap bits, and every file CRC are validated. Before a
+  newer journal is applied or its superblock is written, the recovered
+  directory entries, bitmap, and file CRCs are validated from the journal
+  payloads and untouched disk blocks; an invalid recovered file system is
+  rejected with `bad-recovered-fs` without writing any target or superblock.
+  A blank disk (both superblock blocks zero) formats a fresh generation-1
+  volume; a non-blank disk without a valid superblock is rejected. No corrupt
+  disk is auto-formatted. If any commit write or flush fails, the open volume
+  is marked failed and later calls return `io-failed` (`-12` to ring 3)
+  without touching the disk, so stale in-memory state cannot start another
+  transaction; the next mount recovers from the journal. The API provides
+  `create`, `read_at`, `read_file`, `write_at` (overwrite or append at offsets
+  up to the current size, up to 64 KiB), `remove`, `stat`, `list`, `sync`, and
+  `file_count` behind a locked global mounted volume.
+- The volume self-test runs 24 API checks on the real QEMU disk (create,
+  append, partial reads, bad offsets, stat, listing, a 9000-byte three-block
+  file, size/name errors, removal, and sync), updates a persistent
+  `boot_count` file (fresh: create and write `1`; existing: parse, write the
+  previous count + 1, read it back), and runs 104 deterministic crash cases on
+  a 48-block RAM test disk. The crash cases rewrite a one-block file, rewrite
+  a two-block file, create a file, and remove a file; for every write/flush
+  operation they fail the operation with either a skip or a 137-byte torn
+  write, check that the failed volume refuses a second write, sync, and disk
+  change, snapshot the disk, remount, require the old or new state plus the
+  untouched files, and then require a later commit to succeed. Six corruption
+  cases require rejection or safe fallback: both superblocks corrupt,
+  directory CRC, bitmap CRC, bad journal payload CRC, an invalid journal
+  header ignored with the old state restored, and a valid-CRC journal whose
+  recovered directory is invalid rejected before any target or superblock
+  write.
+- New system calls use the extended ABI with arguments in `rdi`, `rsi`,
+  `rdx`, `r10`, and `r8`: 12 `fs_create(name, len)`, 13 `fs_read(name, len,
+  offset, buf, buf_len)`, 14 `fs_write(name, len, offset, data, data_len)`,
+  15 `fs_remove(name, len)`, 16 `fs_stat(name, len, out_ptr)` (writes size and
+  block count as two `u64` values), 17 `fs_list(index, name_ptr, size_ptr)`
+  (writes a NUL-padded 32-byte name and size, returns 1 or 0 at the end), and
+  18 `fs_sync()`. New errors are `-10` exists, `-11` no space, and `-12` I/O.
+  Calls copy names, data, and results through the user page-table helpers,
+  validate writable output buffers, reject I/O over 64 KiB, and count calls,
+  successes, errors, bytes read and written, and pointer faults.
+- `kernel/user/fstest.rs` runs through the system call gate and exits `0x900d`
+  on success. Its deterministic totals are create 3/2/1, read 7/5/2 (60 bytes),
+  write 6/3/3 (37 bytes), remove 2/1/1, stat 2/1/1, list 4/3/1, sync 1/1/0,
+  and 2 pointer faults, leaving `boot_count` and `syscall_note` (content
+  `written by ring 3\n`) on disk and confirming `syscall_temp` is removed.
+  `RUSTYOS_KERNEL_USER_FS` reports these counts, file state, frame and heap
+  baselines, zero leaks, two live threads, restored CR3, and invariants. The
+  100% boot check and splash stage 98 ("Persistent storage ready" or
+  "Persistent storage check failed") include the volume and user file-system
+  results; a corrupt program store skips user mode and prints
+  `RUSTYOS_KERNEL_USER_FS ok=false reason=fs` with a failed nine-stage splash.
+- `RUSTYOS_KERNEL_VOLUME` reports fresh/mounted state, total blocks, block
+  size, journal entry count, generation, file count, boot count and previous
+  count, persistence flag, API checks and flags, crash case count and flag,
+  corruption rejection count and flag, and sync status. The QEMU check attaches
+  a 4 MiB raw disk image to every boot mode: BIOS and UEFI get fresh disks,
+  and a second BIOS boot reuses the first BIOS disk. The first BIOS boot must
+  report fresh volume generation 10, boot count 1, persisted false; the reboot
+  must report generation 24, boot count 2, previous count 1, persisted true,
+  and two files at the volume marker. It parses superblock copies 0 and 1,
+  header CRCs, directory and bitmap CRCs, generation parity, the highest
+  generation, and the on-disk `boot_count` and `syscall_note` file contents
+  directly from the disk image: generation 16 (older 15) after a fresh boot
+  and generation 31 (older 30, boot count `2`) after the reboot. UEFI, corrupt
+  store, fatal-fault, and Rust panic boots each get their own fresh disk. A
+  further BIOS boot uses a non-blank disk with invalid superblocks; the kernel
+  must print `RUSTYOS_KERNEL_VOLUME ok=false reason=bad-superblock`, skip user
+  file-system calls, fail stage 98 and the nine-stage splash, and leave every
+  disk byte unchanged (no auto-format).
+
+It has a read-only in-memory program store, a writable journaled RustyFS
+volume on a virtio-blk disk, and no compatibility layers, keyboard driver,
+network stack, or SMP support yet.
 
 ## Build
 
@@ -392,17 +509,22 @@ loads as a Limine module.
 node tests/qemu-kernel-boot.mjs
 ```
 
-The script builds the kernel and its `programs.rfs` program store, wraps the
-kernel in a minimal Limine ISO with `rustyos-image-builder kernel-iso
---module .../programs.rfs`, boots it under legacy BIOS/SeaBIOS and UEFI/OVMF
-in QEMU, and checks the serial markers. It also builds a BIOS ISO with a
-corrupted `programs.rfs` (one flipped byte) and requires
+The script builds the kernel and its `programs.rfs` program store (16
+programs), wraps the kernel in a minimal Limine ISO with
+`rustyos-image-builder kernel-iso --module .../programs.rfs`, attaches a fresh
+4 MiB raw disk image as a virtio-blk device to every boot, and boots under
+legacy BIOS/SeaBIOS and UEFI/OVMF in QEMU while checking the serial markers.
+It then boots BIOS a second time on the same disk image to verify that the
+volume is not formatted again, `boot_count` advances from 1 to 2, the oldest
+superblock copy is retained, and the generation advances. It also builds a
+BIOS ISO with a corrupted `programs.rfs` (one flipped byte) and requires
 `RUSTYOS_KERNEL_FS ok=false reason=bad-crc`, failed user markers with
-`reason=fs`, a failed splash, and `RUSTYOS_KERNEL_BOOT ok=false` without a
-panic. A TCP QEMU monitor socket
-takes screendumps of the finished splash screen; the script parses the PPM
-images, checks their pixels, and saves them as PNGs in
-`artifacts/kernel-bios-splash.png` and `artifacts/kernel-uefi-splash.png`.
+`reason=fs` including `RUSTYOS_KERNEL_USER_FS ok=false reason=fs`, a failed
+nine-stage splash, and `RUSTYOS_KERNEL_BOOT ok=false` without a panic. A TCP
+QEMU monitor socket takes screendumps of the finished splash screen; the
+script parses the PPM images, checks their pixels, and saves them as PNGs in
+`artifacts/kernel-bios-splash.png`, `artifacts/kernel-bios-persist-splash.png`,
+and `artifacts/kernel-uefi-splash.png`.
 The splash screenshot must match the framebuffer dimensions, be at least 90%
 non-black, have at least 64 distinct colors, contain copper logo, white
 wordmark, and ice accent pixels, have a visibly darker top than bottom in the
@@ -448,22 +570,32 @@ alignment, guards, the guard-corruption probe, zero leaked heap bytes, and
 two live threads), the timer
 preemption marker (two workers, 4 ticks each, at least 4 preemptions, zero
 yields, quiet idle thread), the program store mount and file system marker
-(15 files, header and entry sizes, CRCs, reads, lookups, 25 malformed archives
-rejected), the user init, ELF validation, user fault, user
+(16 files, header and entry sizes, CRCs, reads, lookups, 25 malformed archives
+rejected), the virtio-blk marker (PCI location, I/O BAR, 8192 sectors, 1024
+blocks, queue size 256, flush support, feature bits), the volume marker
+(total 1024 blocks, block size 4096, 20 journal entries, generation, file and
+boot counts, persistence, 24 API checks, 104 crash cases, 6 corruption cases,
+sync), the user init, ELF validation, user fault, user
 mode, user memory, and user process markers (three hello processes, 15
 writes, six ring-3 faults, memory and process results, 15 file-store lookups,
-restored frames and heap, two live threads), the splash marker with eight
-stages and "Boot checks passed", the fatal double-fault crash screen and
-panic path, the Rust
-panic screen path, the corrupted-store failure path, and all three
-screenshots. Run
+restored frames and heap, two live threads), the user file-system marker
+(seven call groups with exact call/ok/error counts, 60 bytes read, 37 bytes
+written, 2 pointer faults, file check, zero frame and heap leaks, two live
+threads), the splash marker with nine stages and "Boot checks passed", the
+fatal double-fault crash screen and panic path, the Rust
+panic screen path, the corrupted-volume-disk failure path, the
+corrupted-store failure path, the persistent reboot, and all screenshots.
+The corrupted-volume boot also requires the disk image to stay byte-for-byte
+unchanged, proving that no blank format ran. The boot check also parses each persistent disk image
+directly to verify both superblock copies, their header CRCs, the directory
+and bitmap CRCs, generation parity, the expected newest/older generations,
+and the on-disk `boot_count` and `syscall_note` contents. Run
 `node tests/qemu-kernel-boot.mjs --self-test` to check that the marker check
 rejects missing markers, failed checks, bad display, console, heap, lock,
-scheduler, preemption, program store, user mode, user memory, user process,
-ELF loader, user fault, splash, or crash screen results, bad PMM, paging,
-GDT/TSS, interrupt,
-register, timer, and fault diagnostics results, and that
-the screenshot checks reject wrong
+scheduler, preemption, program store, virtio-blk, volume, user mode, user
+memory, user process, user file system, ELF loader, user fault, splash, or
+crash screen results, bad PMM, paging, GDT/TSS, interrupt, register, timer,
+and fault diagnostics results, and that the screenshot checks reject wrong
 sizes, blank or uniform images, missing colors, inverted gradients, and
 splash and panic images swapped for each other. Console geometry is accepted
 from 640x480 (52x29 cells) upward; a 1280x800 framebuffer gives 105x49 cells.

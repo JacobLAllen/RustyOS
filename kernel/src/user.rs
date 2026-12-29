@@ -9,6 +9,7 @@
 //! CPU faults from ring 3 kill only the current process and return a fault
 //! exit code to its joiner.
 
+use alloc::vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::elf;
@@ -17,6 +18,7 @@ use crate::heap;
 use crate::interrupts::{self, TrapFrame};
 use crate::memory::PAGE_SIZE;
 use crate::paging;
+use crate::rfs;
 use crate::scheduler;
 use crate::sync::SpinLock;
 use crate::timer;
@@ -34,6 +36,13 @@ const SYS_MPROTECT: u64 = 8;
 const SYS_SPAWN: u64 = 9;
 const SYS_EXEC: u64 = 10;
 const SYS_WAIT: u64 = 11;
+const SYS_FS_CREATE: u64 = 12;
+const SYS_FS_READ: u64 = 13;
+const SYS_FS_WRITE: u64 = 14;
+const SYS_FS_REMOVE: u64 = 15;
+const SYS_FS_STAT: u64 = 16;
+const SYS_FS_LIST: u64 = 17;
+const SYS_FS_SYNC: u64 = 18;
 
 const ERR_FAULT: i64 = -1;
 const ERR_BAD_FD: i64 = -2;
@@ -44,6 +53,9 @@ const ERR_NOMEM: i64 = -6;
 const ERR_NOT_FOUND: i64 = -7;
 const ERR_BAD_RANGE: i64 = -8;
 const ERR_PERM: i64 = -9;
+const ERR_EXISTS: i64 = -10;
+const ERR_NO_SPACE: i64 = -11;
+const ERR_IO: i64 = -12;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -58,6 +70,8 @@ const HELLO_MESSAGE: [u8; 18] = *b"hello from ring 3\n";
 const HELLO_EXIT_CODE: usize = 0x700d;
 const MEM_EXIT_CODE: usize = 0x800d;
 const EXEC_EXIT_CODE: usize = 0x810d;
+const FS_EXIT_CODE: usize = 0x900d;
+const FS_MAX_IO: usize = 64 * 1024;
 const SPAWN_EXIT_CODE: usize = 0x8a5e;
 const SPAWN_EXEC_EXIT_CODE: usize = 0x8b0e;
 const EXEC_MESSAGE: [u8; 8] = *b"exec ok\n";
@@ -117,6 +131,30 @@ static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
 static WAIT_REAPED: AtomicU64 = AtomicU64::new(0);
 static WAIT_ERRORS: AtomicU64 = AtomicU64::new(0);
 static WAIT_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static FS_CREATE_CALLS: AtomicU64 = AtomicU64::new(0);
+static FS_CREATE_OK: AtomicU64 = AtomicU64::new(0);
+static FS_CREATE_ERRORS: AtomicU64 = AtomicU64::new(0);
+static FS_READ_CALLS: AtomicU64 = AtomicU64::new(0);
+static FS_READ_OK: AtomicU64 = AtomicU64::new(0);
+static FS_READ_ERRORS: AtomicU64 = AtomicU64::new(0);
+static FS_WRITE_CALLS: AtomicU64 = AtomicU64::new(0);
+static FS_WRITE_OK: AtomicU64 = AtomicU64::new(0);
+static FS_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
+static FS_REMOVE_CALLS: AtomicU64 = AtomicU64::new(0);
+static FS_REMOVE_OK: AtomicU64 = AtomicU64::new(0);
+static FS_REMOVE_ERRORS: AtomicU64 = AtomicU64::new(0);
+static FS_STAT_CALLS: AtomicU64 = AtomicU64::new(0);
+static FS_STAT_OK: AtomicU64 = AtomicU64::new(0);
+static FS_STAT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static FS_LIST_CALLS: AtomicU64 = AtomicU64::new(0);
+static FS_LIST_OK: AtomicU64 = AtomicU64::new(0);
+static FS_LIST_ERRORS: AtomicU64 = AtomicU64::new(0);
+static FS_SYNC_CALLS: AtomicU64 = AtomicU64::new(0);
+static FS_SYNC_OK: AtomicU64 = AtomicU64::new(0);
+static FS_SYNC_ERRORS: AtomicU64 = AtomicU64::new(0);
+static FS_BYTES_READ: AtomicU64 = AtomicU64::new(0);
+static FS_BYTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static FS_FAULT_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 struct OutputLog {
     bytes: [u8; OUTPUT_CAPACITY],
@@ -253,6 +291,37 @@ fn reset_phase8_stats() {
         &WAIT_REAPED,
         &WAIT_ERRORS,
         &WAIT_BLOCKS,
+    ] {
+        counter.store(0, Ordering::SeqCst);
+    }
+}
+
+fn reset_user_fs_stats() {
+    for counter in [
+        &FS_CREATE_CALLS,
+        &FS_CREATE_OK,
+        &FS_CREATE_ERRORS,
+        &FS_READ_CALLS,
+        &FS_READ_OK,
+        &FS_READ_ERRORS,
+        &FS_WRITE_CALLS,
+        &FS_WRITE_OK,
+        &FS_WRITE_ERRORS,
+        &FS_REMOVE_CALLS,
+        &FS_REMOVE_OK,
+        &FS_REMOVE_ERRORS,
+        &FS_STAT_CALLS,
+        &FS_STAT_OK,
+        &FS_STAT_ERRORS,
+        &FS_LIST_CALLS,
+        &FS_LIST_OK,
+        &FS_LIST_ERRORS,
+        &FS_SYNC_CALLS,
+        &FS_SYNC_OK,
+        &FS_SYNC_ERRORS,
+        &FS_BYTES_READ,
+        &FS_BYTES_WRITTEN,
+        &FS_FAULT_ERRORS,
     ] {
         counter.store(0, Ordering::SeqCst);
     }
@@ -793,6 +862,198 @@ fn sys_write(root: u64, fd: u64, pointer: u64, length: u64) -> i64 {
     length as i64
 }
 
+fn fs_fault() -> i64 {
+    FS_FAULT_ERRORS.fetch_add(1, Ordering::Relaxed);
+    ERR_FAULT
+}
+
+fn fs_error(reason: &'static str) -> i64 {
+    match reason {
+        "not-found" => ERR_NOT_FOUND,
+        "exists" => ERR_EXISTS,
+        "no-space" | "too-many-files" => ERR_NO_SPACE,
+        "bad-name" => ERR_INVALID,
+        "bad-offset" => ERR_BAD_RANGE,
+        "too-large" | "too-many-blocks" => ERR_TOO_LONG,
+        "not-mounted" => ERR_IO,
+        _ => ERR_IO,
+    }
+}
+
+fn fs_read_name(
+    root: u64,
+    pointer: u64,
+    length: u64,
+) -> Result<([u8; MAX_NAME_BYTES], usize), i64> {
+    if length == 0 || length >= MAX_NAME_BYTES as u64 {
+        return Err(ERR_INVALID);
+    }
+    let length = length as usize;
+    let mut name = [0u8; MAX_NAME_BYTES];
+    if paging::copy_from_user(root, pointer, &mut name[..length]).is_err() {
+        return Err(fs_fault());
+    }
+    Ok((name, length))
+}
+
+fn record_fs_call(calls: &AtomicU64, oks: &AtomicU64, errors: &AtomicU64, result: i64) -> i64 {
+    calls.fetch_add(1, Ordering::Relaxed);
+    if result >= 0 {
+        oks.fetch_add(1, Ordering::Relaxed);
+    } else {
+        errors.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
+fn sys_fs_create(root: u64, pointer: u64, length: u64) -> i64 {
+    let result = match fs_read_name(root, pointer, length) {
+        Ok((name, name_len)) => match rfs::create(&name[..name_len]) {
+            Ok(()) => 0,
+            Err(reason) => fs_error(reason),
+        },
+        Err(code) => code,
+    };
+    record_fs_call(&FS_CREATE_CALLS, &FS_CREATE_OK, &FS_CREATE_ERRORS, result)
+}
+
+fn sys_fs_read(
+    root: u64,
+    name_pointer: u64,
+    name_length: u64,
+    offset: u64,
+    buffer_pointer: u64,
+    buffer_length: u64,
+) -> i64 {
+    let result = (|| -> i64 {
+        if buffer_length > FS_MAX_IO as u64 {
+            return ERR_TOO_LONG;
+        }
+        let (name, name_len) = match fs_read_name(root, name_pointer, name_length) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        if buffer_length > 0
+            && paging::validate_user_write(root, buffer_pointer, buffer_length).is_err()
+        {
+            return fs_fault();
+        }
+        let mut buffer = vec![0u8; buffer_length as usize];
+        match rfs::read_at(&name[..name_len], offset, &mut buffer) {
+            Ok(read) => {
+                if read > 0 && paging::copy_to_user(root, buffer_pointer, &buffer[..read]).is_err()
+                {
+                    return fs_fault();
+                }
+                FS_BYTES_READ.fetch_add(read as u64, Ordering::Relaxed);
+                read as i64
+            }
+            Err(reason) => fs_error(reason),
+        }
+    })();
+    record_fs_call(&FS_READ_CALLS, &FS_READ_OK, &FS_READ_ERRORS, result)
+}
+
+fn sys_fs_write(
+    root: u64,
+    name_pointer: u64,
+    name_length: u64,
+    offset: u64,
+    data_pointer: u64,
+    data_length: u64,
+) -> i64 {
+    let result = (|| -> i64 {
+        if data_length > FS_MAX_IO as u64 {
+            return ERR_TOO_LONG;
+        }
+        let (name, name_len) = match fs_read_name(root, name_pointer, name_length) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let mut data = vec![0u8; data_length as usize];
+        if data_length > 0 && paging::copy_from_user(root, data_pointer, &mut data).is_err() {
+            return fs_fault();
+        }
+        match rfs::write_at(&name[..name_len], offset, &data) {
+            Ok(written) => {
+                FS_BYTES_WRITTEN.fetch_add(written as u64, Ordering::Relaxed);
+                written as i64
+            }
+            Err(reason) => fs_error(reason),
+        }
+    })();
+    record_fs_call(&FS_WRITE_CALLS, &FS_WRITE_OK, &FS_WRITE_ERRORS, result)
+}
+
+fn sys_fs_remove(root: u64, pointer: u64, length: u64) -> i64 {
+    let result = match fs_read_name(root, pointer, length) {
+        Ok((name, name_len)) => match rfs::remove(&name[..name_len]) {
+            Ok(()) => 0,
+            Err(reason) => fs_error(reason),
+        },
+        Err(code) => code,
+    };
+    record_fs_call(&FS_REMOVE_CALLS, &FS_REMOVE_OK, &FS_REMOVE_ERRORS, result)
+}
+
+fn sys_fs_stat(root: u64, pointer: u64, length: u64, output_pointer: u64) -> i64 {
+    let result = (|| -> i64 {
+        let (name, name_len) = match fs_read_name(root, pointer, length) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        if paging::validate_user_write(root, output_pointer, 16).is_err() {
+            return fs_fault();
+        }
+        match rfs::stat(&name[..name_len]) {
+            Ok(stat) => {
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&stat.size.to_le_bytes());
+                bytes[8..].copy_from_slice(&stat.blocks.to_le_bytes());
+                if paging::copy_to_user(root, output_pointer, &bytes).is_err() {
+                    return fs_fault();
+                }
+                0
+            }
+            Err(reason) => fs_error(reason),
+        }
+    })();
+    record_fs_call(&FS_STAT_CALLS, &FS_STAT_OK, &FS_STAT_ERRORS, result)
+}
+
+fn sys_fs_list(root: u64, index: u64, name_pointer: u64, size_pointer: u64) -> i64 {
+    let result = (|| -> i64 {
+        if paging::validate_user_write(root, name_pointer, 32).is_err() {
+            return fs_fault();
+        }
+        if paging::validate_user_write(root, size_pointer, 8).is_err() {
+            return fs_fault();
+        }
+        match rfs::list(index) {
+            Ok(Some(info)) => {
+                let size = info.size.to_le_bytes();
+                if paging::copy_to_user(root, name_pointer, &info.name).is_err()
+                    || paging::copy_to_user(root, size_pointer, &size).is_err()
+                {
+                    return fs_fault();
+                }
+                1
+            }
+            Ok(None) => 0,
+            Err(reason) => fs_error(reason),
+        }
+    })();
+    record_fs_call(&FS_LIST_CALLS, &FS_LIST_OK, &FS_LIST_ERRORS, result)
+}
+
+fn sys_fs_sync() -> i64 {
+    let result = match rfs::sync() {
+        Ok(()) => 0,
+        Err(reason) => fs_error(reason),
+    };
+    record_fs_call(&FS_SYNC_CALLS, &FS_SYNC_OK, &FS_SYNC_ERRORS, result)
+}
+
 /// System call gate handler (vector 128). Reads the call number and arguments
 /// from the saved user frame, runs the call, and writes the result to RAX.
 /// Yield, sleep, and exit return a new frame from the scheduler.
@@ -820,8 +1081,16 @@ pub fn handle_syscall(frame: *mut TrapFrame) -> *mut TrapFrame {
         CR3_MISMATCHES.fetch_add(1, Ordering::Relaxed);
     }
     // SAFETY: Same valid frame; these fields were saved by the ISR stub.
-    let (number, first, second, third) =
-        unsafe { ((*frame).rax, (*frame).rdi, (*frame).rsi, (*frame).rdx) };
+    let (number, first, second, third, fourth, fifth) = unsafe {
+        (
+            (*frame).rax,
+            (*frame).rdi,
+            (*frame).rsi,
+            (*frame).rdx,
+            (*frame).r10,
+            (*frame).r8,
+        )
+    };
     match number {
         SYS_EXIT => {
             EXIT_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -922,6 +1191,62 @@ pub fn handle_syscall(frame: *mut TrapFrame) -> *mut TrapFrame {
         SYS_EXEC => sys_exec(frame, root, first, second),
         SYS_WAIT => {
             let result = sys_wait(root, pid, first, second);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_FS_CREATE => {
+            let result = sys_fs_create(root, first, second);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_FS_READ => {
+            let result = sys_fs_read(root, first, second, third, fourth, fifth);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_FS_WRITE => {
+            let result = sys_fs_write(root, first, second, third, fourth, fifth);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_FS_REMOVE => {
+            let result = sys_fs_remove(root, first, second);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_FS_STAT => {
+            let result = sys_fs_stat(root, first, second, third);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_FS_LIST => {
+            let result = sys_fs_list(root, first, second, third);
+            // SAFETY: Same valid frame.
+            unsafe {
+                (*frame).rax = result as u64;
+            }
+            frame
+        }
+        SYS_FS_SYNC => {
+            let result = sys_fs_sync();
             // SAFETY: Same valid frame.
             unsafe {
                 (*frame).rax = result as u64;
@@ -1861,4 +2186,164 @@ pub fn run_phase8_tests() -> Phase8Result {
         && result.invariants;
     result.ok = result.mem_ok && result.proc_ok;
     result
+}
+
+/// Results of the phase 10 ring-3 file-system call test.
+pub struct UserFsResult {
+    pub ok: bool,
+    pub reason: &'static str,
+    pub code: usize,
+    pub create_calls: u64,
+    pub create_ok: u64,
+    pub create_errors: u64,
+    pub read_calls: u64,
+    pub read_ok: u64,
+    pub read_errors: u64,
+    pub write_calls: u64,
+    pub write_ok: u64,
+    pub write_errors: u64,
+    pub remove_calls: u64,
+    pub remove_ok: u64,
+    pub remove_errors: u64,
+    pub stat_calls: u64,
+    pub stat_ok: u64,
+    pub stat_errors: u64,
+    pub list_calls: u64,
+    pub list_ok: u64,
+    pub list_errors: u64,
+    pub sync_calls: u64,
+    pub sync_ok: u64,
+    pub sync_errors: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub fault_errors: u64,
+    pub file_ok: bool,
+    pub frames_before: u64,
+    pub frames_after: u64,
+    pub frame_leak: u64,
+    pub heap_before: u64,
+    pub heap_after: u64,
+    pub heap_leak: u64,
+    pub alive: u32,
+    pub cr3_restored: bool,
+    pub invariants: bool,
+}
+
+/// Run the ring-3 file-system test program through the persistent volume
+/// and check its call counts, bytes, file state, and resource cleanup.
+pub fn run_user_fs_tests() -> UserFsResult {
+    reset_user_fs_stats();
+    let frames_before = frame_count();
+    let heap_before = heap::stats().live_bytes;
+    let mounted = rfs::is_mounted();
+    let code = if mounted {
+        let _ = rfs::remove(b"syscall_note");
+        let _ = rfs::remove(b"syscall_temp");
+        run_program(elf_file(b"fstest"))
+    } else {
+        0
+    };
+    let frames_after = frame_count();
+    let heap_after = heap::stats().live_bytes;
+    let frame_leak = frames_before.abs_diff(frames_after);
+    let heap_leak = heap_before.abs_diff(heap_after);
+    let alive = scheduler::alive_threads();
+    let cr3_restored =
+        paging::PageTables::current_cr3() == paging::kernel_root() && paging::kernel_root() != 0;
+    let invariants = scheduler::check_invariants();
+    let note_ok = match rfs::read_file(b"syscall_note") {
+        Ok(data) => data.as_slice() == b"written by ring 3\n".as_slice(),
+        Err(_) => false,
+    };
+    let temp_gone = matches!(rfs::stat(b"syscall_temp"), Err("not-found"));
+    let file_ok = mounted && rfs::file_count() == 2 && note_ok && temp_gone;
+    let stats_ok = FS_CREATE_CALLS.load(Ordering::SeqCst) == 3
+        && FS_CREATE_OK.load(Ordering::SeqCst) == 2
+        && FS_CREATE_ERRORS.load(Ordering::SeqCst) == 1
+        && FS_READ_CALLS.load(Ordering::SeqCst) == 7
+        && FS_READ_OK.load(Ordering::SeqCst) == 5
+        && FS_READ_ERRORS.load(Ordering::SeqCst) == 2
+        && FS_WRITE_CALLS.load(Ordering::SeqCst) == 6
+        && FS_WRITE_OK.load(Ordering::SeqCst) == 3
+        && FS_WRITE_ERRORS.load(Ordering::SeqCst) == 3
+        && FS_REMOVE_CALLS.load(Ordering::SeqCst) == 2
+        && FS_REMOVE_OK.load(Ordering::SeqCst) == 1
+        && FS_REMOVE_ERRORS.load(Ordering::SeqCst) == 1
+        && FS_STAT_CALLS.load(Ordering::SeqCst) == 2
+        && FS_STAT_OK.load(Ordering::SeqCst) == 1
+        && FS_STAT_ERRORS.load(Ordering::SeqCst) == 1
+        && FS_LIST_CALLS.load(Ordering::SeqCst) == 4
+        && FS_LIST_OK.load(Ordering::SeqCst) == 3
+        && FS_LIST_ERRORS.load(Ordering::SeqCst) == 1
+        && FS_SYNC_CALLS.load(Ordering::SeqCst) == 1
+        && FS_SYNC_OK.load(Ordering::SeqCst) == 1
+        && FS_SYNC_ERRORS.load(Ordering::SeqCst) == 0
+        && FS_BYTES_READ.load(Ordering::SeqCst) == 60
+        && FS_BYTES_WRITTEN.load(Ordering::SeqCst) == 37
+        && FS_FAULT_ERRORS.load(Ordering::SeqCst) == 2;
+    let ok = mounted
+        && code == FS_EXIT_CODE
+        && stats_ok
+        && file_ok
+        && frame_leak == 0
+        && heap_leak == 0
+        && alive == 2
+        && cr3_restored
+        && invariants;
+    let reason = if ok {
+        "none"
+    } else if !mounted {
+        "fs"
+    } else if code != FS_EXIT_CODE {
+        "test"
+    } else if !stats_ok {
+        "stats"
+    } else if !file_ok {
+        "file"
+    } else if frame_leak != 0 || heap_leak != 0 {
+        "leak"
+    } else if alive != 2 || !cr3_restored {
+        "state"
+    } else {
+        "invariants"
+    };
+    UserFsResult {
+        ok,
+        reason,
+        code,
+        create_calls: FS_CREATE_CALLS.load(Ordering::SeqCst),
+        create_ok: FS_CREATE_OK.load(Ordering::SeqCst),
+        create_errors: FS_CREATE_ERRORS.load(Ordering::SeqCst),
+        read_calls: FS_READ_CALLS.load(Ordering::SeqCst),
+        read_ok: FS_READ_OK.load(Ordering::SeqCst),
+        read_errors: FS_READ_ERRORS.load(Ordering::SeqCst),
+        write_calls: FS_WRITE_CALLS.load(Ordering::SeqCst),
+        write_ok: FS_WRITE_OK.load(Ordering::SeqCst),
+        write_errors: FS_WRITE_ERRORS.load(Ordering::SeqCst),
+        remove_calls: FS_REMOVE_CALLS.load(Ordering::SeqCst),
+        remove_ok: FS_REMOVE_OK.load(Ordering::SeqCst),
+        remove_errors: FS_REMOVE_ERRORS.load(Ordering::SeqCst),
+        stat_calls: FS_STAT_CALLS.load(Ordering::SeqCst),
+        stat_ok: FS_STAT_OK.load(Ordering::SeqCst),
+        stat_errors: FS_STAT_ERRORS.load(Ordering::SeqCst),
+        list_calls: FS_LIST_CALLS.load(Ordering::SeqCst),
+        list_ok: FS_LIST_OK.load(Ordering::SeqCst),
+        list_errors: FS_LIST_ERRORS.load(Ordering::SeqCst),
+        sync_calls: FS_SYNC_CALLS.load(Ordering::SeqCst),
+        sync_ok: FS_SYNC_OK.load(Ordering::SeqCst),
+        sync_errors: FS_SYNC_ERRORS.load(Ordering::SeqCst),
+        bytes_read: FS_BYTES_READ.load(Ordering::SeqCst),
+        bytes_written: FS_BYTES_WRITTEN.load(Ordering::SeqCst),
+        fault_errors: FS_FAULT_ERRORS.load(Ordering::SeqCst),
+        file_ok,
+        frames_before,
+        frames_after,
+        frame_leak,
+        heap_before,
+        heap_after,
+        heap_leak,
+        alive,
+        cr3_restored,
+        invariants,
+    }
 }
