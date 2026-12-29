@@ -12,7 +12,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::elf;
-use crate::files;
+use crate::fs;
 use crate::heap;
 use crate::interrupts::{self, TrapFrame};
 use crate::memory::PAGE_SIZE;
@@ -21,7 +21,7 @@ use crate::scheduler;
 use crate::sync::SpinLock;
 use crate::timer;
 
-/// System call numbers shared with the embedded user programs.
+/// System call numbers shared with the user programs.
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_YIELD: u64 = 2;
@@ -68,7 +68,7 @@ const MAX_SLEEP_TICKS: u64 = 250;
 pub const USER_FAULT_CODE_BASE: usize = 0xfa00_0000;
 
 fn elf_file(name: &[u8]) -> &'static [u8] {
-    files::lookup(name).unwrap_or(&[])
+    fs::lookup(name).unwrap_or(&[])
 }
 
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
@@ -634,7 +634,7 @@ fn sys_spawn(root: u64, parent_pid: u64, pointer: u64, length: u64) -> i64 {
             return code;
         }
     };
-    let Some(image) = files::lookup(&name[..name_len]) else {
+    let Some(image) = fs::lookup(&name[..name_len]) else {
         SPAWN_ERRORS.fetch_add(1, Ordering::Relaxed);
         return ERR_NOT_FOUND;
     };
@@ -688,7 +688,7 @@ fn sys_exec(frame: *mut TrapFrame, root: u64, pointer: u64, length: u64) -> *mut
         Ok(value) => value,
         Err(code) => return fail(code, frame),
     };
-    let Some(image) = files::lookup(&name[..name_len]) else {
+    let Some(image) = fs::lookup(&name[..name_len]) else {
         return fail(ERR_NOT_FOUND, frame);
     };
     let prepared = match prepare_image(image) {
@@ -1576,6 +1576,10 @@ pub struct Phase8Result {
     pub proc_ok: bool,
     pub files: u64,
     pub files_ok: bool,
+    pub fs_lookups: u64,
+    pub fs_hits: u64,
+    pub fs_misses: u64,
+    pub fs_bytes: u64,
     pub mem_code: usize,
     pub brk_calls: u64,
     pub brk_ok: u64,
@@ -1654,7 +1658,8 @@ pub fn run_phase8_tests() -> Phase8Result {
     let log_offset = OUTPUT_LOG.lock().len;
     let faults_before = fault_record().count;
     let orphans_before = scheduler::orphan_reaps();
-    let files_ok = files::self_check();
+    let files_ok = fs::self_check();
+    let fs_before = fs::stats();
 
     let (unmap_fault_code, unmap_fault) = run_fault(elf_file(b"fault_unmap"));
     let (mprotect_fault_code, mprotect_fault) = run_fault(elf_file(b"fault_mprotect"));
@@ -1663,6 +1668,13 @@ pub fn run_phase8_tests() -> Phase8Result {
     let spawn_code = run_program(elf_file(b"spawn_parent"));
     let spawn_exec_code = run_program(elf_file(b"spawn_exec_parent"));
     let orphans_reaped = scheduler::orphan_reaps().saturating_sub(orphans_before);
+    let fs_after = fs::stats();
+    let fs_lookups = fs_after.lookups.saturating_sub(fs_before.lookups);
+    let fs_hits = fs_after.lookup_hits.saturating_sub(fs_before.lookup_hits);
+    let fs_misses = fs_after
+        .lookup_misses
+        .saturating_sub(fs_before.lookup_misses);
+    let fs_bytes = fs_after.bytes_served.saturating_sub(fs_before.bytes_served);
 
     let output_bytes = OUTPUT_BYTES
         .load(Ordering::SeqCst)
@@ -1721,8 +1733,12 @@ pub fn run_phase8_tests() -> Phase8Result {
         ok: false,
         mem_ok: false,
         proc_ok: false,
-        files: files::FILE_COUNT as u64,
+        files: fs::file_count(),
         files_ok,
+        fs_lookups,
+        fs_hits,
+        fs_misses,
+        fs_bytes,
         mem_code,
         brk_calls: BRK_CALLS.load(Ordering::SeqCst),
         brk_ok: BRK_OK.load(Ordering::SeqCst),
@@ -1811,7 +1827,12 @@ pub fn run_phase8_tests() -> Phase8Result {
         && mprotect_fault_ok
         && result.user_fault_cs;
     result.proc_ok = result.files_ok
-        && result.files == files::FILE_COUNT as u64
+        && result.files == fs::EXPECTED_FILES.len() as u64
+        && result.fs_lookups == 15
+        && result.fs_hits == 12
+        && result.fs_misses == 3
+        && result.fs_hits + result.fs_misses == result.fs_lookups
+        && result.fs_bytes > 0
         && result.exec_code == EXEC_EXIT_CODE
         && result.spawn_code == SPAWN_EXIT_CODE
         && result.spawn_exec_code == SPAWN_EXEC_EXIT_CODE

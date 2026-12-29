@@ -6,10 +6,11 @@
 //! responses, builds a physical frame allocator and fresh page tables, sets up
 //! interrupts, CPU fault diagnostics, and a periodic timer, initializes the
 //! page-backed kernel heap and lock primitives, starts kernel threads with a
-//! preemptive round-robin scheduler, runs ring-3 user processes with user
-//! memory calls and file-backed process creation, tests them, prints startup
-//! markers to serial, and halts. It does not replace the working Linux-based
-//! RustyOS image.
+//! preemptive round-robin scheduler, mounts a read-only program store from a
+//! Limine module, runs ring-3 user processes with user memory calls and
+//! file-system-backed process creation, tests them, prints startup markers to
+//! serial, and halts. It does not replace the working Linux-based RustyOS
+//! image.
 
 #![no_std]
 #![no_main]
@@ -25,8 +26,8 @@ macro_rules! kprintln {
 
 mod console;
 mod elf;
-mod files;
 mod font;
+mod fs;
 mod graphics;
 mod heap;
 mod interrupts;
@@ -38,6 +39,7 @@ mod port;
 mod scheduler;
 mod serial;
 mod splash;
+mod store_format;
 mod sync;
 mod timer;
 mod user;
@@ -688,6 +690,48 @@ fn check_scheduler_preempt() -> bool {
     ok
 }
 
+fn check_fs() -> bool {
+    let result = fs::run_fs_tests();
+    let ok = result.ok;
+    if result.mounted {
+        kprintln!(
+            "RUSTYOS_KERNEL_FS ok={} files={} total_bytes={} directory_bytes={} data_bytes={} header_size={} entry_size={} name_bytes={} max_name_len={} crc32={} sorted={} read_only={} elf_headers={} names_ok={} validation_cases={} validation_rejected={} synthetic_ok={} read_checks={} read_ok={} eof_checks={} missing_rejected={} bad_names_rejected={} lookups={} lookup_hits={} lookup_misses={} bytes_served={} reads={} read_bytes={} read_errors={}",
+            ok,
+            result.files,
+            result.total_bytes,
+            result.directory_bytes,
+            result.data_bytes,
+            result.header_size,
+            result.entry_size,
+            result.name_bytes,
+            result.max_name_len,
+            result.crc32_ok,
+            result.sorted,
+            result.read_only,
+            result.elf_headers,
+            result.names_ok,
+            result.validation_cases,
+            result.validation_rejected,
+            result.synthetic_ok,
+            result.read_checks,
+            result.read_ok,
+            result.eof_checks,
+            result.missing_rejected,
+            result.bad_names_rejected,
+            result.lookups,
+            result.lookup_hits,
+            result.lookup_misses,
+            result.bytes_served,
+            result.reads,
+            result.read_bytes,
+            result.read_errors
+        );
+    } else {
+        kprintln!("RUSTYOS_KERNEL_FS ok=false reason={}", result.reason);
+    }
+    ok
+}
+
 fn check_user_init() -> bool {
     let info = user::init_info();
     let ok = info.max_processes == scheduler::MAX_THREADS - 2
@@ -833,10 +877,14 @@ fn print_phase8(result: &user::Phase8Result) {
         paging::USER_IMAGE_LIMIT
     );
     kprintln!(
-        "RUSTYOS_KERNEL_USER_PROC ok={} files={} files_ok={} exec_code={} spawn_code={} spawn_exec_code={} exec_calls={} exec_ok={} exec_errors={} exec_freed_frames={} child_exec_calls={} child_exec_ok={} child_exec_freed_frames={} spawn_calls={} spawn_ok={} spawn_errors={} wait_calls={} wait_reaped={} wait_errors={} wait_blocks={} orphans_reaped={} output_match={} output_bytes={} frames_before={} frames_after={} frame_leak={} heap_before={} heap_after={} heap_leak={} alive={} cr3_restored={} invariants={}",
+        "RUSTYOS_KERNEL_USER_PROC ok={} files={} files_ok={} fs_lookups={} fs_hits={} fs_misses={} fs_bytes={} exec_code={} spawn_code={} spawn_exec_code={} exec_calls={} exec_ok={} exec_errors={} exec_freed_frames={} child_exec_calls={} child_exec_ok={} child_exec_freed_frames={} spawn_calls={} spawn_ok={} spawn_errors={} wait_calls={} wait_reaped={} wait_errors={} wait_blocks={} orphans_reaped={} output_match={} output_bytes={} frames_before={} frames_after={} frame_leak={} heap_before={} heap_after={} heap_leak={} alive={} cr3_restored={} invariants={}",
         result.proc_ok,
         result.files,
         result.files_ok,
+        result.fs_lookups,
+        result.fs_hits,
+        result.fs_misses,
+        result.fs_bytes,
         result.exec_code,
         result.spawn_code,
         result.spawn_exec_code,
@@ -1090,6 +1138,7 @@ fn kernel_main() -> ! {
     let mut sched_ok = false;
     let mut preempt_ok = false;
     let mut user_init_ok = false;
+    let mut fs_ok = false;
     let mut user_elf_ok = false;
     let mut user_ok = false;
     let mut phase8_mem_ok = false;
@@ -1165,23 +1214,43 @@ fn kernel_main() -> ! {
                             }
                         }
                         if sched_init_ok && sched_ok && preempt_ok {
-                            user_init_ok = check_user_init();
-                            if user_init_ok {
-                                user_elf_ok = check_user_elf();
-                                user_ok = check_user();
-                                if user_elf_ok && user_ok {
-                                    let (mem_ok, proc_ok) = check_phase8();
-                                    phase8_mem_ok = mem_ok;
-                                    phase8_proc_ok = proc_ok;
-                                } else {
-                                    kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=user");
-                                    kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=user");
-                                }
+                            fs_ok = check_fs();
+                        }
+                        if display_ok {
+                            let stage = if fs_ok {
+                                "Program store ready"
                             } else {
-                                kprintln!("RUSTYOS_KERNEL_USER_ELF ok=false reason=user-init");
-                                kprintln!("RUSTYOS_KERNEL_USER ok=false reason=user-init");
-                                kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=user-init");
-                                kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=user-init");
+                                "Program store check failed"
+                            };
+                            if splash::draw(93, stage).drawn {
+                                splash_stages += 1;
+                            }
+                        }
+                        if sched_init_ok && sched_ok && preempt_ok {
+                            if !fs_ok {
+                                kprintln!("RUSTYOS_KERNEL_USER_ELF ok=false reason=fs");
+                                kprintln!("RUSTYOS_KERNEL_USER ok=false reason=fs");
+                                kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=fs");
+                                kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=fs");
+                            } else {
+                                user_init_ok = check_user_init();
+                                if user_init_ok {
+                                    user_elf_ok = check_user_elf();
+                                    user_ok = check_user();
+                                    if user_elf_ok && user_ok {
+                                        let (mem_ok, proc_ok) = check_phase8();
+                                        phase8_mem_ok = mem_ok;
+                                        phase8_proc_ok = proc_ok;
+                                    } else {
+                                        kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=user");
+                                        kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=user");
+                                    }
+                                } else {
+                                    kprintln!("RUSTYOS_KERNEL_USER_ELF ok=false reason=user-init");
+                                    kprintln!("RUSTYOS_KERNEL_USER ok=false reason=user-init");
+                                    kprintln!("RUSTYOS_KERNEL_USER_MEM ok=false reason=user-init");
+                                    kprintln!("RUSTYOS_KERNEL_USER_PROC ok=false reason=user-init");
+                                }
                             }
                         }
                         if display_ok {
@@ -1228,6 +1297,7 @@ fn kernel_main() -> ! {
             && sched_init_ok
             && sched_ok
             && preempt_ok
+            && fs_ok
             && user_init_ok
             && user_elf_ok
             && user_ok
@@ -1242,7 +1312,7 @@ fn kernel_main() -> ! {
         if info.drawn {
             splash_stages += 1;
         }
-        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 7 && checks_ok;
+        splash_ok = info.drawn && info.progress == 100 && splash_stages >= 8 && checks_ok;
         kprintln!(
             "RUSTYOS_KERNEL_SPLASH ok={} stages={} progress={} width={} height={} logo={} wordmark={} bar={} footer={} stage=\"{}\"",
             splash_ok,
@@ -1273,6 +1343,7 @@ fn kernel_main() -> ! {
         && sched_init_ok
         && sched_ok
         && preempt_ok
+        && fs_ok
         && user_init_ok
         && user_elf_ok
         && user_ok

@@ -34,6 +34,43 @@ pub const LIMINE_CONFIG: &str = include_str!("../../../boot/limine/limine.conf")
 pub const KERNEL_LIMINE_CONFIG: &str =
     "timeout: 0\n/RustyOS Kernel\n    protocol: limine\n    path: boot():/rustyos-kernel\n";
 
+/// Render the custom-kernel config with one `module_path` line per module.
+pub fn kernel_limine_config(module_names: &[&str]) -> String {
+    let mut config = String::from(KERNEL_LIMINE_CONFIG);
+    for name in module_names {
+        config.push_str("    module_path: boot():/");
+        config.push_str(name);
+        config.push('\n');
+    }
+    config
+}
+
+fn kernel_module_name(path: &Path) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("kernel module {} has no file name", path.display()))?;
+    if name.is_empty() || name.len() > 30 {
+        return Err(format!("kernel module name '{name}' must be 1..=30 bytes"));
+    }
+    if !name.bytes().all(|byte| {
+        byte.is_ascii_uppercase()
+            || byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || matches!(byte, b'_' | b'-' | b'.' | b';')
+    }) {
+        return Err(format!(
+            "kernel module name '{name}' has characters outside A-Z, a-z, 0-9, '_', '-', '.', ';'"
+        ));
+    }
+    if matches!(name, "limine.conf" | "rustyos-kernel" | "limine-bios.sys") {
+        return Err(format!(
+            "kernel module name '{name}' conflicts with a boot file"
+        ));
+    }
+    Ok(name.to_string())
+}
+
 /// Inputs for one ISO build.
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
@@ -382,6 +419,8 @@ pub struct KernelIsoOptions {
     pub cache_dir: PathBuf,
     pub work_dir: PathBuf,
     pub no_download: bool,
+    /// Limine boot modules stored in the ISO root and passed to the kernel.
+    pub modules: Vec<PathBuf>,
 }
 
 /// Result of a successful custom-kernel ISO build.
@@ -393,6 +432,8 @@ pub struct KernelIsoResult {
     pub kernel_bytes: usize,
     pub kernel_sha256: String,
     pub limine_sha256: String,
+    pub module_count: usize,
+    pub module_bytes: usize,
 }
 
 /// Build a minimal BIOS- and UEFI-bootable Limine ISO for the experimental
@@ -415,14 +456,29 @@ pub fn build_kernel_iso(options: &KernelIsoOptions) -> Result<KernelIsoResult, S
     let bios_boot_bytes = limine.bios_boot;
     let bios_sys_bytes = limine.bios_sys;
     let kernel_sha256 = assets::sha256_hex(&kernel);
+    let mut modules: Vec<(String, Vec<u8>)> = Vec::new();
+    for path in &options.modules {
+        let name = kernel_module_name(path)?;
+        if modules.iter().any(|(existing, _)| existing == &name) {
+            return Err(format!("duplicate kernel module name '{name}'"));
+        }
+        let data = read_required(path, "kernel module")?;
+        if data.is_empty() {
+            return Err(format!("kernel module {} is empty", path.display()));
+        }
+        modules.push((name, data));
+    }
+    let module_names: Vec<&str> = modules.iter().map(|(name, _)| name.as_str()).collect();
+    let limine_config = kernel_limine_config(&module_names);
+    let module_bytes: usize = modules.iter().map(|(_, data)| data.len()).sum();
     let readme = "RustyOS custom kernel bring-up ISO\r\n\
                   =================================\r\n\
                   This ISO boots the experimental RustyOS kernel with Limine.\r\n\
                   The desktop Linux-based RustyOS image is built separately.\r\n";
-    let root_files = [
+    let mut root_files = vec![
         iso::IsoFile {
             name: "limine.conf",
-            data: KERNEL_LIMINE_CONFIG.as_bytes(),
+            data: limine_config.as_bytes(),
         },
         iso::IsoFile {
             name: "rustyos-kernel",
@@ -433,6 +489,12 @@ pub fn build_kernel_iso(options: &KernelIsoOptions) -> Result<KernelIsoResult, S
             data: &bios_sys_bytes,
         },
     ];
+    for (name, data) in &modules {
+        root_files.push(iso::IsoFile {
+            name: name.as_str(),
+            data: data.as_slice(),
+        });
+    }
     let iso_bytes = iso::build_iso(&iso::IsoOptions {
         volume_id: "RUSTYOS_KERNEL",
         readme,
@@ -455,8 +517,12 @@ pub fn build_kernel_iso(options: &KernelIsoOptions) -> Result<KernelIsoResult, S
     .map_err(|e| format!("cannot write BIOS boot image: {e}"))?;
     fs::write(options.work_dir.join("rustyos-bios.sys"), &bios_sys_bytes)
         .map_err(|e| format!("cannot write limine-bios.sys: {e}"))?;
-    fs::write(options.work_dir.join("limine.conf"), KERNEL_LIMINE_CONFIG)
+    fs::write(options.work_dir.join("limine.conf"), &limine_config)
         .map_err(|e| format!("cannot write limine.conf: {e}"))?;
+    for (name, data) in &modules {
+        fs::write(options.work_dir.join(name), data)
+            .map_err(|e| format!("cannot write kernel module {name}: {e}"))?;
+    }
     if let Some(parent) = options.out.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -473,6 +539,8 @@ pub fn build_kernel_iso(options: &KernelIsoOptions) -> Result<KernelIsoResult, S
         kernel_bytes: kernel.len(),
         kernel_sha256,
         limine_sha256,
+        module_count: modules.len(),
+        module_bytes,
     })
 }
 
@@ -487,6 +555,39 @@ mod tests {
         assert!(KERNEL_LIMINE_CONFIG.contains("boot():/rustyos-kernel"));
         assert!(!KERNEL_LIMINE_CONFIG.contains("initrd"));
         assert!(KERNEL_LIMINE_CONFIG.contains("RustyOS Kernel"));
+    }
+
+    #[test]
+    fn kernel_limine_config_with_modules_appends_module_paths() {
+        let config = kernel_limine_config(&["programs.rfs", "second.bin"]);
+        assert!(config.starts_with(KERNEL_LIMINE_CONFIG));
+        assert!(config.contains("    path: boot():/rustyos-kernel\n"));
+        assert!(config.contains("    module_path: boot():/programs.rfs\n"));
+        assert!(config.contains("    module_path: boot():/second.bin\n"));
+        assert_eq!(kernel_limine_config(&[]), KERNEL_LIMINE_CONFIG);
+    }
+
+    #[test]
+    fn kernel_module_names_are_iso_safe() {
+        assert_eq!(
+            kernel_module_name(Path::new("a/programs.rfs")).expect("name"),
+            "programs.rfs"
+        );
+        for path in [
+            Path::new(""),
+            Path::new("a/bad name.rfs"),
+            Path::new("a/limine.conf"),
+            Path::new("a/rustyos-kernel"),
+            Path::new("a/limine-bios.sys"),
+        ] {
+            assert!(
+                kernel_module_name(path).is_err(),
+                "{} should be rejected",
+                path.display()
+            );
+        }
+        let long = format!("a/{}.rfs", "x".repeat(30));
+        assert!(kernel_module_name(Path::new(&long)).is_err());
     }
 
     #[test]

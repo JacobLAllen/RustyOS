@@ -1,4 +1,4 @@
-# RustyOS custom kernel (phase 8)
+# RustyOS custom kernel (phase 9)
 
 This folder is an experimental, freestanding Rust kernel. It is a separate
 Cargo workspace and does not replace the Linux-based RustyOS desktop image.
@@ -81,9 +81,10 @@ screens:
   white "R" and ice dot, the "RustyOS" wordmark, a caption, a staged progress
   bar, and a footer. It is drawn at progress 35 after memory and display, at
   55 after the heap and lock checks, at 80 after interrupts and timer, at 90
-  after thread and scheduler checks, at 95 after user-mode checks, at 97 after
-  user memory and process checks, and at 100 with "Boot checks passed" before
-  the final boot marker. The 100% splash is the screen left on halt.
+  after thread and scheduler checks, at 93 after the program store checks, at
+  95 after user-mode checks, at 97 after user memory and process checks, and at
+  100 with "Boot checks passed" before the final boot marker. The 100% splash
+  is the screen left on halt.
 - Unrecoverable CPU exceptions and Rust panics draw a panic screen before the
   serial panic marker and halt: a dark maroon gradient, a red top band, the
   "KERNEL PANIC" title, and console text with the fault details and a
@@ -299,9 +300,9 @@ Phase 8 adds user memory calls, process creation from ELF files, `exec`, and
   page-aligned hint must fit in the arena. Limits are 1024 pages per break or
   mmap call and 1024 mapped mmap pages per process.
 - The ELF loader reports each image end and rejects segments outside the image
-  area. `kernel/src/files.rs` embeds 15 named static ELF programs built by
-  `build.rs`; `spawn` and `exec` look up exact names in that table because
-  there is no file system yet.
+  area. `build.rs` builds 15 named static ELF programs; phase 9 packs them
+  into the read-only program store, and `spawn` and `exec` load them by exact
+  name from the mounted file system.
 - `spawn` creates a child process with a fresh address space and stack and
   records its parent PID. `wait` validates that the target is a child, checks
   the status pointer first, blocks through the scheduler join path until the
@@ -329,14 +330,49 @@ Phase 8 adds user memory calls, process creation from ELF files, `exec`, and
   Two threads remain and the scheduler invariants hold.
 - New serial markers: `RUSTYOS_KERNEL_USER_MEM` reports memory call counts,
   rejection counts, the two new faults, caps, and layout constants;
-  `RUSTYOS_KERNEL_USER_PROC` reports file-table and process results, `exec`,
+  `RUSTYOS_KERNEL_USER_PROC` reports program store and process results, `exec`,
   child exec cleanup, `spawn`, `wait`, orphan reaping, output length, cleanup,
-  and invariants. The splash has seven
-  stages, adding stage 97 ("User memory and processes ready" or "User memory
-  and process check failed") before the 100% screen.
+  and invariants. The splash adds stage 97 ("User memory and processes
+  ready" or "User memory and process check failed") before the 100% screen.
 
-It has no device drivers, file system, or compatibility layers yet. Those
-come in later phases.
+Phase 9 adds a read-only program store and file system support:
+
+- `build.rs` packs the 15 static ELF programs, sorted by name, into one
+  read-only RustyFS image at
+  `target/x86_64-unknown-none/release/programs.rfs`. `kernel/src/store_format.rs`
+  is compiled into both `build.rs` and the kernel, so the packer and the
+  kernel validate with one set of constants, program names, name rules, and
+  CRC-32 code. The 32-byte header holds
+  the magic `RUSTYFS\0`, version 1, header size 32, entry size 64, file count,
+  and total size. Each 64-byte directory entry holds a 32-byte NUL-padded
+  name, data offset, data size, CRC-32 of the data, kind (1 = program), and 16
+  zero reserved bytes. File data follows the directory.
+- The kernel requests Limine boot modules and mounts the module whose path ends
+  in `/programs.rfs` from HHDM memory. Mounting validates the header sizes,
+  file count (1..=64), total size, sorted unique names, name characters, file
+  ranges, overlap, kind, reserved bytes, and every CRC-32 before the store is
+  published. The store has no write path.
+- `kernel/src/fs.rs` provides `lookup` (a full file slice, counted), `read`
+  (offset reads with EOF and bad-offset handling), file count, and stats.
+  `spawn` and `exec` load programs from the mounted store by exact name; the
+  embedded program table is gone.
+- Phase 9 self-tests check the real store (15 files, a 992-byte directory, ELF
+  headers, the CRC-32 known vector `123456789` = `0xcbf4_3926`, lookups, reads,
+  EOF, and missing and bad names) and 25 malformed synthetic archives:
+  truncated header, bad magic, version, header size, entry size, count, or
+  total size, truncated directory, bad names, unsorted and duplicate names,
+  bad kind, nonzero reserved bytes, empty file, bad file size, bad ranges,
+  overlap, and bad CRC. All 25 must be rejected. The phase 8 process tests
+  must show 15 store lookups (12 hits and 3 misses) and nonzero bytes served
+  by the store.
+- New serial marker `RUSTYOS_KERNEL_FS` reports mount, geometry, validation,
+  read, lookup, and byte counters. `RUSTYOS_KERNEL_USER_PROC` adds
+  `fs_lookups`, `fs_hits`, `fs_misses`, and `fs_bytes` for the phase 8 load
+  delta. The splash has eight stages: stage 93 ("Program store ready" or
+  "Program store check failed") sits between stage 90 and stage 95.
+
+It has a read-only in-memory program store, but no writable file system, disk
+driver, or compatibility layers yet. Those come in later phases.
 
 ## Build
 
@@ -345,7 +381,10 @@ rustup target add x86_64-unknown-none
 CARGO_TARGET_DIR=target cargo build --release --manifest-path kernel/Cargo.toml --target x86_64-unknown-none --locked
 ```
 
-The kernel binary is `target/x86_64-unknown-none/release/rustyos-kernel`.
+The kernel binary is `target/x86_64-unknown-none/release/rustyos-kernel`. The
+build script also writes the read-only program store image
+`target/x86_64-unknown-none/release/programs.rfs`, which the custom-kernel ISO
+loads as a Limine module.
 
 ## Boot check
 
@@ -353,9 +392,14 @@ The kernel binary is `target/x86_64-unknown-none/release/rustyos-kernel`.
 node tests/qemu-kernel-boot.mjs
 ```
 
-The script builds the kernel, wraps it in a minimal Limine ISO with
-`rustyos-image-builder kernel-iso`, boots it under legacy BIOS/SeaBIOS and
-UEFI/OVMF in QEMU, and checks the serial markers. A TCP QEMU monitor socket
+The script builds the kernel and its `programs.rfs` program store, wraps the
+kernel in a minimal Limine ISO with `rustyos-image-builder kernel-iso
+--module .../programs.rfs`, boots it under legacy BIOS/SeaBIOS and UEFI/OVMF
+in QEMU, and checks the serial markers. It also builds a BIOS ISO with a
+corrupted `programs.rfs` (one flipped byte) and requires
+`RUSTYOS_KERNEL_FS ok=false reason=bad-crc`, failed user markers with
+`reason=fs`, a failed splash, and `RUSTYOS_KERNEL_BOOT ok=false` without a
+panic. A TCP QEMU monitor socket
 takes screendumps of the finished splash screen; the script parses the PPM
 images, checks their pixels, and saves them as PNGs in
 `artifacts/kernel-bios-splash.png` and `artifacts/kernel-uefi-splash.png`.
@@ -403,16 +447,21 @@ sleep/wake delta, idle execution, full table capacity 14, slot reuse, stack
 alignment, guards, the guard-corruption probe, zero leaked heap bytes, and
 two live threads), the timer
 preemption marker (two workers, 4 ticks each, at least 4 preemptions, zero
-yields, quiet idle thread), the user init, ELF validation, user fault, user
+yields, quiet idle thread), the program store mount and file system marker
+(15 files, header and entry sizes, CRCs, reads, lookups, 25 malformed archives
+rejected), the user init, ELF validation, user fault, user
 mode, user memory, and user process markers (three hello processes, 15
-writes, six ring-3 faults, memory and process results, restored frames and
-heap, two live threads), the splash marker with seven stages and "Boot checks
-passed", the fatal double-fault crash screen and panic path, the Rust
-panic screen path, and all three screenshots. Run
+writes, six ring-3 faults, memory and process results, 15 file-store lookups,
+restored frames and heap, two live threads), the splash marker with eight
+stages and "Boot checks passed", the fatal double-fault crash screen and
+panic path, the Rust
+panic screen path, the corrupted-store failure path, and all three
+screenshots. Run
 `node tests/qemu-kernel-boot.mjs --self-test` to check that the marker check
 rejects missing markers, failed checks, bad display, console, heap, lock,
-scheduler, preemption, user mode, user memory, user process, ELF loader, user
-fault, splash, or crash screen results, bad PMM, paging, GDT/TSS, interrupt,
+scheduler, preemption, program store, user mode, user memory, user process,
+ELF loader, user fault, splash, or crash screen results, bad PMM, paging,
+GDT/TSS, interrupt,
 register, timer, and fault diagnostics results, and that
 the screenshot checks reject wrong
 sizes, blank or uniform images, missing colors, inverted gradients, and
@@ -426,5 +475,6 @@ Manual ISO build (does not change the Linux desktop ISO):
 ```sh
 cargo run --release --locked -p rustyos-image-builder -- kernel-iso \
   --kernel-bin target/x86_64-unknown-none/release/rustyos-kernel \
+  --module target/x86_64-unknown-none/release/programs.rfs \
   --out rustyos-kernel.iso
 ```

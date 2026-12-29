@@ -261,6 +261,7 @@ function verifyMarkers(log, label) {
     'RUSTYOS_KERNEL_SCHED_INIT ok=true',
     'RUSTYOS_KERNEL_SCHED ok=true',
     'RUSTYOS_KERNEL_SCHED_PREEMPT ok=true',
+    'RUSTYOS_KERNEL_FS ok=true',
     'RUSTYOS_KERNEL_USER_INIT ok=true',
     'RUSTYOS_KERNEL_USER_ELF ok=true',
     'RUSTYOS_KERNEL_USER ok=true',
@@ -777,6 +778,61 @@ function verifyMarkers(log, label) {
     );
   }
 
+  const fs = log.match(
+    /RUSTYOS_KERNEL_FS ok=true files=(\d+) total_bytes=(\d+) directory_bytes=(\d+) data_bytes=(\d+) header_size=(\d+) entry_size=(\d+) name_bytes=(\d+) max_name_len=(\d+) crc32=true sorted=true read_only=true elf_headers=true names_ok=true validation_cases=(\d+) validation_rejected=(\d+) synthetic_ok=true read_checks=(\d+) read_ok=(\d+) eof_checks=(\d+) missing_rejected=(\d+) bad_names_rejected=(\d+) lookups=(\d+) lookup_hits=(\d+) lookup_misses=(\d+) bytes_served=(\d+) reads=(\d+) read_bytes=(\d+) read_errors=(\d+)/,
+  );
+  if (!fs) throw new Error(`${label}: serial log has no valid program store marker`);
+  const fsFiles = Number(fs[1]);
+  const fsTotalBytes = Number(fs[2]);
+  const fsDirectoryBytes = Number(fs[3]);
+  const fsDataBytes = Number(fs[4]);
+  const fsHeaderSize = Number(fs[5]);
+  const fsEntrySize = Number(fs[6]);
+  const fsNameBytes = Number(fs[7]);
+  const fsMaxNameLen = Number(fs[8]);
+  const fsValidationCases = Number(fs[9]);
+  const fsValidationRejected = Number(fs[10]);
+  const fsReadChecks = Number(fs[11]);
+  const fsReadOk = Number(fs[12]);
+  const fsEofChecks = Number(fs[13]);
+  const fsMissingRejected = Number(fs[14]);
+  const fsBadNamesRejected = Number(fs[15]);
+  const fsLookups = Number(fs[16]);
+  const fsLookupHits = Number(fs[17]);
+  const fsLookupMisses = Number(fs[18]);
+  const fsBytesServed = Number(fs[19]);
+  const fsReads = Number(fs[20]);
+  const fsReadBytes = Number(fs[21]);
+  const fsReadErrors = Number(fs[22]);
+  if (
+    fsFiles !== 15 ||
+    fsHeaderSize !== 32 ||
+    fsEntrySize !== 64 ||
+    fsNameBytes !== 32 ||
+    fsDirectoryBytes !== fsHeaderSize + fsFiles * fsEntrySize ||
+    fsDataBytes < 1 ||
+    fsTotalBytes !== fsDirectoryBytes + fsDataBytes ||
+    fsMaxNameLen !== 17 ||
+    fsValidationCases < 20 ||
+    fsValidationCases !== fsValidationRejected ||
+    fsReadChecks < 2 ||
+    fsReadOk !== fsReadChecks ||
+    fsEofChecks < 1 ||
+    fsMissingRejected < 6 ||
+    fsBadNamesRejected < 4 ||
+    fsLookups !== fsLookupHits + fsLookupMisses ||
+    fsLookupHits < 15 ||
+    fsLookupMisses < 6 ||
+    fsBytesServed < 1 ||
+    fsReads < 4 ||
+    fsReadBytes < 96 ||
+    fsReadErrors < 2
+  ) {
+    throw new Error(
+      `${label}: program store marker looks invalid: files=${fsFiles} total=${fsTotalBytes} dir=${fsDirectoryBytes} data=${fsDataBytes} header=${fsHeaderSize} entry=${fsEntrySize} name=${fsNameBytes} max_name=${fsMaxNameLen} validation=${fsValidationCases}/${fsValidationRejected} read=${fsReadChecks}/${fsReadOk} eof=${fsEofChecks} missing=${fsMissingRejected} bad_names=${fsBadNamesRejected} lookups=${fsLookups}/${fsLookupHits}/${fsLookupMisses} served=${fsBytesServed} reads=${fsReads}/${fsReadBytes}/${fsReadErrors}`,
+    );
+  }
+
   const userInit = log.match(
     /RUSTYOS_KERNEL_USER_INIT ok=true max_processes=(\d+) user_code=0x([0-9a-f]+) user_data=0x([0-9a-f]+) syscall_vector=(\d+) stack_pages=(\d+) stack_top=0x([0-9a-f]+) stack_guard=0x([0-9a-f]+)/,
   );
@@ -1057,38 +1113,47 @@ function verifyMarkers(log, label) {
   }
 
   const userProc = log.match(
-    /RUSTYOS_KERNEL_USER_PROC ok=true files=(\d+) files_ok=true exec_code=(\d+) spawn_code=(\d+) spawn_exec_code=(\d+) exec_calls=(\d+) exec_ok=(\d+) exec_errors=(\d+) exec_freed_frames=(\d+) child_exec_calls=(\d+) child_exec_ok=(\d+) child_exec_freed_frames=(\d+) spawn_calls=(\d+) spawn_ok=(\d+) spawn_errors=(\d+) wait_calls=(\d+) wait_reaped=(\d+) wait_errors=(\d+) wait_blocks=(\d+) orphans_reaped=(\d+) output_match=true output_bytes=(\d+) frames_before=(\d+) frames_after=(\d+) frame_leak=(\d+) heap_before=(\d+) heap_after=(\d+) heap_leak=(\d+) alive=(\d+) cr3_restored=true invariants=true/,
+    /RUSTYOS_KERNEL_USER_PROC ok=true files=(\d+) files_ok=true fs_lookups=(\d+) fs_hits=(\d+) fs_misses=(\d+) fs_bytes=(\d+) exec_code=(\d+) spawn_code=(\d+) spawn_exec_code=(\d+) exec_calls=(\d+) exec_ok=(\d+) exec_errors=(\d+) exec_freed_frames=(\d+) child_exec_calls=(\d+) child_exec_ok=(\d+) child_exec_freed_frames=(\d+) spawn_calls=(\d+) spawn_ok=(\d+) spawn_errors=(\d+) wait_calls=(\d+) wait_reaped=(\d+) wait_errors=(\d+) wait_blocks=(\d+) orphans_reaped=(\d+) output_match=true output_bytes=(\d+) frames_before=(\d+) frames_after=(\d+) frame_leak=(\d+) heap_before=(\d+) heap_after=(\d+) heap_leak=(\d+) alive=(\d+) cr3_restored=true invariants=true/,
   );
   if (!userProc) throw new Error(`${label}: serial log has no valid user process marker`);
   const userFiles = Number(userProc[1]);
-  const userExecCode = Number(userProc[2]);
-  const userSpawnCode = Number(userProc[3]);
-  const userSpawnExecCode = Number(userProc[4]);
-  const userExecCalls = Number(userProc[5]);
-  const userExecOk = Number(userProc[6]);
-  const userExecErrors = Number(userProc[7]);
-  const userExecFreedFrames = Number(userProc[8]);
-  const userChildExecCalls = Number(userProc[9]);
-  const userChildExecOk = Number(userProc[10]);
-  const userChildExecFreedFrames = Number(userProc[11]);
-  const userSpawnCalls = Number(userProc[12]);
-  const userSpawnOk = Number(userProc[13]);
-  const userSpawnErrors = Number(userProc[14]);
-  const userWaitCalls = Number(userProc[15]);
-  const userWaitReaped = Number(userProc[16]);
-  const userWaitErrors = Number(userProc[17]);
-  const userWaitBlocks = Number(userProc[18]);
-  const userOrphansReaped = Number(userProc[19]);
-  const userProcOutputBytes = Number(userProc[20]);
-  const userProcFramesBefore = Number(userProc[21]);
-  const userProcFramesAfter = Number(userProc[22]);
-  const userProcFrameLeak = Number(userProc[23]);
-  const userProcHeapBefore = Number(userProc[24]);
-  const userProcHeapAfter = Number(userProc[25]);
-  const userProcHeapLeak = Number(userProc[26]);
-  const userProcAlive = Number(userProc[27]);
+  const userFsLookups = Number(userProc[2]);
+  const userFsHits = Number(userProc[3]);
+  const userFsMisses = Number(userProc[4]);
+  const userFsBytes = Number(userProc[5]);
+  const userExecCode = Number(userProc[6]);
+  const userSpawnCode = Number(userProc[7]);
+  const userSpawnExecCode = Number(userProc[8]);
+  const userExecCalls = Number(userProc[9]);
+  const userExecOk = Number(userProc[10]);
+  const userExecErrors = Number(userProc[11]);
+  const userExecFreedFrames = Number(userProc[12]);
+  const userChildExecCalls = Number(userProc[13]);
+  const userChildExecOk = Number(userProc[14]);
+  const userChildExecFreedFrames = Number(userProc[15]);
+  const userSpawnCalls = Number(userProc[16]);
+  const userSpawnOk = Number(userProc[17]);
+  const userSpawnErrors = Number(userProc[18]);
+  const userWaitCalls = Number(userProc[19]);
+  const userWaitReaped = Number(userProc[20]);
+  const userWaitErrors = Number(userProc[21]);
+  const userWaitBlocks = Number(userProc[22]);
+  const userOrphansReaped = Number(userProc[23]);
+  const userProcOutputBytes = Number(userProc[24]);
+  const userProcFramesBefore = Number(userProc[25]);
+  const userProcFramesAfter = Number(userProc[26]);
+  const userProcFrameLeak = Number(userProc[27]);
+  const userProcHeapBefore = Number(userProc[28]);
+  const userProcHeapAfter = Number(userProc[29]);
+  const userProcHeapLeak = Number(userProc[30]);
+  const userProcAlive = Number(userProc[31]);
   if (
     userFiles !== 15 ||
+    userFsLookups !== 15 ||
+    userFsHits !== 12 ||
+    userFsMisses !== 3 ||
+    userFsLookups !== userFsHits + userFsMisses ||
+    userFsBytes < 1 ||
     userExecCode !== 0x810d ||
     userSpawnCode !== 0x8a5e ||
     userSpawnExecCode !== 0x8b0e ||
@@ -1117,7 +1182,7 @@ function verifyMarkers(log, label) {
     userProcAlive !== 2
   ) {
     throw new Error(
-      `${label}: user process marker looks invalid: files=${userFiles} exec=${userExecCode}/${userExecCalls}/${userExecOk}/${userExecErrors}/freed${userExecFreedFrames} childExec=${userChildExecCalls}/${userChildExecOk}/freed${userChildExecFreedFrames} spawn=${userSpawnCode}/${userSpawnCalls}/${userSpawnOk}/${userSpawnErrors} spawnExec=${userSpawnExecCode} wait=${userWaitCalls}/${userWaitReaped}/${userWaitErrors}/blocks${userWaitBlocks} orphans=${userOrphansReaped} output=${userProcOutputBytes} frames=${userProcFramesBefore}->${userProcFramesAfter}/leak${userProcFrameLeak} heap=${userProcHeapBefore}->${userProcHeapAfter}/leak${userProcHeapLeak} alive=${userProcAlive}`,
+      `${label}: user process marker looks invalid: files=${userFiles} fs=${userFsLookups}/${userFsHits}/${userFsMisses}/${userFsBytes} exec=${userExecCode}/${userExecCalls}/${userExecOk}/${userExecErrors}/freed${userExecFreedFrames} childExec=${userChildExecCalls}/${userChildExecOk}/freed${userChildExecFreedFrames} spawn=${userSpawnCode}/${userSpawnCalls}/${userSpawnOk}/${userSpawnErrors} spawnExec=${userSpawnExecCode} wait=${userWaitCalls}/${userWaitReaped}/${userWaitErrors}/blocks${userWaitBlocks} orphans=${userOrphansReaped} output=${userProcOutputBytes} frames=${userProcFramesBefore}->${userProcFramesAfter}/leak${userProcFrameLeak} heap=${userProcHeapBefore}->${userProcHeapAfter}/leak${userProcHeapLeak} alive=${userProcAlive}`,
     );
   }
 
@@ -1131,7 +1196,7 @@ function verifyMarkers(log, label) {
   const splashHeight = Number(splash[4]);
   const splashStage = splash[5];
   if (
-    splashStages < 7 ||
+    splashStages < 8 ||
     splashProgress !== 100 ||
     splashWidth !== width ||
     splashHeight !== height ||
@@ -1152,6 +1217,7 @@ function verifyMarkers(log, label) {
   const schedInitIndex = log.indexOf('RUSTYOS_KERNEL_SCHED_INIT ok=true');
   const schedIndex = log.indexOf('RUSTYOS_KERNEL_SCHED ok=true');
   const preemptIndex = log.indexOf('RUSTYOS_KERNEL_SCHED_PREEMPT ok=true');
+  const fsIndex = log.indexOf('RUSTYOS_KERNEL_FS ok=true');
   const userInitIndex = log.indexOf('RUSTYOS_KERNEL_USER_INIT ok=true');
   const userElfIndex = log.indexOf('RUSTYOS_KERNEL_USER_ELF ok=true');
   const userFaultIndex = log.indexOf('RUSTYOS_KERNEL_USER_FAULT ok=true');
@@ -1187,7 +1253,8 @@ function verifyMarkers(log, label) {
       syncIrqIndex < schedInitIndex &&
       schedInitIndex < schedIndex &&
       schedIndex < preemptIndex &&
-      preemptIndex < userInitIndex &&
+      preemptIndex < fsIndex &&
+      fsIndex < userInitIndex &&
       userInitIndex < userElfIndex &&
       userElfIndex < userFaultIndex &&
       userFaultIndex < userIndex &&
@@ -1200,7 +1267,7 @@ function verifyMarkers(log, label) {
     )
   ) {
     throw new Error(
-      `${label}: exception, register, fault, IRQ lock, scheduler, user, user memory, user process, splash, boot, and halt markers are out of order`,
+      `${label}: exception, register, fault, IRQ lock, scheduler, program store, user, user memory, user process, splash, boot, and halt markers are out of order`,
     );
   }
 
@@ -1225,6 +1292,63 @@ function verifyMarkers(log, label) {
     preemptPTicks,
     preemptQTicks,
   };
+}
+
+function verifyStoreFailureMarkers(log, label) {
+  if (log.includes('RUSTYOS_KERNEL_PANIC')) {
+    throw new Error(`${label}: corrupted program store boot hit a kernel panic`);
+  }
+  if (!log.includes('RUSTYOS_KERNEL_HALT')) {
+    throw new Error(`${label}: corrupted program store boot did not halt\n${log.slice(-1600)}`);
+  }
+  const required = [
+    'RUSTYOS_KERNEL_FS ok=false reason=bad-crc',
+    'RUSTYOS_KERNEL_USER_ELF ok=false reason=fs',
+    'RUSTYOS_KERNEL_USER ok=false reason=fs',
+    'RUSTYOS_KERNEL_USER_MEM ok=false reason=fs',
+    'RUSTYOS_KERNEL_USER_PROC ok=false reason=fs',
+    'RUSTYOS_KERNEL_BOOT ok=false',
+  ];
+  for (const needle of required) {
+    if (!log.includes(needle)) {
+      throw new Error(
+        `${label}: store failure log does not contain ${JSON.stringify(needle)}\n${log.slice(-1600)}`,
+      );
+    }
+  }
+  const splash = log.match(
+    /RUSTYOS_KERNEL_SPLASH ok=false stages=8 progress=100 width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="Boot checks failed"/,
+  );
+  if (!splash) throw new Error(`${label}: store failure log has no failed splash marker`);
+  for (const forbidden of [
+    'RUSTYOS_KERNEL_USER_INIT',
+    'RUSTYOS_KERNEL_USER_ELF ok=true',
+    'RUSTYOS_KERNEL_USER ok=true',
+    'RUSTYOS_KERNEL_USER_MEM ok=true',
+    'RUSTYOS_KERNEL_USER_PROC ok=true',
+    'RUSTYOS_KERNEL_BOOT ok=true',
+    'hello from ring 3',
+  ]) {
+    if (log.includes(forbidden)) {
+      throw new Error(`${label}: store failure log contains ${JSON.stringify(forbidden)}`);
+    }
+  }
+  const fsIndex = log.indexOf('RUSTYOS_KERNEL_FS ok=false reason=bad-crc');
+  const userElfIndex = log.indexOf('RUSTYOS_KERNEL_USER_ELF ok=false reason=fs');
+  const splashIndex = log.indexOf('RUSTYOS_KERNEL_SPLASH ok=false');
+  const bootIndex = log.indexOf('RUSTYOS_KERNEL_BOOT ok=false');
+  const haltIndex = log.indexOf('RUSTYOS_KERNEL_HALT');
+  if (
+    !(
+      fsIndex >= 0 &&
+      fsIndex < userElfIndex &&
+      userElfIndex < splashIndex &&
+      splashIndex < bootIndex &&
+      bootIndex < haltIndex
+    )
+  ) {
+    throw new Error(`${label}: store failure markers are out of order`);
+  }
 }
 
 function verifyFatalMarkers(log, label) {
@@ -1329,7 +1453,7 @@ function verifyRustPanicMarkers(log, label) {
     /RUSTYOS_KERNEL_SPLASH ok=true stages=(\d+) progress=100 width=(\d+) height=(\d+) logo=true wordmark=true bar=true footer=true stage="Boot checks passed"/,
   );
   if (!splash) throw new Error(`${label}: Rust panic log has no valid splash marker`);
-  if (Number(splash[1]) < 7) throw new Error(`${label}: Rust panic splash has too few stages`);
+  if (Number(splash[1]) < 8) throw new Error(`${label}: Rust panic splash has too few stages`);
   const test = log.match(/RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic/);
   if (!test) throw new Error(`${label}: Rust panic log has no panic test marker`);
   const crash = log.match(
@@ -1395,6 +1519,7 @@ const SAMPLE_LOG = [
   'RUSTYOS_KERNEL_SCHED_INIT ok=true max_threads=16 stack_bytes=16384 stack_align=4096 yield_vector=48 main_slot=0 idle_slot=1 idle_stack=0xffff808000400000 preempt=true',
   'RUSTYOS_KERNEL_SCHED ok=true initialized=true max_threads=16 stack_bytes=16384 created=21 exited=21 joined=21 yields=8 blocks=21 switches=50 sleeps=15 wakes=15 round_robin=true args=true exit_codes=true join_blocked=true join_errors=true sleep_delta=4 sleep_wake=true idle_ran=true capacity=14 capacity_full=true slots_reused=true stacks_aligned=true guards=true guard_probe=true guard_checks=40 reap=true heap_live_before=16384 heap_live_after=16384 alive=2 preempts=0 invariants=true',
   'RUSTYOS_KERNEL_SCHED_PREEMPT ok=true workers=2 target_ticks=4 p_code=24589 q_code=24589 p_ticks=5 q_ticks=4 both_ran=true preempts=5 yields=0 switches=8 ticks_before=120 ticks_after=127 idle_before=9 idle_after=9 idle_quiet=true preempt_enabled=true',
+  'RUSTYOS_KERNEL_FS ok=true files=15 total_bytes=107680 directory_bytes=992 data_bytes=106688 header_size=32 entry_size=64 name_bytes=32 max_name_len=17 crc32=true sorted=true read_only=true elf_headers=true names_ok=true validation_cases=25 validation_rejected=25 synthetic_ok=true read_checks=2 read_ok=2 eof_checks=1 missing_rejected=7 bad_names_rejected=5 lookups=22 lookup_hits=15 lookup_misses=7 bytes_served=106688 reads=5 read_bytes=96 read_errors=2',
   'RUSTYOS_KERNEL_USER_INIT ok=true max_processes=14 user_code=0x2b user_data=0x33 syscall_vector=128 stack_pages=4 stack_top=0x7ffffffff000 stack_guard=0x7fffffffa000',
   'RUSTYOS_KERNEL_USER_ELF ok=true entry=0x400000 segments=3 rx_pages=1 ro_pages=1 rw_pages=2 bss_bytes=4108 file_bytes=424 permissions=true stack_mapping=true validation_cases=25 validation_rejected=25 header_ok=true isolation=true tables_freed=true frames_before=65090 frames_after=65090',
   'hello from ring 3',
@@ -1412,8 +1537,8 @@ const SAMPLE_LOG = [
   'exec ok',
   'spawn exec ok',
   'RUSTYOS_KERNEL_USER_MEM ok=true mem_code=32781 brk_calls=12 brk_ok=5 brk_errors=2 mmap_calls=12 mmap_ok=8 mmap_errors=4 unmap_calls=9 unmap_ok=7 unmap_errors=2 mprotect_calls=7 mprotect_ok=3 mprotect_errors=4 wx_rejected=2 bad_range_rejected=6 invalid_prot_rejected=2 faults=2 unmap_fault_pid=8 unmap_fault_vec=14 unmap_fault_error=4 unmap_cr2_ok=true unmap_code_ok=true mprotect_fault_pid=9 mprotect_fault_vec=14 mprotect_fault_error=7 mprotect_cr2_ok=true mprotect_code_ok=true user_fault_cs=true max_brk_pages=1024 max_mmap_pages=1024 mmap_base=0x40000000 mmap_limit=0x50000000 image_limit=0x20000000',
-  'RUSTYOS_KERNEL_USER_PROC ok=true files=15 files_ok=true exec_code=33037 spawn_code=35422 spawn_exec_code=35598 exec_calls=3 exec_ok=2 exec_errors=1 exec_freed_frames=36 child_exec_calls=1 child_exec_ok=1 child_exec_freed_frames=18 spawn_calls=7 spawn_ok=4 spawn_errors=3 wait_calls=8 wait_reaped=3 wait_errors=5 wait_blocks=2 orphans_reaped=1 output_match=true output_bytes=44 frames_before=65090 frames_after=65090 frame_leak=0 heap_before=16384 heap_after=16384 heap_leak=0 alive=2 cr3_restored=true invariants=true',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=7 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_USER_PROC ok=true files=15 files_ok=true fs_lookups=15 fs_hits=12 fs_misses=3 fs_bytes=84360 exec_code=33037 spawn_code=35422 spawn_exec_code=35598 exec_calls=3 exec_ok=2 exec_errors=1 exec_freed_frames=36 child_exec_calls=1 child_exec_ok=1 child_exec_freed_frames=18 spawn_calls=7 spawn_ok=4 spawn_errors=3 wait_calls=8 wait_reaped=3 wait_errors=5 wait_blocks=2 orphans_reaped=1 output_match=true output_bytes=44 frames_before=65090 frames_after=65090 frame_leak=0 heap_before=16384 heap_after=16384 heap_leak=0 alive=2 cr3_restored=true invariants=true',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=8 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_BOOT ok=true',
   'RUSTYOS_KERNEL_HALT',
   '',
@@ -1431,7 +1556,7 @@ const FATAL_SAMPLE_LOG = [
 
 const RUST_PANIC_SAMPLE_LOG = [
   'RUSTYOS_KERNEL_DISPLAY ok=true width=1280 height=800 bpp=32 pitch=5120 bytes=4096000 address=0xffff8000fd000000 pages=1000 mapped=true writable=true nx=true readback=true red_size=8 red_shift=16 green_size=8 green_shift=8 blue_size=8 blue_shift=0 memory_model=1',
-  'RUSTYOS_KERNEL_SPLASH ok=true stages=7 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
+  'RUSTYOS_KERNEL_SPLASH ok=true stages=8 progress=100 width=1280 height=800 logo=true wordmark=true bar=true footer=true stage="Boot checks passed"',
   'RUSTYOS_KERNEL_PANIC_TEST armed=true mode=rust-panic',
   'RUSTYOS_KERNEL_CRASH_SCREEN ok=true source=panic width=1280 height=800 title=true details=true registers=false',
   'RUSTYOS_KERNEL_PANIC deliberate test panic for the kernel panic screen',
@@ -1617,6 +1742,8 @@ function selfTest() {
   const userSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER '));
   const userMemSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER_MEM '));
   const userProcSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_USER_PROC '));
+  const fsSample = SAMPLE_LOG.split('\n').find((line) => line.startsWith('RUSTYOS_KERNEL_FS '));
+  const mutateFs = (from, to) => SAMPLE_LOG.replace(fsSample, fsSample.replace(from, to));
   const mutateMem = (from, to) => SAMPLE_LOG.replace(userMemSample, userMemSample.replace(from, to));
   const mutateProc = (from, to) => SAMPLE_LOG.replace(userProcSample, userProcSample.replace(from, to));
   const userFaultLines = SAMPLE_LOG.split('\n').filter((line) => line.startsWith('RUSTYOS_KERNEL_USER_FAULT '));
@@ -1891,7 +2018,7 @@ function selfTest() {
       ),
     ],
     ['missing splash marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_SPLASH', 'RUSTYOS_KERNEL_OTHER')],
-    ['bad splash stages', SAMPLE_LOG.replace('SPLASH ok=true stages=7', 'SPLASH ok=true stages=6')],
+    ['bad splash stages', SAMPLE_LOG.replace('SPLASH ok=true stages=8', 'SPLASH ok=true stages=7')],
     ['bad splash progress', SAMPLE_LOG.replace('progress=100 width=1280', 'progress=99 width=1280')],
     ['bad splash logo flag', SAMPLE_LOG.replace('logo=true wordmark=true', 'logo=false wordmark=true')],
     ['bad splash width', SAMPLE_LOG.replace('progress=100 width=1280 height=800', 'progress=100 width=1024 height=800')],
@@ -2036,8 +2163,46 @@ function selfTest() {
     ['bad user mem mmap base', mutateMem('mmap_base=0x40000000', 'mmap_base=0x20000000')],
     ['bad user mem mmap limit', mutateMem('mmap_limit=0x50000000', 'mmap_limit=0x60000000')],
     ['bad user mem image limit', mutateMem('image_limit=0x20000000', 'image_limit=0x10000000')],
+    ['missing program store marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_FS ok=true', 'RUSTYOS_KERNEL_OTHER ok=true')],
+    ['bad program store files', mutateFs('files=15', 'files=14')],
+    ['bad program store total bytes', mutateFs('total_bytes=107680', 'total_bytes=107681')],
+    ['bad program store data bytes', mutateFs('data_bytes=106688', 'data_bytes=0')],
+    ['bad program store header size', mutateFs('header_size=32', 'header_size=31')],
+    ['bad program store entry size', mutateFs('entry_size=64', 'entry_size=63')],
+    ['bad program store name bytes', mutateFs('name_bytes=32', 'name_bytes=31')],
+    ['bad program store max name', mutateFs('max_name_len=17', 'max_name_len=16')],
+    ['bad program store crc flag', mutateFs('crc32=true', 'crc32=false')],
+    ['bad program store sorted flag', mutateFs('sorted=true', 'sorted=false')],
+    ['bad program store read only flag', mutateFs('read_only=true', 'read_only=false')],
+    ['bad program store elf headers', mutateFs('elf_headers=true', 'elf_headers=false')],
+    ['bad program store names', mutateFs('names_ok=true', 'names_ok=false')],
+    ['bad program store validation cases', mutateFs('validation_cases=25 validation_rejected=25', 'validation_cases=19 validation_rejected=19')],
+    ['bad program store validation rejected', mutateFs('validation_cases=25 validation_rejected=25', 'validation_cases=25 validation_rejected=24')],
+    ['bad program store synthetic flag', mutateFs('synthetic_ok=true', 'synthetic_ok=false')],
+    ['bad program store read ok', mutateFs('read_checks=2 read_ok=2', 'read_checks=2 read_ok=1')],
+    ['bad program store eof checks', mutateFs('eof_checks=1', 'eof_checks=0')],
+    ['bad program store missing rejected', mutateFs('missing_rejected=7', 'missing_rejected=5')],
+    ['bad program store bad names rejected', mutateFs('bad_names_rejected=5', 'bad_names_rejected=3')],
+    ['bad program store lookup consistency', mutateFs('lookup_hits=15 lookup_misses=7', 'lookup_hits=15 lookup_misses=6')],
+    ['bad program store lookup hits low', mutateFs('lookup_hits=15', 'lookup_hits=14')],
+    ['bad program store lookup misses low', mutateFs('lookup_misses=7', 'lookup_misses=5')],
+    ['bad program store bytes served', mutateFs('bytes_served=106688', 'bytes_served=0')],
+    ['bad program store reads low', mutateFs('reads=5', 'reads=3')],
+    ['bad program store read bytes low', mutateFs('read_bytes=96', 'read_bytes=95')],
+    ['bad program store read errors low', mutateFs('read_errors=2', 'read_errors=1')],
+    [
+      'program store after user init marker',
+      SAMPLE_LOG.replace(`${fsSample}\n`, '').replace(
+        userInitSample,
+        `${userInitSample}\n${fsSample}`,
+      ),
+    ],
     ['missing user proc marker', SAMPLE_LOG.replace('RUSTYOS_KERNEL_USER_PROC ok=true', 'RUSTYOS_KERNEL_OTHER ok=true')],
     ['bad user proc files', mutateProc('files=15', 'files=14')],
+    ['bad user proc fs lookups', mutateProc('fs_lookups=15', 'fs_lookups=14')],
+    ['bad user proc fs hits', mutateProc('fs_hits=12', 'fs_hits=11')],
+    ['bad user proc fs misses zero', mutateProc('fs_misses=3', 'fs_misses=0')],
+    ['bad user proc fs bytes zero', mutateProc('fs_bytes=84360', 'fs_bytes=0')],
     ['bad user proc exec code', mutateProc('exec_code=33037', 'exec_code=33036')],
     ['bad user proc spawn code', mutateProc('spawn_code=35422', 'spawn_code=35421')],
     ['bad user proc spawn exec code', mutateProc('spawn_exec_code=35598', 'spawn_exec_code=35597')],
@@ -2280,6 +2445,7 @@ async function bootMode({
   ovmfVars,
   expectPanic = false,
   panicKind = 'exception',
+  expectStoreFailure = false,
   serialKey = firmware,
 }) {
   const serialFile = path.join(tempDir, `serial-${serialKey}.log`);
@@ -2351,6 +2517,11 @@ async function bootMode({
       fatalInfo = panicKind === 'rust'
         ? verifyRustPanicMarkers(log, label)
         : verifyFatalMarkers(log, label);
+    } else if (expectStoreFailure) {
+      if (panickedAt) fail(`${label}: custom kernel panic detected\n${log.slice(-1600)}`);
+      if (!haltedAt) fail(`${label}: store failure boot did not complete in time`);
+      verifyStoreFailureMarkers(log, label);
+      console.log(`${label} rejected the corrupted program store after ${haltedAt - start} ms`);
     } else {
       if (panickedAt) fail(`${label}: custom kernel panic detected\n${log.slice(-1600)}`);
       info = verifyMarkers(log, label);
@@ -2360,31 +2531,34 @@ async function bootMode({
       );
     }
 
-    const expected = expectPanic
-      ? { width: fatalInfo.width, height: fatalInfo.height }
-      : { width: info.width, height: info.height };
-    await sleep(200);
-    monitorSocket = await connectTcp(monitorPort);
-    monitorSocket.on('data', () => {});
-    const ppmFile = path.join(tempDir, `screen-${serialKey}.ppm`);
-    monitorSocket.write(`screendump "${ppmFile.replace(/\\/g, '/')}"\n`);
-    const shotDeadline = Date.now() + 10000;
-    while (Date.now() < shotDeadline && !ppmFileReady(ppmFile)) {
-      await sleep(50);
+    if (!expectStoreFailure) {
+      const expected = expectPanic
+        ? { width: fatalInfo.width, height: fatalInfo.height }
+        : { width: info.width, height: info.height };
+      await sleep(200);
+      monitorSocket = await connectTcp(monitorPort);
+      monitorSocket.on('data', () => {});
+      const ppmFile = path.join(tempDir, `screen-${serialKey}.ppm`);
+      monitorSocket.write(`screendump "${ppmFile.replace(/\\/g, '/')}"\n`);
+      const shotDeadline = Date.now() + 10000;
+      while (Date.now() < shotDeadline && !ppmFileReady(ppmFile)) {
+        await sleep(50);
+      }
+      if (!ppmFileReady(ppmFile)) {
+        fail(`${label}: monitor screendump did not produce a complete image`);
+      }
+      const image = parsePpm(fs.readFileSync(ppmFile));
+      const stats = expectPanic
+        ? checkPanicImage(image, expected, label)
+        : checkSplashImage(image, expected, label);
+      const kind = expectPanic ? 'panic' : 'splash';
+      const pngFile = path.join(artifactsDir, `kernel-${serialKey}-${kind}.png`);
+      fs.writeFileSync(pngFile, image.png);
+      console.log(
+        `${label} ${kind} screenshot: ${path.relative(repo, pngFile)} (${image.width}x${image.height}, ${(stats.nonBlackRatio * 100).toFixed(1)}% non-black, ${stats.distinctColors} colors, mean rgb ${stats.meanRed.toFixed(1)}/${stats.meanGreen.toFixed(1)}/${stats.meanBlue.toFixed(1)}${expectPanic ? `, red ${(stats.redRatio * 100).toFixed(2)}%, light ${(stats.lightRatio * 100).toFixed(2)}%` : `, copper ${(stats.copperRatio * 100).toFixed(2)}%, white ${(stats.whiteRatio * 100).toFixed(2)}%, ice ${(stats.iceRatio * 100).toFixed(2)}%`})`,
+      );
+
     }
-    if (!ppmFileReady(ppmFile)) {
-      fail(`${label}: monitor screendump did not produce a complete image`);
-    }
-    const image = parsePpm(fs.readFileSync(ppmFile));
-    const stats = expectPanic
-      ? checkPanicImage(image, expected, label)
-      : checkSplashImage(image, expected, label);
-    const kind = expectPanic ? 'panic' : 'splash';
-    const pngFile = path.join(artifactsDir, `kernel-${serialKey}-${kind}.png`);
-    fs.writeFileSync(pngFile, image.png);
-    console.log(
-      `${label} ${kind} screenshot: ${path.relative(repo, pngFile)} (${image.width}x${image.height}, ${(stats.nonBlackRatio * 100).toFixed(1)}% non-black, ${stats.distinctColors} colors, mean rgb ${stats.meanRed.toFixed(1)}/${stats.meanGreen.toFixed(1)}/${stats.meanBlue.toFixed(1)}${expectPanic ? `, red ${(stats.redRatio * 100).toFixed(2)}%, light ${(stats.lightRatio * 100).toFixed(2)}%` : `, copper ${(stats.copperRatio * 100).toFixed(2)}%, white ${(stats.whiteRatio * 100).toFixed(2)}%, ice ${(stats.iceRatio * 100).toFixed(2)}%`})`,
-    );
 
     try { monitorSocket.destroy(); } catch {}
     try { child.kill(); } catch {}
@@ -2415,7 +2589,7 @@ async function bootMode({
   }
 }
 
-function buildKernelIso(label, kernelBin, iso, workDir) {
+function buildKernelIso(label, kernelBin, iso, workDir, modulePath) {
   const isoOutput = run(label, 'cargo', [
     'run',
     '--release',
@@ -2426,6 +2600,8 @@ function buildKernelIso(label, kernelBin, iso, workDir) {
     'kernel-iso',
     '--kernel-bin',
     kernelBin,
+    '--module',
+    modulePath,
     '--out',
     iso,
     '--work-dir',
@@ -2473,12 +2649,16 @@ async function main() {
     RUSTYOS_KERNEL_FAULT_TEST: '1',
   };
   run('fatal kernel build', 'cargo', kernelBuildArgs, { env: fatalBuildEnv });
+  const storePath = path.join(kernelOutDir, 'programs.rfs');
+  if (!fs.existsSync(storePath)) fail(`program store was not produced at ${storePath}`);
   const fatalKernelOutDir = path.join(fatalTargetDir, 'x86_64-unknown-none', 'release');
   const fatalKernelBin = [
     path.join(fatalKernelOutDir, 'rustyos-kernel'),
     path.join(fatalKernelOutDir, 'rustyos-kernel.exe'),
   ].find((candidate) => fs.existsSync(candidate));
   if (!fatalKernelBin) fail(`fatal kernel binary was not produced in ${fatalKernelOutDir}`);
+  const fatalStorePath = path.join(fatalKernelOutDir, 'programs.rfs');
+  if (!fs.existsSync(fatalStorePath)) fail(`fatal program store was not produced at ${fatalStorePath}`);
 
   const rustPanicTargetDir = path.join(targetDir, 'kernel-rust-panic-test');
   const rustPanicBuildEnv = {
@@ -2495,17 +2675,28 @@ async function main() {
   if (!rustPanicKernelBin) {
     fail(`Rust panic kernel binary was not produced in ${rustPanicKernelOutDir}`);
   }
+  const rustPanicStorePath = path.join(rustPanicKernelOutDir, 'programs.rfs');
+  if (!fs.existsSync(rustPanicStorePath)) {
+    fail(`Rust panic program store was not produced at ${rustPanicStorePath}`);
+  }
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rustyos-kernel-'));
   try {
     const iso = path.join(tempDir, 'rustyos-kernel.iso');
-    const isoResult = buildKernelIso('kernel ISO build', kernelBin, iso, path.join(tempDir, 'work'));
+    const isoResult = buildKernelIso(
+      'kernel ISO build',
+      kernelBin,
+      iso,
+      path.join(tempDir, 'work'),
+      storePath,
+    );
     const fatalIso = path.join(tempDir, 'rustyos-kernel-fatal.iso');
     const fatalIsoResult = buildKernelIso(
       'fatal kernel ISO build',
       fatalKernelBin,
       fatalIso,
       path.join(tempDir, 'work-fatal'),
+      fatalStorePath,
     );
     const rustPanicIso = path.join(tempDir, 'rustyos-kernel-rust-panic.iso');
     const rustPanicIsoResult = buildKernelIso(
@@ -2513,6 +2704,21 @@ async function main() {
       rustPanicKernelBin,
       rustPanicIso,
       path.join(tempDir, 'work-rust-panic'),
+      rustPanicStorePath,
+    );
+    const corruptStoreDir = path.join(tempDir, 'corrupt-store');
+    fs.mkdirSync(corruptStoreDir, { recursive: true });
+    const corruptStorePath = path.join(corruptStoreDir, 'programs.rfs');
+    const corruptBytes = Buffer.from(fs.readFileSync(storePath));
+    corruptBytes[corruptBytes.length - 1] ^= 0xff;
+    fs.writeFileSync(corruptStorePath, corruptBytes);
+    const corruptIso = path.join(tempDir, 'rustyos-kernel-corrupt-store.iso');
+    const corruptIsoResult = buildKernelIso(
+      'corrupt store kernel ISO build',
+      kernelBin,
+      corruptIso,
+      path.join(tempDir, 'work-corrupt'),
+      corruptStorePath,
     );
 
     const { code: ovmfCode, vars: ovmfVars } = findOvmf();
@@ -2530,6 +2736,14 @@ async function main() {
       tempDir,
       ovmfCode,
       ovmfVars,
+    });
+    const corruptLog = await bootMode({
+      label: 'legacy BIOS corrupt program store',
+      firmware: 'bios',
+      iso: corruptIso,
+      tempDir,
+      serialKey: 'store-failure',
+      expectStoreFailure: true,
     });
     const fatalLog = await bootMode({
       label: 'legacy BIOS fatal double-fault',
@@ -2550,10 +2764,12 @@ async function main() {
     });
     fs.writeFileSync(
       path.join(artifactsDir, 'qemu-kernel-boot.log'),
-      `=== legacy BIOS ===\n${biosLog}\n=== UEFI ===\n${uefiLog}\n=== legacy BIOS fatal double-fault ===\n${fatalLog}\n=== legacy BIOS Rust panic screen ===\n${rustPanicLog}\n`,
+      `=== legacy BIOS ===\n${biosLog}\n=== UEFI ===\n${uefiLog}\n=== legacy BIOS corrupt program store ===\n${corruptLog}\n=== legacy BIOS fatal double-fault ===\n${fatalLog}\n=== legacy BIOS Rust panic screen ===\n${rustPanicLog}\n`,
     );
-    console.log(`kernel ISO: ${isoResult.iso_bytes} bytes, kernel ${isoResult.kernel_bytes} bytes; fatal kernel ${fatalIsoResult.kernel_bytes} bytes; Rust panic kernel ${rustPanicIsoResult.kernel_bytes} bytes`);
-    console.log('PASS: QEMU custom kernel boot test (BIOS, UEFI, fatal double-fault, Rust panic screen; splash and panic screenshots)');
+    console.log(
+      `kernel ISO: ${isoResult.iso_bytes} bytes, kernel ${isoResult.kernel_bytes} bytes, store ${isoResult.module_bytes} bytes; corrupt store ISO ${corruptIsoResult.iso_bytes} bytes; fatal kernel ${fatalIsoResult.kernel_bytes} bytes; Rust panic kernel ${rustPanicIsoResult.kernel_bytes} bytes`,
+    );
+    console.log('PASS: QEMU custom kernel boot test (BIOS, UEFI, corrupt program store, fatal double-fault, Rust panic screen; splash and panic screenshots)');
   } finally {
     for (let attempt = 0; attempt < 10; attempt++) {
       try {

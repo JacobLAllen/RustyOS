@@ -33,6 +33,7 @@ OPTIONS (iso):
 OPTIONS (kernel-iso):
   --kernel-bin <path>  Static x86-64 Limine-protocol ELF kernel
                        (default target/x86_64-unknown-none/release/rustyos-kernel)
+  --module <path>      Limine module file (repeatable; for example programs.rfs)
   --out <path>         ISO output (default rustyos-kernel.iso)
   --cache-dir <dir>    Pinned asset cache (default build/cache)
   --work-dir <dir>     Intermediate files (default build/kernel-image)
@@ -110,6 +111,7 @@ fn main() -> ExitCode {
     let mut out_set = false;
     let mut init_bin: Option<PathBuf> = None;
     let mut kernel_bin: Option<PathBuf> = None;
+    let mut modules: Vec<PathBuf> = Vec::new();
     let mut size_mib: Option<u32> = None;
     let mut layout: Option<String> = None;
     let mut check_image: Option<PathBuf> = None;
@@ -152,6 +154,13 @@ fn main() -> ExitCode {
             },
             "--kernel-bin" => match take_value(&mut args, "--kernel-bin") {
                 Ok(v) => kernel_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--module" => match take_value(&mut args, "--module") {
+                Ok(v) => modules.push(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
@@ -325,18 +334,21 @@ fn main() -> ExitCode {
                     work_dir
                 },
                 no_download,
+                modules,
             };
             match build_kernel_iso(&options) {
                 Ok(result) => {
                     if json {
                         println!(
-                            "{{\"iso\":\"{}\",\"iso_bytes\":{},\"iso_sha256\":\"{}\",\"kernel_bytes\":{},\"kernel_sha256\":\"{}\",\"limine_sha256\":\"{}\"}}",
+                            "{{\"iso\":\"{}\",\"iso_bytes\":{},\"iso_sha256\":\"{}\",\"kernel_bytes\":{},\"kernel_sha256\":\"{}\",\"limine_sha256\":\"{}\",\"module_count\":{},\"module_bytes\":{}}}",
                             result.out.to_string_lossy().replace('\\', "/"),
                             result.iso_bytes,
                             result.iso_sha256,
                             result.kernel_bytes,
                             result.kernel_sha256,
-                            result.limine_sha256
+                            result.limine_sha256,
+                            result.module_count,
+                            result.module_bytes
                         );
                     } else {
                         println!("RustyOS custom kernel bring-up ISO built");
@@ -349,6 +361,10 @@ fn main() -> ExitCode {
                         println!(
                             "  kernel:      {} bytes (sha256 {})",
                             result.kernel_bytes, result.kernel_sha256
+                        );
+                        println!(
+                            "  modules:     {} ({} bytes)",
+                            result.module_count, result.module_bytes
                         );
                         println!("  intermediates: {}", options.work_dir.display());
                     }

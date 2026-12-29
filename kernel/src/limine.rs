@@ -45,6 +45,12 @@ const EXECUTABLE_ADDRESS_REQUEST_ID: [u64; 4] = [
     0x71ba76863cc55f63,
     0xb2644a48c516a487,
 ];
+const MODULE_REQUEST_ID: [u64; 4] = [
+    COMMON_MAGIC_0,
+    COMMON_MAGIC_1,
+    0x3e7e279702be32af,
+    0xca1c4f3bd1280cee,
+];
 
 /// Limine memory map entry type for usable RAM.
 pub const MEMMAP_USABLE: u64 = 0;
@@ -152,6 +158,31 @@ struct ExecutableAddressResponse {
     virtual_base: u64,
 }
 
+#[repr(C)]
+struct ModuleRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *const ModuleResponse,
+}
+
+#[repr(C)]
+struct ModuleResponse {
+    revision: u64,
+    module_count: u64,
+    modules: *const *const Module,
+}
+
+// Prefix of struct limine_file through the path pointer. The request uses
+// revision 0; Limine fills the full structure and these leading fields have the
+// same offsets in every protocol revision.
+#[repr(C)]
+struct Module {
+    revision: u64,
+    address: *const u8,
+    size: u64,
+    path: *const u8,
+}
+
 #[used]
 #[link_section = ".limine_requests_start"]
 static REQUESTS_START: [u64; 4] = [
@@ -205,6 +236,14 @@ static mut HHDM_REQUEST: HhdmRequest = HhdmRequest {
 #[link_section = ".limine_requests"]
 static mut EXECUTABLE_ADDRESS_REQUEST: ExecutableAddressRequest = ExecutableAddressRequest {
     id: EXECUTABLE_ADDRESS_REQUEST_ID,
+    revision: 0,
+    response: core::ptr::null(),
+};
+
+#[used]
+#[link_section = ".limine_requests"]
+static mut MODULE_REQUEST: ModuleRequest = ModuleRequest {
+    id: MODULE_REQUEST_ID,
     revision: 0,
     response: core::ptr::null(),
 };
@@ -404,4 +443,75 @@ pub fn executable_address() -> Result<ExecutableInfo, &'static str> {
         physical_base: response.physical_base,
         virtual_base: response.virtual_base,
     })
+}
+
+/// One boot module reported by Limine.
+pub struct ModuleInfo {
+    pub address: u64,
+    pub size: u64,
+}
+
+fn cstr_ends_with_suffix(pointer: *const u8, suffix: &[u8]) -> bool {
+    if pointer.is_null() || suffix.is_empty() {
+        return false;
+    }
+    let mut len = 0usize;
+    while len < 256 {
+        // SAFETY: Limine path strings are NUL-terminated ASCII in mapped
+        // memory; the loop stops at the NUL or at the 256-byte bound.
+        if unsafe { core::ptr::read_volatile(pointer.add(len)) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len >= 256 || len < suffix.len() {
+        return false;
+    }
+    let start = len - suffix.len();
+    if start > 0 {
+        // SAFETY: `start - 1` is inside the NUL-terminated path.
+        if unsafe { core::ptr::read_volatile(pointer.add(start - 1)) } != b'/' {
+            return false;
+        }
+    }
+    for (index, &want) in suffix.iter().enumerate() {
+        // SAFETY: `start + index` is inside the NUL-terminated path.
+        if unsafe { core::ptr::read_volatile(pointer.add(start + index)) } != want {
+            return false;
+        }
+    }
+    true
+}
+
+/// Find the first Limine boot module whose path ends with `suffix`.
+pub fn module_file(suffix: &[u8]) -> Result<ModuleInfo, &'static str> {
+    // SAFETY: Taking the address of a static mut field does not read or write
+    // it; the response helper reads the pointer with read_volatile.
+    let field = unsafe { addr_of!(MODULE_REQUEST.response) };
+    let response = response(field).ok_or("no-module-response")?;
+    if response.module_count == 0 || response.modules.is_null() {
+        return Err("no-modules");
+    }
+    if response.module_count > 256 {
+        return Err("too-many-modules");
+    }
+    for index in 0..response.module_count as usize {
+        // SAFETY: The response holds `module_count` pointers in mapped memory.
+        let pointer = unsafe { *response.modules.add(index) };
+        if pointer.is_null() {
+            continue;
+        }
+        // SAFETY: The array entry points to a valid Limine file structure.
+        let module = unsafe { &*pointer };
+        if module.address.is_null() || module.size == 0 {
+            continue;
+        }
+        if cstr_ends_with_suffix(module.path, suffix) {
+            return Ok(ModuleInfo {
+                address: module.address as u64,
+                size: module.size,
+            });
+        }
+    }
+    Err("module-not-found")
 }
