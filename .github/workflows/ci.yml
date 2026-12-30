@@ -76,6 +76,18 @@ jobs:
           done
           node tests/qemu-smoke.mjs
 
+      - name: Upload desktop smoke failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-smoke-failure
+          path: |
+            artifacts/vm-failure.png
+            artifacts/qemu-desktop.log
+            artifacts/qemu-persistence.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: QEMU legacy BIOS boot test (no OVMF)
         run: |
           if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then

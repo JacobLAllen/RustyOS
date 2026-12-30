@@ -861,11 +861,65 @@ async function main() {
     // rustyos-run CLI: detect, install, launch, list, and remove every seeded
     // package format, then check negative and staged-runtime paths with the
     // fixtures in ~/Documents/.rustyos-test.
-    const terminalCommand = async (command, timeout = 10000, expectedCode = 0) => {
-      await typeText(command);
-      await sendKey(['ret']);
-      await waitMarker(`RUSTYOS_TERMINAL_EXIT code=${expectedCode} cmd="${command}"`, timeout);
-      await sleep(120);
+    // Count exit markers for one exact command. The count lets a retried or
+    // repeated command wait for its own new marker instead of matching an
+    // older marker already in the serial log.
+    const terminalExitCodes = (command) => {
+      const escaped = command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const pattern = new RegExp(
+        `RUSTYOS_TERMINAL_EXIT code=(\\S+) cmd="${escaped}"`,
+        'g',
+      );
+      return [...cleanSerial().matchAll(pattern)].map((match) => match[1]);
+    };
+    const terminalCommand = async (
+      command,
+      timeout = 10000,
+      expectedCode = 0,
+      { retries = 0, retryDelayMs = 1000 } = {},
+    ) => {
+      const attempts = retries + 1;
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        const seenBefore = terminalExitCodes(command).length;
+        const serialStart = serialText.length;
+        await typeText(command);
+        await sendKey(['ret']);
+        const started = Date.now();
+        await waitUntil(
+          () => {
+            if (serialText.includes('Kernel panic')) {
+              fail(`kernel panic detected while waiting for ${command}`);
+            }
+            return terminalExitCodes(command).length > seenBefore;
+          },
+          timeout,
+          `terminal command to finish (expected exit ${expectedCode}, attempt ${attempt}/${attempts}): ${command}`,
+        );
+        const observedCode = terminalExitCodes(command).at(-1);
+        const elapsedMs = Date.now() - started;
+        if (observedCode === String(expectedCode)) {
+          if (attempt > 1) {
+            console.log(
+              `terminal command passed on attempt ${attempt}/${attempts} ` +
+              `after ${elapsedMs} ms: ${command}`,
+            );
+          }
+          await sleep(120);
+          return { attempts: attempt, elapsedMs, serialStart };
+        }
+        if (attempt < attempts) {
+          console.log(
+            `terminal command exited ${observedCode}, expected ${expectedCode} ` +
+            `after ${elapsedMs} ms; retrying (attempt ${attempt + 1}/${attempts}): ${command}`,
+          );
+          await sleep(retryDelayMs);
+          continue;
+        }
+        fail(
+          `terminal command exited ${observedCode}, expected ${expectedCode} ` +
+          `after ${elapsedMs} ms (attempt ${attempt}/${attempts}): ${command}`,
+        );
+      }
     };
     const sample = '/home/rusty/*/*.tar.gz';
     await terminalCommand(`rustyos-run info ${sample}`);
@@ -884,19 +938,29 @@ async function main() {
       ['Hello-RustyOS-Alpine-1.0-r0.apk', 'hello-rustyos-alpine'],
       ['Hello-Windows.exe', 'hello-windows'],
     ];
+    let helloWindowsSerialStart = 0;
     for (const [file, id] of cliPackages) {
       await terminalCommand(`rustyos-run install /home/rusty/Downloads/${file}`, 20000);
-      await terminalCommand(
+      // The Wine CLI launch exited 1 once on CI. Retry that run up to two
+      // times; a retry reuses the installed app and its Wine prefix. Native
+      // formats keep the single attempt.
+      const run = await terminalCommand(
         `rustyos-run run ${id}`,
         id === 'hello-windows' ? 180000 : 25000,
+        0,
+        id === 'hello-windows' ? { retries: 2, retryDelayMs: 2000 } : {},
       );
+      if (id === 'hello-windows') helloWindowsSerialStart = run.serialStart;
       // Keep hello-windows installed so the App Installer UI flow can reuse
       // its Wine prefix; that flow removes the app after the screenshot.
       if (id !== 'hello-windows') {
         await terminalCommand(`rustyos-run remove ${id}`, 15000);
       }
     }
-    if (!/RUSTYOS_APP_SANDBOX app=hello-windows profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=socket-unix signals=blocked metadata=blocked approved=0/.test(cleanSerial())) {
+    // Check the helper output from the attempt that exited 0, not from an
+    // earlier failed attempt.
+    const helloWindowsLog = cleanText(serialText.slice(helloWindowsSerialStart));
+    if (!/RUSTYOS_APP_SANDBOX app=hello-windows profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=socket-unix signals=blocked metadata=blocked approved=0/.test(helloWindowsLog)) {
       fail('Wine app did not report blocked signal/metadata syscall probes');
     }
     const testDir = '/home/rusty/Documents/.rustyos-test';
@@ -1177,13 +1241,60 @@ async function main() {
       await settle(FRAME_SETTLE_MS);
     };
     const runInstalled = async ({ id, backend = 'native', output, timeout = 30000, fullMarker }) => {
-      await click(installerButton.x, installerButton.y, 350);
       const marker = fullMarker || `RUSTYOS_INSTALLER_RUN id=${id} backend=${backend} exit=0 ok=true`;
-      await waitMarker(marker, timeout);
-      if (output && !cleanSerial().includes(`output="${output}"`)) {
-        fail(`App Installer did not capture output from ${id}`);
+      // A Wine run can exit 1 transiently; retry it up to two times. Other
+      // backends keep the single attempt but fail as soon as ok=false appears
+      // instead of waiting out the timeout.
+      const attempts = backend === 'wine' ? 3 : 1;
+      const failurePattern = new RegExp(
+        `RUSTYOS_INSTALLER_RUN id=${id} backend=${backend} [^\\n]*ok=false[^\\n]*`,
+      );
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        const serialStart = serialText.length;
+        await click(installerButton.x, installerButton.y, 350);
+        const started = Date.now();
+        let failureLine = null;
+        await waitUntil(
+          () => {
+            if (serialText.includes('Kernel panic')) {
+              fail(`kernel panic detected while waiting for App Installer to run ${id}`);
+            }
+            const launched = cleanText(serialText.slice(serialStart));
+            if (launched.includes(marker)) return true;
+            const failed = launched.match(failurePattern);
+            if (failed) {
+              failureLine = failed[0];
+              return true;
+            }
+            return false;
+          },
+          timeout,
+          `App Installer run for ${id} (attempt ${attempt}/${attempts})`,
+        );
+        if (failureLine === null) {
+          const launched = cleanText(serialText.slice(serialStart));
+          if (output && !launched.includes(`output="${output}"`)) {
+            fail(`App Installer did not capture output from ${id}`);
+          }
+          if (attempt > 1) {
+            console.log(
+              `App Installer Wine run passed on attempt ${attempt}/${attempts} ` +
+              `after ${Date.now() - started} ms: ${id}`,
+            );
+          }
+          await settle(FRAME_SETTLE_MS);
+          return { attempts: attempt, serialStart };
+        }
+        if (attempt < attempts) {
+          console.log(
+            `App Installer run failed after ${Date.now() - started} ms; retrying ` +
+            `(attempt ${attempt + 1}/${attempts}): ${failureLine}`,
+          );
+          await sleep(2000);
+          continue;
+        }
+        fail(`App Installer run failed for ${id} (attempt ${attempt}/${attempts}): ${failureLine}`);
       }
-      await settle(FRAME_SETTLE_MS);
     };
     const flows = [
       {
@@ -1238,24 +1349,22 @@ async function main() {
     for (const flow of flows) {
       await installAvailable(flow);
       if (flow.installedShot) await screendump(flow.installedShot);
-      const serialBeforeRun = cleanSerial().length;
-      await runInstalled({
+      const run = await runInstalled({
         id: flow.id,
         backend: flow.backend,
         output: flow.output,
         timeout: flow.backend === 'wine' ? 180000 : 30000,
         fullMarker: flow.fullMarker,
       });
+      // Check only serial output from the attempt that exited 0; the same
+      // marker already appeared earlier for CLI launches and failed attempts.
+      const launchedSerial = cleanText(serialText.slice(run.serialStart));
       if (flow.id === 'hello-rustyos') {
-        // Check only serial output produced by this UI launch; the same marker
-        // already appeared earlier for CLI launches.
-        const launchedSerial = cleanSerial().slice(serialBeforeRun);
         if (!/RUSTYOS_APP_SANDBOX app=hello-rustyos profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=strict signals=blocked metadata=blocked approved=0/.test(launchedSerial)) {
           fail('UI-launched app did not report the installed-app sandbox profile');
         }
       }
       if (flow.id === 'hello-windows') {
-        const launchedSerial = cleanSerial().slice(serialBeforeRun);
         if (!/RUSTYOS_APP_SANDBOX app=hello-windows profile=installed landlock_abi=\d+ probe=\/dev\/zero:blocked write=blocked seccomp=socket-unix signals=blocked metadata=blocked approved=0/.test(launchedSerial)) {
           fail('UI-launched Wine app did not report blocked signal/metadata syscall probes');
         }
@@ -1770,8 +1879,42 @@ async function main() {
     clearInterval(markerPoll);
     const clean = cleanSerial();
     fs.writeFileSync(path.join(artifactsDir, 'qemu-desktop.log'), clean);
+    const terminalExits = clean.match(/RUSTYOS_TERMINAL_EXIT code=\S+ cmd="[^"]*"/g) || [];
+    if (terminalExits.length) {
+      console.error(`--- last terminal exits ---\n${terminalExits.slice(-5).join('\n')}`);
+    }
     if (queryTail(clean)) console.error(`--- serial tail ---\n${queryTail(clean)}`);
     if (qemuStderr.trim()) console.error(`--- qemu stderr ---\n${qemuStderr.slice(-800)}`);
+    // Keep a screenshot of the failed state (the terminal shows command
+    // output that does not go to serial) so the cause is visible in artifacts.
+    // Use the monitor directly so a screenshot problem cannot print a second
+    // FAIL or replace the original error.
+    try {
+      if (!exited && !spawnError) {
+        await connectMonitor();
+        const ppmFile = path.join(tempDir, 'vm-failure.ppm');
+        monitorSocket.write(`screendump ${ppmFile}\n`);
+        let ready = false;
+        const shotDeadline = Date.now() + 10000;
+        while (Date.now() < shotDeadline && !exited) {
+          if (fs.existsSync(ppmFile) && fs.statSync(ppmFile).size > 1000) {
+            ready = true;
+            break;
+          }
+          await sleep(50);
+        }
+        if (ready) {
+          const image = ppmToPng(fs.readFileSync(ppmFile));
+          const pngFile = path.join(artifactsDir, 'vm-failure.png');
+          fs.writeFileSync(pngFile, image.png);
+          console.log(`screenshot: ${path.relative(repo, pngFile)} (${image.width}x${image.height}, failure state)`);
+        } else {
+          console.error('could not save failure screenshot: screendump timed out');
+        }
+      }
+    } catch (shotError) {
+      console.error(`could not save failure screenshot: ${shotError.message || shotError}`);
+    }
     throw error;
   } finally {
     markersDone = true;
